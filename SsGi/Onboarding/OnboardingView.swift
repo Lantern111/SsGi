@@ -165,10 +165,9 @@ private struct OnboardingPage {
         OnboardingPage(
             symbol: "doc.richtext",
             title: "읽고, HWPX로 저장해요",
-            message: "HWP 3.0·5.0과 HWPX 문서를 그대로 보여 줘요.\n파일 › 다른 이름으로 저장에서 HWPX나 HWP를 고를 수 있어요.",
+            message: "HWP 3.0·5.0과 HWPX 문서를 그대로 보여 줘요.\n파일 › 별도 저장…에서 HWPX나 HWP를 고를 수 있어요.",
             tips: [
                 Tip(key: "⌘S", text: "저장"),
-                Tip(key: "⇧⌘S", text: "다른 이름으로 저장 (형식 바꾸기)"),
             ]
         ),
         OnboardingPage(
