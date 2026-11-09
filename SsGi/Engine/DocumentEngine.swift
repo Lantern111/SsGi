@@ -15,6 +15,9 @@ protocol DocumentEngine {
 protocol DocumentSession: AnyObject {
     var pageCount: Int { get }
     var isDirty: Bool { get }
+    /// 페이지 크기 (96dpi 픽셀 = 화면 포인트로 그대로 쓴다).
+    func pageSize(_ index: Int) throws -> CGSize
+    /// `scale` 1.0 = 96dpi. 레티나 화면에서는 2.0 을 넘긴다.
     func renderPage(_ index: Int, scale: CGFloat) throws -> CGImage
     func prepareSave(as format: DocumentFormat) throws -> PreparedSave
     func acknowledgeSave(_ save: PreparedSave) throws
@@ -25,6 +28,7 @@ protocol DocumentSession: AnyObject {
 /// 엔진이 직렬화한 저장 결과. 디스크에 쓴 뒤 acknowledge 해야 dirty 상태가 풀린다.
 nonisolated struct PreparedSave: Sendable {
     let data: Data
+    /// 엔진이 발급한 저장 토큰. 엔진마다 형태가 달라서 그대로 되돌려줄 문자열로 들고 있다.
     let token: String
     let format: DocumentFormat
     /// 저장하면서 빠지는 요소에 대한 엔진의 경고 (HWPX ContentLossReport).
@@ -32,8 +36,14 @@ nonisolated struct PreparedSave: Sendable {
 }
 
 enum EngineRegistry {
-    /// rhwp 네이티브 라이브러리(RhwpNative.xcframework)를 링크하면 여기서 엔진을 돌려준다.
-    static var current: (any DocumentEngine)? { nil }
+    /// rhwp 네이티브 라이브러리(scripts/build-rhwp.sh)가 있으면 rhwp 엔진을 쓴다.
+    static var current: (any DocumentEngine)? {
+        #if canImport(CRhwpNative)
+        RhwpEngine()
+        #else
+        nil
+        #endif
+    }
 }
 
 nonisolated enum EngineError: LocalizedError {

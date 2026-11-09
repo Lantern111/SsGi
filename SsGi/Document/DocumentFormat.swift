@@ -21,7 +21,7 @@ nonisolated enum DocumentFormat: String, CaseIterable, Sendable {
 
     var displayName: String {
         switch self {
-        case .hwp: "HWP (한글 5.0 바이너리)"
+        case .hwp: "HWP (한글 바이너리)"
         case .hwpx: "HWPX (개방형 XML)"
         }
     }
@@ -42,6 +42,10 @@ nonisolated enum DocumentFormat: String, CaseIterable, Sendable {
         // HWP 5.0: OLE 복합 파일(CFB) 서명
         let cfbSignature: [UInt8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
         if head.starts(with: cfbSignature) {
+            return .hwp
+        }
+        // HWP 3.x: "HWP Document File V3.00" 로 시작하는 옛 바이너리
+        if head.starts(with: Data("HWP Document File".utf8)) {
             return .hwp
         }
         // HWPX: ZIP 컨테이너, 첫 항목 mimetype = "application/hwp+zip"

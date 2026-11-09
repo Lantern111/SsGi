@@ -43,31 +43,38 @@ private struct PageView: View {
     let scale: CGFloat
 
     @State private var image: CGImage?
-    @State private var failed = false
+    @State private var errorMessage: String?
+
+    /// A4 (96dpi). 실제 크기는 엔진에 물어본다.
+    private var size: CGSize {
+        (try? session.pageSize(index)) ?? CGSize(width: 794, height: 1123)
+    }
 
     var body: some View {
         Group {
             if let image {
                 Image(decorative: image, scale: scale)
-                    .shadow(radius: 2)
             } else {
                 Group {
-                    if failed {
-                        Text("\(index + 1)쪽을 그리지 못했어요")
+                    if let errorMessage {
+                        Text("\(index + 1)쪽을 그리지 못했어요\n\(errorMessage)")
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding()
                     } else {
                         ProgressView()
                     }
                 }
-                .frame(width: 595, height: 842)
-                .background(.background)
+                .frame(width: size.width, height: size.height)
+                .background(Color.white)
             }
         }
+        .shadow(color: .black.opacity(0.2), radius: 3, y: 1)
         .task(id: scale) {
             do {
                 image = try session.renderPage(index, scale: scale)
             } catch {
-                failed = true
+                errorMessage = error.localizedDescription
             }
         }
     }
