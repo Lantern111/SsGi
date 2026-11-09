@@ -18,11 +18,14 @@ nonisolated enum EditIntent: Sendable {
     case cut
     case charFormat(CharFormatChange)
     case paraFormat(ParaFormatChange)
+    /// 프로그램이 정한 선택 영역 (찾기 결과로 이동 등).
+    case select(TextSelection)
+    case replaceAll(text: String, replacement: String, caseSensitive: Bool)
 
     /// 엔진이 기록한 편집이 앱의 실행 취소 목록에 들어가야 하는지.
     var isUndoable: Bool {
         switch self {
-        case .undo, .redo, .copy, .click, .drag: false
+        case .undo, .redo, .copy, .click, .drag, .select: false
         default: true
         }
     }
@@ -34,6 +37,7 @@ nonisolated enum EditIntent: Sendable {
         case .paraFormat: "문단 모양"
         case .paste: "붙이기"
         case .cut: "오려 두기"
+        case .replaceAll: "모두 바꾸기"
         default: "입력"
         }
     }
@@ -217,6 +221,16 @@ nonisolated final class EditingSession: @unchecked Sendable {
             try ensureEditing()
             try commitComposition()
             apply(try session.applyParaFormat(change, revision: revision))
+
+        case let .select(newSelection):
+            try commitComposition()
+            try select(newSelection)
+            preferredX = nil
+
+        case let .replaceAll(text, replacement, caseSensitive):
+            try ensureEditing()
+            try commitComposition()
+            apply(try session.replaceAll(text, with: replacement, caseSensitive: caseSensitive, revision: revision))
         }
 
         return try snapshot(documentChanged: documentChanged, historyChanged: historyChanged, clipboard: clipboard)
@@ -257,6 +271,16 @@ nonisolated final class EditingSession: @unchecked Sendable {
         var position = selection.focus
         if position.scalarOffset > 0 { position.scalarOffset -= 1 }
         return position
+    }
+
+    // MARK: - 찾기
+
+    /// 찾기 결과와 본문 결과의 강조 영역을 한 번에 계산한다 (강조는 앞에서부터 `limit` 개까지).
+    func find(_ text: String, caseSensitive: Bool, limit: Int = 1000) throws -> FindResult {
+        let all = try session.searchAll(text, caseSensitive: caseSensitive)
+        let body = Array(all.filter { !$0.inCell }.prefix(limit))
+        let highlights = body.map { (try? session.selectionRects(for: $0.selection)) ?? [] }
+        return FindResult(total: all.count, matches: body, highlights: highlights)
     }
 
     // MARK: - 저장·내보내기

@@ -114,6 +114,29 @@ nonisolated struct DocumentInfo: Decodable, Sendable {
     var isDirty: Bool
 }
 
+/// 찾기 결과 하나. `inCell` 이면 표·글상자 안이라 위치가 본문 기준이 아니다.
+nonisolated struct SearchMatch: Decodable, Sendable, Equatable {
+    var position: TextPosition
+    var length: Int
+    var inCell: Bool
+
+    var selection: TextSelection {
+        var end = position
+        end.scalarOffset += UInt32(max(length, 0))
+        return TextSelection(anchor: position, focus: end)
+    }
+}
+
+/// 찾기 한 번의 결과 (본문 결과와 그 강조 영역).
+nonisolated struct FindResult: Sendable {
+    /// 표·글상자 안을 포함한 전체 개수.
+    var total: Int
+    /// 이동·강조할 수 있는 본문 결과.
+    var matches: [SearchMatch]
+    /// `matches` 와 같은 순서의 강조 영역.
+    var highlights: [[SelectionRect]]
+}
+
 nonisolated struct HitTestResult: Decodable, Sendable {
     var position: TextPosition
     var caret: CaretRect?

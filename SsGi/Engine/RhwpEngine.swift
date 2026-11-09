@@ -201,6 +201,27 @@ nonisolated final class RhwpSession: DocumentSession {
         return FormatState(rhwpChar: char ?? [:], para: para ?? [:])
     }
 
+    func searchAll(_ text: String, caseSensitive: Bool) throws -> [SearchMatch] {
+        struct Response: Decodable { var result: [SearchMatch] }
+        return try request([
+            "op": "coreQuery",
+            "query": ["query": "searchAll", "text": text, "caseSensitive": caseSensitive],
+        ]).decode(Response.self).result
+    }
+
+    func replaceAll(_ text: String, with replacement: String, caseSensitive: Bool, revision: UInt64) throws
+        -> EditOutcome
+    {
+        try edit([
+            "op": "coreCommand",
+            "command": [
+                "command": "replaceAll", "query": text, "replacement": replacement,
+                "caseSensitive": caseSensitive,
+            ],
+            "expectedRevision": revision,
+        ])
+    }
+
     // MARK: - 저장
 
     func prepareSave(as format: DocumentFormat) throws -> PreparedSave {

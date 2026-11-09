@@ -10,6 +10,9 @@ struct AppCommands: Commands {
         CommandGroup(replacing: .printItem) {
             PrintMenuItems()
         }
+        CommandGroup(after: .pasteboard) {
+            FindMenuItems()
+        }
         CommandGroup(after: .toolbar) {
             ZoomMenuItems()
         }
@@ -50,6 +53,26 @@ private struct PrintMenuItems: View {
             if let editor { DocumentActions.print(editor) }
         }
         .keyboardShortcut("p")
+        .disabled(editor?.isReady != true)
+    }
+}
+
+private struct FindMenuItems: View {
+    @FocusedValue(\.documentEditor) private var editor
+
+    var body: some View {
+        Divider()
+        Menu("찾기") {
+            Button("찾기…") { editor?.showFind() }
+                .keyboardShortcut("f")
+            Button("찾아 바꾸기…") { editor?.showFind(replace: true) }
+                .keyboardShortcut("f", modifiers: [.command, .option])
+            Divider()
+            Button("다음 찾기") { editor?.findNext() }
+                .keyboardShortcut("g")
+            Button("이전 찾기") { editor?.findPrevious() }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+        }
         .disabled(editor?.isReady != true)
     }
 }

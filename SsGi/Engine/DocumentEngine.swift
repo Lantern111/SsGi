@@ -51,6 +51,12 @@ nonisolated protocol DocumentSession: AnyObject {
     /// 위치의 글자·문단 모양.
     func formatState(at position: TextPosition) throws -> FormatState
 
+    /// 문서 전체에서 글자를 찾는다 (문서 순서).
+    func searchAll(_ text: String, caseSensitive: Bool) throws -> [SearchMatch]
+    /// 문서 전체에서 모두 바꾼다 (실행 취소 한 단위).
+    func replaceAll(_ text: String, with replacement: String, caseSensitive: Bool, revision: UInt64) throws
+        -> EditOutcome
+
     func prepareSave(as format: DocumentFormat) throws -> PreparedSave
     func acknowledgeSave(_ save: PreparedSave) throws
     func cancelSave(_ save: PreparedSave) throws

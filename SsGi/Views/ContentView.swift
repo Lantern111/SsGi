@@ -49,8 +49,14 @@ private struct EditorScreen: View {
             VStack(spacing: 0) {
                 FormatBar(editor: editor)
                 Divider()
+                if editor.isFindBarVisible {
+                    FindBar(editor: editor)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    Divider()
+                }
                 DocumentCanvas(editor: editor)
             }
+            .animation(.easeInOut(duration: 0.15), value: editor.isFindBarVisible)
                 .focusedSceneValue(\.documentEditor, editor)
                 .toolbar {
                     ToolbarItem(placement: .status) {

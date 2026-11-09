@@ -209,9 +209,33 @@ final class PagesView: NSView, NSTextInputClient {
             }
         }
 
+        drawFindHighlights()
         drawSelection()
         drawCaret()
         evictFarPages()
+    }
+
+    /// 찾기 결과: 모두 노랑, 지금 결과는 주황.
+    private func drawFindHighlights() {
+        guard editor.isFindBarVisible, !editor.findHighlights.isEmpty else { return }
+        let current = editor.currentMatchIndex
+        for (index, rects) in editor.findHighlights.enumerated() {
+            let color = index == current
+                ? NSColor.systemOrange.withAlphaComponent(0.55)
+                : NSColor.systemYellow.withAlphaComponent(0.4)
+            color.setFill()
+            for rect in rects where pageFrames.indices.contains(rect.page) {
+                let origin = pageFrames[rect.page].origin
+                let frame = rect.bounds.cgRect.offsetBy(dx: origin.x, dy: origin.y)
+                guard frame.intersects(visibleRect) else { continue }
+                frame.insetBy(dx: -1, dy: -1).fill(using: .multiply)
+            }
+        }
+    }
+
+    /// 찾기 막대를 닫으면 문서로 초점을 돌린다.
+    func focusDocument() {
+        window?.makeFirstResponder(self)
     }
 
     private func drawSelection() {

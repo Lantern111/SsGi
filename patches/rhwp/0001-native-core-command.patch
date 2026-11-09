@@ -42,10 +42,10 @@ index 6aacb5f..5c96745 100644
                  Request::ApplyImeEdit {expected_revision, expected, edit}=>Ok(edit_result(record.editor_mut()?.apply_ime_edit(expected_revision,&expected,edit)?)),
 diff --git a/src/native_host/core_command.rs b/src/native_host/core_command.rs
 new file mode 100644
-index 0000000..849ed1f
+index 0000000..aa6dfa9
 --- /dev/null
 +++ b/src/native_host/core_command.rs
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,308 @@
 +//! 네이티브 호스트의 문서 코어 명령.
 +//!
 +//! 글자·문단 모양처럼 문서 코어에 이미 있는 편집 기능을 네이티브 편집기의
@@ -78,6 +78,13 @@ index 0000000..849ed1f
 +    ApplyCharFormat { props: Value },
 +    /// 선택 영역이 걸친 모든 문단의 모양을 바꾼다. `props` 는 `applyParaFormat` 과 같다.
 +    ApplyParaFormat { props: Value },
++    /// 문서 전체에서 `query` 를 `replacement` 로 모두 바꾼다 (`replaceAll` 과 같다).
++    /// 바뀐 문단 길이에 맞춰 선택 영역은 시작 위치의 커서로 접는다.
++    ReplaceAll {
++        query: String,
++        replacement: String,
++        case_sensitive: bool,
++    },
 +}
 +
 +/// 문서를 바꾸지 않는 문서 코어 조회.
@@ -93,6 +100,10 @@ index 0000000..849ed1f
 +    CharProperties { position: NativeTextPosition },
 +    /// 위치가 속한 문단의 모양 (`getParaPropertiesAt` 와 같은 JSON).
 +    ParaProperties { position: NativeTextPosition },
++    /// 문서 전체에서 `text` 를 찾는다. 결과는 문서 순서의
++    /// `[{"position": NativeTextPosition, "length": 글자 수, "inCell": bool}]` 이다.
++    /// 표·글상자·수식 안의 결과는 `inCell: true` 이고 위치는 본문 기준이 아니다.
++    SearchAll { text: String, case_sensitive: bool },
 +}
 +
 +impl NativeEditor {
@@ -137,7 +148,40 @@ index 0000000..849ed1f
 +                    Ok(selection)
 +                })
 +            }
++            NativeCoreCommand::ReplaceAll {
++                query,
++                replacement,
++                case_sensitive,
++            } => {
++                if query.is_empty() {
++                    return Err(NativeHostError::InvalidArgument(
++                        "search text is empty".into(),
++                    ));
++                }
++                self.edit_transaction(expected_revision, move |core| {
++                    core.replace_all_native(&query, &replacement, case_sensitive)?;
++                    Ok(collapse_into_document(core, &selection))
++                })
++            }
 +        }
++    }
++}
++
++/// 바뀐 문서 안에 있도록 선택 영역을 시작 위치의 커서로 접는다.
++fn collapse_into_document(core: &DocumentCore, selection: &NativeTextSelection) -> NativeTextSelection {
++    let (start, _) = ordered(selection);
++    let mut position = start.clone();
++    let length = core
++        .document()
++        .sections
++        .get(position.section as usize)
++        .and_then(|section| section.paragraphs.get(position.paragraph as usize))
++        .map(|paragraph| paragraph.text.chars().count())
++        .unwrap_or(0);
++    position.scalar_offset = position.scalar_offset.min(length as u32);
++    NativeTextSelection {
++        anchor: position.clone(),
++        focus: position,
 +    }
 +}
 +
@@ -162,12 +206,44 @@ index 0000000..849ed1f
 +                position.paragraph as usize,
 +            )?
 +        }
++        NativeCoreQuery::SearchAll {
++            text,
++            case_sensitive,
++        } => return search_all(core, text, *case_sensitive),
 +    };
 +    serde_json::from_str(&json).map_err(|_| {
 +        NativeHostError::Core(crate::error::HwpError::RenderError(
 +            "core query returned invalid JSON".into(),
 +        ))
 +    })
++}
++
++/// 문서 코어 검색 결과(`searchAllText`)를 네이티브 위치로 옮긴다.
++fn search_all(core: &DocumentCore, query: &str, case_sensitive: bool) -> Result<Value, NativeHostError> {
++    let raw = core.search_all_text_native(query, case_sensitive, true)?;
++    let hits: Vec<Value> = serde_json::from_str(&raw).map_err(|_| {
++        NativeHostError::Core(crate::error::HwpError::RenderError(
++            "core search returned invalid JSON".into(),
++        ))
++    })?;
++    let number = |hit: &Value, key: &str| hit.get(key).and_then(Value::as_u64).unwrap_or(0);
++    let matches = hits
++        .iter()
++        .map(|hit| {
++            let in_cell = hit.get("cellContext").is_some() || hit.get("equationControl").is_some();
++            serde_json::json!({
++                "position": {
++                    "section": number(hit, "sec"),
++                    "paragraph": number(hit, "para"),
++                    "scalarOffset": number(hit, "charOffset"),
++                    "cellPath": [],
++                },
++                "length": number(hit, "length"),
++                "inCell": in_cell,
++            })
++        })
++        .collect();
++    Ok(Value::Array(matches))
 +}
 +
 +/// 본문 문단 하나 안의 [start, end) 스칼라 구간.

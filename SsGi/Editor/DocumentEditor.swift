@@ -30,6 +30,28 @@ final class DocumentEditor {
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
 
     var hasSelection: Bool { selection.map { !$0.isCollapsed } ?? false }
+
+    // MARK: 찾기 상태
+
+    var isFindBarVisible = false
+    var isReplaceVisible = false
+    var findText = "" {
+        didSet { if findText != oldValue { scheduleSearch() } }
+    }
+    var replaceText = ""
+    var findCaseSensitive = false {
+        didSet { if findCaseSensitive != oldValue { scheduleSearch() } }
+    }
+    /// 찾기 칸에 초점을 다시 줄 때 올린다.
+    private(set) var findFocusRequest = 0
+    private(set) var findMatches: [SearchMatch] = []
+    private(set) var findHighlights: [[SelectionRect]] = []
+    /// 표·글상자 안을 포함한 전체 결과 수.
+    private(set) var findTotal = 0
+    private(set) var currentMatchIndex: Int?
+    private(set) var isSearching = false
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var advanceAfterSearch = false
     /// 엔진이 편집을 처리하는 중 (느린 문서에서 툴바에 표시).
     private(set) var isBusy = false
     private(set) var isExporting = false
@@ -235,6 +257,9 @@ final class DocumentEditor {
         if snapshot.documentChanged {
             failedRenders.removeAll()
             canvas?.documentContentDidChange()
+            if isFindBarVisible, !findText.isEmpty {
+                scheduleSearch(delay: .milliseconds(50))
+            }
         }
         if snapshot.historyChanged, let intent, intent.isUndoable {
             registerUndo(actionName: intent.undoActionName)
@@ -300,14 +325,147 @@ final class DocumentEditor {
         enqueue(.charFormat(change))
     }
 
-    private func show(notice message: String) {
-        NSSound.beep()
+    private func show(notice message: String, beep: Bool = true) {
+        if beep { NSSound.beep() }
         notice = message
         noticeTask?.cancel()
         noticeTask = Task {
             try? await Task.sleep(for: .seconds(2.5))
             guard !Task.isCancelled else { return }
             notice = nil
+        }
+    }
+
+    // MARK: - 찾기·바꾸기
+
+    func showFind(replace: Bool = false) {
+        guard isReady else { return }
+        isFindBarVisible = true
+        if replace { isReplaceVisible = true }
+        findFocusRequest += 1
+        if !findText.isEmpty { scheduleSearch(delay: .zero) }
+    }
+
+    func closeFind() {
+        isFindBarVisible = false
+        searchTask?.cancel()
+        findMatches = []
+        findHighlights = []
+        findTotal = 0
+        currentMatchIndex = nil
+        canvas?.documentContentDidChange()
+        canvas?.focusDocument()
+    }
+
+    func findNext() { moveToMatch(forward: true) }
+    func findPrevious() { moveToMatch(forward: false) }
+
+    /// 지금 선택한 결과를 바꾸고 다음 결과로 간다. 결과가 선택돼 있지 않으면 먼저 다음 결과로 간다.
+    func replaceCurrent() {
+        guard let index = currentMatchIndex, findMatches.indices.contains(index),
+              selection == findMatches[index].selection
+        else {
+            findNext()
+            return
+        }
+        advanceAfterSearch = true
+        enqueue(.insert(replaceText))
+    }
+
+    func replaceAllMatches() {
+        guard !findText.isEmpty, findTotal > 0 else {
+            show(notice: "바꿀 내용을 찾지 못했어요")
+            return
+        }
+        let count = findTotal
+        enqueue(.replaceAll(text: findText, replacement: replaceText, caseSensitive: findCaseSensitive))
+        show(notice: "\(count)개를 바꿨어요", beep: false)
+    }
+
+    private func moveToMatch(forward: Bool) {
+        guard isReady else { return }
+        if !isFindBarVisible || findText.isEmpty {
+            showFind()
+            return
+        }
+        guard !findMatches.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        let index: Int
+        if let current = currentMatchIndex, findMatches.indices.contains(current),
+           selection == findMatches[current].selection
+        {
+            index = forward ? (current + 1) % findMatches.count
+                : (current - 1 + findMatches.count) % findMatches.count
+        } else {
+            index = matchIndex(near: selection, forward: forward)
+        }
+        select(match: index)
+    }
+
+    private func select(match index: Int) {
+        currentMatchIndex = index
+        enqueue(.select(findMatches[index].selection))
+        canvas?.documentContentDidChange()
+    }
+
+    /// 선택(커서) 위치에서 앞(또는 뒤)으로 가장 가까운 결과.
+    private func matchIndex(near selection: TextSelection?, forward: Bool) -> Int {
+        guard let selection else { return forward ? 0 : findMatches.count - 1 }
+        func key(_ p: TextPosition) -> (UInt32, UInt32, UInt32) { (p.section, p.paragraph, p.scalarOffset) }
+        let caret = key(forward ? selection.focus : selection.anchor)
+        if forward {
+            return findMatches.firstIndex { key($0.position) >= caret } ?? 0
+        }
+        return findMatches.lastIndex { key($0.position) < caret } ?? findMatches.count - 1
+    }
+
+    private func scheduleSearch(delay: Duration = .milliseconds(150)) {
+        searchTask?.cancel()
+        guard isFindBarVisible else { return }
+        searchTask = Task {
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled else { return }
+            await runSearch()
+        }
+    }
+
+    private func runSearch() async {
+        let text = findText
+        let caseSensitive = findCaseSensitive
+        guard let editing, !text.isEmpty else {
+            findMatches = []
+            findHighlights = []
+            findTotal = 0
+            currentMatchIndex = nil
+            canvas?.documentContentDidChange()
+            return
+        }
+        isSearching = true
+        defer { isSearching = false }
+        guard let result = try? await EngineThread.shared.run({
+            try editing.find(text, caseSensitive: caseSensitive)
+        }), text == findText, caseSensitive == findCaseSensitive else { return }
+
+        findMatches = result.matches
+        findHighlights = result.highlights
+        findTotal = result.total
+        if let selection, let exact = findMatches.firstIndex(where: { $0.selection == selection }) {
+            currentMatchIndex = exact
+        } else {
+            currentMatchIndex = nil
+        }
+        canvas?.documentContentDidChange()
+
+        // 하나 바꾸기 뒤에는 바꾼 자리 다음 결과로 이어서 간다.
+        if advanceAfterSearch {
+            advanceAfterSearch = false
+            if !findMatches.isEmpty {
+                select(match: matchIndex(near: selection, forward: true))
+            }
         }
     }
 
