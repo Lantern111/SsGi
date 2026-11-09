@@ -26,6 +26,14 @@ nonisolated enum DocumentFormat: String, CaseIterable, Sendable {
         }
     }
 
+    init?(fileExtension: String) {
+        switch fileExtension.lowercased() {
+        case "hwp": self = .hwp
+        case "hwpx": self = .hwpx
+        default: return nil
+        }
+    }
+
     init?(contentType: UTType) {
         if contentType.conforms(to: .hwpx) {
             self = .hwpx

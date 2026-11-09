@@ -4,6 +4,8 @@ struct ContentView: View {
     @ObservedObject var document: HWPDocument
     let fileURL: URL?
 
+    @Environment(\.openWindow) private var openWindow
+
     var body: some View {
         Group {
             if let session = document.session {
@@ -14,6 +16,7 @@ struct ContentView: View {
         }
         .frame(minWidth: 600, minHeight: 500)
         .task {
+            AppState.shared.openWindow = openWindow
             document.openSessionIfNeeded()
         }
     }
