@@ -52,4 +52,14 @@ EOF
 git fetch --depth 1 origin tag "$RHWP_TAG"
 # 느린 연결에서 몇 시간씩 멈추지 않게, 1분 넘게 1KB/s 미만이면 실패로 끝낸다.
 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 checkout -q "$RHWP_TAG"
+
+# SsGi 가 rhwp 에 더한 변경(patches/rhwp). 업스트림에 반영되면 해당 패치를 지운다.
+for patch in "$ROOT"/patches/rhwp/*.patch(N); do
+    if git apply --reverse --check "$patch" 2>/dev/null; then
+        echo "이미 적용됨: ${patch:t}"
+    else
+        git apply "$patch"
+        echo "적용함: ${patch:t}"
+    fi
+done
 echo "rhwp $(git describe --tags) → $DEST"

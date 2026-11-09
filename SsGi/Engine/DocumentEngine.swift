@@ -4,21 +4,53 @@ import Foundation
 /// 문서 엔진(rhwp)과 앱 사이의 경계.
 ///
 /// rhwp 네이티브 ABI 규칙을 그대로 따른다:
-/// - 세션 핸들은 만든 OS 스레드에서만 쓸 수 있어서, 세션은 메인 스레드에서만 다룬다.
+/// - 세션 핸들은 만든 OS 스레드에서만 쓸 수 있다. 그래서 세션은 `EngineThread` 에서만 만들고 쓴다.
+/// - 편집 요청에는 현재 문서 리비전을 함께 보내고, 결과로 새 리비전과 선택 영역을 받는다.
 /// - 저장은 prepare → (파일 쓰기) → acknowledge/cancel 3단계다.
-protocol DocumentEngine {
+nonisolated protocol DocumentEngine {
     var name: String { get }
-    /// `data`가 비어 있으면 빈 새 문서를 만든다.
+    /// `data`가 비어 있으면 빈 새 문서를 만든다. 엔진 스레드에서 불러야 한다.
     func openSession(data: Data, password: String?) throws -> any DocumentSession
+    /// 디스크의 문서 파일을 PDF로 내보낸다. `page` 가 nil 이면 전체.
+    func exportPDF(input: URL, output: URL, page: Int?) throws
 }
 
-protocol DocumentSession: AnyObject {
-    var pageCount: Int { get }
-    var isDirty: Bool { get }
+/// 열린 문서 하나. 모든 메서드는 엔진 스레드에서만 부른다.
+nonisolated protocol DocumentSession: AnyObject {
+    func info() throws -> DocumentInfo
     /// 페이지 크기 (96dpi 픽셀 = 화면 포인트로 그대로 쓴다).
     func pageSize(_ index: Int) throws -> CGSize
-    /// `scale` 1.0 = 96dpi. 레티나 화면에서는 2.0 을 넘긴다.
+    /// `scale` 1.0 = 96dpi. 레티나 화면에서 100% 는 2.0 이다.
     func renderPage(_ index: Int, scale: CGFloat) throws -> CGImage
+
+    func hitTest(page: Int, x: Double, y: Double) throws -> HitTestResult
+    func caretRect(for position: TextPosition) throws -> CaretRect?
+    func selectionRects(for selection: TextSelection) throws -> [SelectionRect]
+
+    func beginEdit(selection: TextSelection, revision: UInt64) throws -> EditOutcome
+    func setSelection(_ selection: TextSelection, revision: UInt64) throws -> EditOutcome
+    func replaceSelection(with text: String, revision: UInt64) throws -> EditOutcome
+    func pasteText(_ text: String, revision: UInt64) throws -> EditOutcome
+    func beginComposition(revision: UInt64) throws -> EditOutcome
+    func updateComposition(id: UInt64, text: String, revision: UInt64) throws -> EditOutcome
+    func commitComposition(id: UInt64, revision: UInt64) throws -> EditOutcome
+    func cancelComposition(id: UInt64, revision: UInt64) throws -> EditOutcome
+    func execute(_ command: EditCommand, preferredX: Double?, revision: UInt64) throws
+        -> (outcome: EditOutcome, preferredX: Double?)
+    func undo(revision: UInt64) throws -> EditOutcome
+    func redo(revision: UInt64) throws -> EditOutcome
+    /// 선택한 글자를 돌려준다.
+    func copySelection(revision: UInt64) throws -> String
+    /// 선택한 글자를 돌려주고 지운다.
+    func cutSelection(revision: UInt64) throws -> (text: String, outcome: EditOutcome?)
+
+    /// 선택한 글자의 모양을 바꾼다 (실행 취소 한 단위).
+    func applyCharFormat(_ change: CharFormatChange, revision: UInt64) throws -> EditOutcome
+    /// 선택 영역이 걸친 문단들의 모양을 바꾼다 (실행 취소 한 단위).
+    func applyParaFormat(_ change: ParaFormatChange, revision: UInt64) throws -> EditOutcome
+    /// 위치의 글자·문단 모양.
+    func formatState(at position: TextPosition) throws -> FormatState
+
     func prepareSave(as format: DocumentFormat) throws -> PreparedSave
     func acknowledgeSave(_ save: PreparedSave) throws
     func cancelSave(_ save: PreparedSave) throws
@@ -28,7 +60,7 @@ protocol DocumentSession: AnyObject {
 /// 엔진이 직렬화한 저장 결과. 디스크에 쓴 뒤 acknowledge 해야 dirty 상태가 풀린다.
 nonisolated struct PreparedSave: Sendable {
     let data: Data
-    /// 엔진이 발급한 저장 토큰. 엔진마다 형태가 달라서 그대로 되돌려줄 문자열로 들고 있다.
+    /// 엔진이 발급한 저장 토큰. 엔진마다 형태가 달라서 그대로 되돌려줄 JSON 문자열로 들고 있다.
     let token: String
     let format: DocumentFormat
     /// 저장하면서 빠지는 요소에 대한 엔진의 경고 (HWPX ContentLossReport).
@@ -37,7 +69,7 @@ nonisolated struct PreparedSave: Sendable {
 
 enum EngineRegistry {
     /// rhwp 네이티브 라이브러리(scripts/build-rhwp.sh)가 있으면 rhwp 엔진을 쓴다.
-    static var current: (any DocumentEngine)? {
+    nonisolated static var current: (any DocumentEngine)? {
         #if canImport(CRhwpNative)
         RhwpEngine()
         #else
@@ -49,13 +81,16 @@ enum EngineRegistry {
 nonisolated enum EngineError: LocalizedError {
     case engineUnavailable
     case unrecognizedFile
+    case notReady
 
     var errorDescription: String? {
         switch self {
         case .engineUnavailable:
             "문서 엔진(rhwp)이 아직 연결되지 않아서 이 작업을 할 수 없어요."
         case .unrecognizedFile:
-            "HWP 5.0 또는 HWPX 문서가 아니에요."
+            "HWP 또는 HWPX 문서가 아니에요."
+        case .notReady:
+            "문서를 아직 여는 중이에요. 잠시 뒤에 다시 해 주세요."
         }
     }
 }

@@ -7,7 +7,7 @@ import Foundation
 ///
 /// 모든 호출은 JSON 문자열을 돌려주고, 그 문자열은 `rhwp_string_free`로 풀어야 한다.
 /// 렌더링·저장 결과 바이트는 별도 버퍼 핸들로 오며 `rhwp_session_buffer_release`로 푼다.
-struct RhwpEngine: DocumentEngine {
+nonisolated struct RhwpEngine: DocumentEngine {
     let name = "rhwp"
 
     func openSession(data: Data, password: String?) throws -> any DocumentSession {
@@ -22,41 +22,46 @@ struct RhwpEngine: DocumentEngine {
                 }
             }
         }
-        guard let handle = (response["handle"] as? NSNumber)?.uint64Value else {
+        guard let handle = (response.object["handle"] as? NSNumber)?.uint64Value else {
             throw RhwpError.invalidResponse
         }
-        let pageCount = (response["pageCount"] as? NSNumber)?.intValue ?? 0
-        return RhwpSession(handle: handle, pageCount: pageCount)
+        return RhwpSession(handle: handle)
+    }
+
+    func exportPDF(input: URL, output: URL, page: Int?) throws {
+        _ = try input.path.withCString { inputPath in
+            try output.path.withCString { outputPath in
+                try RhwpFFI.call { rhwp_export_pdf_direct(inputPath, outputPath, Int32(page ?? -1)) }
+            }
+        }
     }
 }
 
-final class RhwpSession: DocumentSession {
+nonisolated final class RhwpSession: DocumentSession {
     private let handle: UInt64
-    private(set) var pageCount: Int
     private var isClosed = false
 
-    init(handle: UInt64, pageCount: Int) {
+    init(handle: UInt64) {
         self.handle = handle
-        self.pageCount = pageCount
     }
 
-    var isDirty: Bool {
-        (try? request(["op": "info"])["isDirty"] as? Bool) ?? false
+    // MARK: - 조회·렌더링
+
+    func info() throws -> DocumentInfo {
+        try request(["op": "info"]).decode(DocumentInfo.self)
     }
 
     func pageSize(_ index: Int) throws -> CGSize {
-        let result = try request(["op": "pageSize", "page": index])
-        guard let size = result["size"] as? [String: Any],
-              let width = (size["width"] as? NSNumber)?.doubleValue,
-              let height = (size["height"] as? NSNumber)?.doubleValue
-        else {
-            throw RhwpError.invalidResponse
+        struct Response: Decodable {
+            struct Size: Decodable { var width: Double; var height: Double }
+            var size: Size
         }
-        return CGSize(width: width, height: height)
+        let size = try request(["op": "pageSize", "page": index]).decode(Response.self).size
+        return CGSize(width: size.width, height: size.height)
     }
 
     func renderPage(_ index: Int, scale: CGFloat) throws -> CGImage {
-        let frame = try request(["op": "render", "page": index, "scale": Double(scale)])
+        let frame = try request(["op": "render", "page": index, "scale": Double(scale)]).object
         let buffer = try frame.uint64("buffer")
         defer { RhwpFFI.releaseBuffer(buffer) }
 
@@ -82,8 +87,124 @@ final class RhwpSession: DocumentSession {
         return image
     }
 
+    func hitTest(page: Int, x: Double, y: Double) throws -> HitTestResult {
+        struct Response: Decodable { var hit: HitTestResult }
+        return try request(["op": "hitTest", "page": page, "x": x, "y": y]).decode(Response.self).hit
+    }
+
+    func caretRect(for position: TextPosition) throws -> CaretRect? {
+        struct Response: Decodable { var caret: CaretRect? }
+        return try request(["op": "caret", "position": try JSON.object(position)]).decode(Response.self).caret
+    }
+
+    func selectionRects(for selection: TextSelection) throws -> [SelectionRect] {
+        struct Response: Decodable { var rects: [SelectionRect] }
+        return try request(["op": "selectionRects", "selection": try JSON.object(selection)])
+            .decode(Response.self).rects
+    }
+
+    // MARK: - 편집
+
+    func beginEdit(selection: TextSelection, revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "beginEdit", "selection": try JSON.object(selection), "expectedRevision": revision])
+    }
+
+    func setSelection(_ selection: TextSelection, revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "setSelection", "selection": try JSON.object(selection), "expectedRevision": revision])
+    }
+
+    func replaceSelection(with text: String, revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "replaceSelection", "text": text, "expectedRevision": revision])
+    }
+
+    func pasteText(_ text: String, revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "pasteText", "text": text, "expectedRevision": revision])
+    }
+
+    func beginComposition(revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "beginComposition", "expectedRevision": revision])
+    }
+
+    func updateComposition(id: UInt64, text: String, revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "updateComposition", "compositionId": id, "text": text, "expectedRevision": revision])
+    }
+
+    func commitComposition(id: UInt64, revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "commitComposition", "compositionId": id, "expectedRevision": revision])
+    }
+
+    func cancelComposition(id: UInt64, revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "cancelComposition", "compositionId": id, "expectedRevision": revision])
+    }
+
+    func execute(_ command: EditCommand, preferredX: Double?, revision: UInt64) throws
+        -> (outcome: EditOutcome, preferredX: Double?)
+    {
+        struct Response: Decodable { var outcome: EditOutcome; var preferredX: Double? }
+        let response = try request([
+            "op": "executeCommand", "command": command.json(preferredX: preferredX), "expectedRevision": revision,
+        ]).decode(Response.self)
+        return (response.outcome, response.preferredX)
+    }
+
+    func undo(revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "undo", "expectedRevision": revision])
+    }
+
+    func redo(revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "redo", "expectedRevision": revision])
+    }
+
+    func copySelection(revision: UInt64) throws -> String {
+        try request(["op": "copySelection", "expectedRevision": revision]).decode(ClipboardResponse.self)
+            .payload.plainText
+    }
+
+    func cutSelection(revision: UInt64) throws -> (text: String, outcome: EditOutcome?) {
+        let response = try request(["op": "cutSelection", "expectedRevision": revision])
+            .decode(ClipboardResponse.self)
+        return (response.payload.plainText, response.outcome)
+    }
+
+    private struct ClipboardResponse: Decodable {
+        struct Payload: Decodable { var plainText: String }
+        var payload: Payload
+        var outcome: EditOutcome?
+    }
+
+    // MARK: - 서식 (SsGi 패치: coreCommand / coreQuery)
+
+    func applyCharFormat(_ change: CharFormatChange, revision: UInt64) throws -> EditOutcome {
+        try edit([
+            "op": "coreCommand",
+            "command": ["command": "applyCharFormat", "props": change.rhwpProps],
+            "expectedRevision": revision,
+        ])
+    }
+
+    func applyParaFormat(_ change: ParaFormatChange, revision: UInt64) throws -> EditOutcome {
+        try edit([
+            "op": "coreCommand",
+            "command": ["command": "applyParaFormat", "props": change.rhwpProps],
+            "expectedRevision": revision,
+        ])
+    }
+
+    func formatState(at position: TextPosition) throws -> FormatState {
+        let positionJSON = try JSON.object(position)
+        let char = try request([
+            "op": "coreQuery", "query": ["query": "charProperties", "position": positionJSON],
+        ]).object["result"] as? [String: Any]
+        let para = try request([
+            "op": "coreQuery", "query": ["query": "paraProperties", "position": positionJSON],
+        ]).object["result"] as? [String: Any]
+        return FormatState(rhwpChar: char ?? [:], para: para ?? [:])
+    }
+
+    // MARK: - 저장
+
     func prepareSave(as format: DocumentFormat) throws -> PreparedSave {
-        let result = try request(["op": "prepareSave", "format": format.rawValue])
+        let result = try request(["op": "prepareSave", "format": format.rawValue]).object
         let buffer = try result.uint64("buffer")
         defer { RhwpFFI.releaseBuffer(buffer) }
         let data = try RhwpFFI.copyBuffer(buffer, byteLength: try result.int("byteLength"))
@@ -114,13 +235,18 @@ final class RhwpSession: DocumentSession {
 
     // MARK: - Private
 
-    private func request(_ body: [String: Any]) throws -> [String: Any] {
+    private func request(_ body: [String: Any]) throws -> RhwpResponse {
         let json = try JSONSerialization.data(withJSONObject: body)
         return try json.withUnsafeBytes { bytes in
             try RhwpFFI.call {
                 rhwp_session_request(handle, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
             }
         }
+    }
+
+    private func edit(_ body: [String: Any]) throws -> EditOutcome {
+        struct Response: Decodable { var outcome: EditOutcome }
+        return try request(body).decode(Response.self).outcome
     }
 
     private static func decodeToken(_ token: String) throws -> Any {
@@ -160,9 +286,25 @@ nonisolated enum RhwpError: LocalizedError {
     }
 }
 
-private enum RhwpFFI {
+/// `ok:true` 인 엔진 응답.
+private nonisolated struct RhwpResponse {
+    let data: Data
+    let object: [String: Any]
+
+    func decode<T: Decodable>(_ type: T.Type) throws -> T {
+        try JSONDecoder().decode(type, from: data)
+    }
+}
+
+private nonisolated enum JSON {
+    static func object<T: Encodable>(_ value: T) throws -> Any {
+        try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
+    }
+}
+
+private nonisolated enum RhwpFFI {
     /// C 함수가 돌려준 JSON 문자열을 파싱하고 해제한다. `ok`가 false면 오류로 던진다.
-    static func call(_ body: () -> UnsafeMutablePointer<CChar>?) throws -> [String: Any] {
+    static func call(_ body: () -> UnsafeMutablePointer<CChar>?) throws -> RhwpResponse {
         guard let pointer = body() else { throw RhwpError.nullResponse }
         defer { rhwp_string_free(pointer) }
 
@@ -178,7 +320,7 @@ private enum RhwpFFI {
                 message: object["error"] as? String ?? "요청이 실패했어요."
             )
         }
-        return object
+        return RhwpResponse(data: data, object: object)
     }
 
     static func copyBuffer(_ buffer: UInt64, byteLength: Int) throws -> Data {
@@ -197,7 +339,62 @@ private enum RhwpFFI {
     }
 }
 
-private extension Dictionary where Key == String, Value == Any {
+// MARK: - 서식 값 ↔ rhwp JSON
+// 글자 크기는 1/100 pt (10pt = 1000), 색은 "#rrggbb", 줄 간격은 % 이다.
+
+private nonisolated extension CharFormatChange {
+    var rhwpProps: [String: Any] {
+        var props: [String: Any] = [:]
+        if let bold { props["bold"] = bold }
+        if let italic { props["italic"] = italic }
+        if let underline {
+            props["underline"] = underline
+            props["underlineType"] = underline ? "Bottom" : "None"
+        }
+        if let strikethrough { props["strikethrough"] = strikethrough }
+        if let isSuperscript { props["superscript"] = isSuperscript }
+        if let isSubscript { props["subscript"] = isSubscript }
+        if let fontName { props["fontName"] = fontName }
+        if let fontSize { props["fontSize"] = Int((fontSize * 100).rounded()) }
+        if let textColor { props["textColor"] = textColor.lowercased() }
+        // 형광펜 없음 = 흰 음영 (rhwp 기본값)
+        if let shadeColor { props["shadeColor"] = shadeColor == "none" ? "#ffffff" : shadeColor.lowercased() }
+        return props
+    }
+}
+
+private nonisolated extension ParaFormatChange {
+    var rhwpProps: [String: Any] {
+        var props: [String: Any] = [:]
+        if let alignment { props["alignment"] = alignment.rawValue }
+        if let lineSpacingPercent {
+            props["lineSpacing"] = lineSpacingPercent
+            props["lineSpacingType"] = "Percent"
+        }
+        return props
+    }
+}
+
+private nonisolated extension FormatState {
+    init(rhwpChar char: [String: Any], para: [String: Any]) {
+        self.init()
+        bold = char["bold"] as? Bool ?? false
+        italic = char["italic"] as? Bool ?? false
+        underline = char["underline"] as? Bool ?? false
+        strikethrough = char["strikethrough"] as? Bool ?? false
+        isSuperscript = char["superscript"] as? Bool ?? false
+        isSubscript = char["subscript"] as? Bool ?? false
+        fontName = char["fontFamily"] as? String
+        fontSize = (char["fontSize"] as? NSNumber).map { $0.doubleValue / 100 }
+        textColor = char["textColor"] as? String
+        alignment = (para["alignment"] as? String).flatMap(ParagraphAlignment.init(rawValue:))
+        if (para["lineSpacingType"] as? String) == "Percent" {
+            lineSpacingPercent = (para["lineSpacing"] as? NSNumber).map { Int($0.doubleValue.rounded()) }
+        }
+    }
+}
+
+private nonisolated extension Dictionary where Key == String, Value == Any {
     func int(_ key: String) throws -> Int {
         guard let value = (self[key] as? NSNumber)?.intValue else { throw RhwpError.invalidResponse }
         return value

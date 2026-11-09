@@ -1,0 +1,292 @@
+diff --git a/bindings/Native/src/session.rs b/bindings/Native/src/session.rs
+index 6aacb5f..5c96745 100644
+--- a/bindings/Native/src/session.rs
++++ b/bindings/Native/src/session.rs
+@@ -10,6 +10,7 @@ use rhwp_core::document_core::native_interaction::{
+     NativeTextPosition, NativeTextSelection, NativeVerticalDirection,
+ };
+ use rhwp_core::native_host::accessibility::NativeAccessibilityRequest;
++use rhwp_core::native_host::core_command::{native_core_query, NativeCoreCommand, NativeCoreQuery};
+ use rhwp_core::native_host::editor::ime_edit::{NativeImeEdit, NativeImeEditContext};
+ use rhwp_core::native_host::editor::{NativeCompositionFocusLoss, NativeEditOutcome, NativeEditor};
+ use rhwp_core::native_host::presentation::{NativePresentationId, NativePresentationStamp};
+@@ -188,6 +189,15 @@ enum Request {
+         command: rhwp_core::native_host::commands::NativeEditCommand,
+         expected_revision: u64,
+     },
++    /// 글자·문단 모양 같은 문서 코어 명령을 실행 취소 한 단위로 적용한다.
++    CoreCommand {
++        command: NativeCoreCommand,
++        expected_revision: u64,
++    },
++    /// 문서를 바꾸지 않는 문서 코어 조회.
++    CoreQuery {
++        query: NativeCoreQuery,
++    },
+     ImeContext {
+         expected_revision: u64,
+     },
+@@ -881,6 +891,13 @@ pub unsafe extern "C" fn rhwp_session_request(
+                     Ok(json!({"ok":true,"snapshot":session.accessibility_snapshot(&request, selection)?}))
+                 }
+                 Request::ExecuteCommand {command,expected_revision}=>{let result=record.editor_mut()?.execute_command(expected_revision,command)?;Ok(json!({"ok":true,"outcome":result.outcome,"preferredX":result.preferred_x}))},
++                Request::CoreCommand { command, expected_revision } => Ok(edit_result(
++                    record.editor_mut()?.apply_core_command(expected_revision, command)?,
++                )),
++                Request::CoreQuery { query } => Ok(json!({
++                    "ok": true,
++                    "result": native_core_query(session.document(), &query)?,
++                })),
+                 Request::ImeContext {expected_revision}=>Ok(json!({"ok":true,"context":record.editor_mut()?.ime_context(expected_revision)?})),
+                 Request::ImeEditContext {expected_revision}=>Ok(json!({"ok":true,"context":record.editor_mut()?.ime_edit_context(expected_revision)?})),
+                 Request::ApplyImeEdit {expected_revision, expected, edit}=>Ok(edit_result(record.editor_mut()?.apply_ime_edit(expected_revision,&expected,edit)?)),
+diff --git a/src/native_host/core_command.rs b/src/native_host/core_command.rs
+new file mode 100644
+index 0000000..849ed1f
+--- /dev/null
++++ b/src/native_host/core_command.rs
+@@ -0,0 +1,232 @@
++//! 네이티브 호스트의 문서 코어 명령.
++//!
++//! 글자·문단 모양처럼 문서 코어에 이미 있는 편집 기능을 네이티브 편집기의
++//! 실행 취소 한 단위로 적용한다. 리비전 확인, 스냅샷, 실패 시 롤백과 기록은
++//! [`NativeEditor::edit_transaction`] 을 그대로 따른다.
++//!
++//! 위치는 네이티브 계약과 같은 유니코드 스칼라 오프셋을 쓴다. 본문 편집이 허용되는
++//! 문단(의미 컨트롤 없는 본문 문단)에서는 문서 코어의 글자 오프셋과 같다.
++
++use serde::Deserialize;
++use serde_json::{Map, Value};
++
++use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
++use crate::DocumentCore;
++
++use super::editor::{NativeEditOutcome, NativeEditor};
++use super::NativeHostError;
++
++/// 편집 세션에서 실행하는 문서 코어 명령.
++#[derive(Clone, Debug, PartialEq, Deserialize)]
++#[serde(
++    tag = "command",
++    rename_all = "camelCase",
++    rename_all_fields = "camelCase",
++    deny_unknown_fields
++)]
++pub enum NativeCoreCommand {
++    /// 선택한 글자의 모양을 바꾼다. `props` 는 `applyCharFormat` 과 같은 키를 쓴다.
++    /// `fontName` 을 주면 문서 글꼴 목록에서 찾거나 추가해 `fontId` 로 바꾼다.
++    ApplyCharFormat { props: Value },
++    /// 선택 영역이 걸친 모든 문단의 모양을 바꾼다. `props` 는 `applyParaFormat` 과 같다.
++    ApplyParaFormat { props: Value },
++}
++
++/// 문서를 바꾸지 않는 문서 코어 조회.
++#[derive(Clone, Debug, PartialEq, Deserialize)]
++#[serde(
++    tag = "query",
++    rename_all = "camelCase",
++    rename_all_fields = "camelCase",
++    deny_unknown_fields
++)]
++pub enum NativeCoreQuery {
++    /// 위치의 글자 모양 (`getCharPropertiesAt` 와 같은 JSON).
++    CharProperties { position: NativeTextPosition },
++    /// 위치가 속한 문단의 모양 (`getParaPropertiesAt` 와 같은 JSON).
++    ParaProperties { position: NativeTextPosition },
++}
++
++impl NativeEditor {
++    /// 문서 코어 명령을 현재 선택 영역에 적용한다. 선택 영역은 바뀌지 않는다.
++    pub fn apply_core_command(
++        &mut self,
++        expected_revision: u64,
++        command: NativeCoreCommand,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        let selection = self.selection().clone();
++        match command {
++            NativeCoreCommand::ApplyCharFormat { props } => {
++                if selection.anchor == selection.focus {
++                    return Err(NativeHostError::InvalidArgument(
++                        "character formatting needs a non-empty selection".into(),
++                    ));
++                }
++                let mut props = props_object(props)?;
++                self.edit_transaction(expected_revision, move |core| {
++                    resolve_font_name(core, &mut props)?;
++                    let props_json = Value::Object(props).to_string();
++                    for span in body_spans(core, &selection)? {
++                        if span.start < span.end {
++                            core.apply_char_format_native(
++                                span.section,
++                                span.paragraph,
++                                span.start,
++                                span.end,
++                                &props_json,
++                            )?;
++                        }
++                    }
++                    Ok(selection)
++                })
++            }
++            NativeCoreCommand::ApplyParaFormat { props } => {
++                let props_json = Value::Object(props_object(props)?).to_string();
++                self.edit_transaction(expected_revision, move |core| {
++                    for span in body_spans(core, &selection)? {
++                        core.apply_para_format_native(span.section, span.paragraph, &props_json)?;
++                    }
++                    Ok(selection)
++                })
++            }
++        }
++    }
++}
++
++/// 문서 코어 조회를 실행한다. 결과는 문서 코어가 돌려준 JSON 그대로다.
++pub fn native_core_query(
++    core: &DocumentCore,
++    query: &NativeCoreQuery,
++) -> Result<Value, NativeHostError> {
++    let json = match query {
++        NativeCoreQuery::CharProperties { position } => {
++            require_body_position(position)?;
++            core.get_char_properties_at_native(
++                position.section as usize,
++                position.paragraph as usize,
++                position.scalar_offset as usize,
++            )?
++        }
++        NativeCoreQuery::ParaProperties { position } => {
++            require_body_position(position)?;
++            core.get_para_properties_at_native(
++                position.section as usize,
++                position.paragraph as usize,
++            )?
++        }
++    };
++    serde_json::from_str(&json).map_err(|_| {
++        NativeHostError::Core(crate::error::HwpError::RenderError(
++            "core query returned invalid JSON".into(),
++        ))
++    })
++}
++
++/// 본문 문단 하나 안의 [start, end) 스칼라 구간.
++struct BodySpan {
++    section: usize,
++    paragraph: usize,
++    start: usize,
++    end: usize,
++}
++
++/// 선택 영역을 문단별 구간으로 나눈다. 지금은 한 구역 안의 본문 문단만 지원한다.
++fn body_spans(
++    core: &DocumentCore,
++    selection: &NativeTextSelection,
++) -> Result<Vec<BodySpan>, NativeHostError> {
++    let (start, end) = ordered(selection);
++    require_body_position(start)?;
++    require_body_position(end)?;
++    if start.section != end.section {
++        return Err(NativeHostError::Unsupported(
++            "core commands cannot span multiple sections".into(),
++        ));
++    }
++    let paragraphs = &core
++        .document()
++        .sections
++        .get(start.section as usize)
++        .ok_or_else(|| NativeHostError::InvalidArgument("section is outside the document".into()))?
++        .paragraphs;
++    let mut spans = Vec::new();
++    for paragraph in start.paragraph..=end.paragraph {
++        let length = paragraphs
++            .get(paragraph as usize)
++            .ok_or_else(|| {
++                NativeHostError::InvalidArgument("paragraph is outside the document".into())
++            })?
++            .text
++            .chars()
++            .count();
++        let from = if paragraph == start.paragraph {
++            start.scalar_offset as usize
++        } else {
++            0
++        };
++        let to = if paragraph == end.paragraph {
++            end.scalar_offset as usize
++        } else {
++            length
++        };
++        spans.push(BodySpan {
++            section: start.section as usize,
++            paragraph: paragraph as usize,
++            start: from.min(length),
++            end: to.min(length),
++        });
++    }
++    Ok(spans)
++}
++
++fn ordered(selection: &NativeTextSelection) -> (&NativeTextPosition, &NativeTextPosition) {
++    let key = |position: &NativeTextPosition| {
++        (position.section, position.paragraph, position.scalar_offset)
++    };
++    if key(&selection.anchor) <= key(&selection.focus) {
++        (&selection.anchor, &selection.focus)
++    } else {
++        (&selection.focus, &selection.anchor)
++    }
++}
++
++fn require_body_position(position: &NativeTextPosition) -> Result<(), NativeHostError> {
++    if position.cell_path.is_empty() {
++        Ok(())
++    } else {
++        Err(NativeHostError::Unsupported(
++            "core commands inside table cells are not supported yet".into(),
++        ))
++    }
++}
++
++fn props_object(props: Value) -> Result<Map<String, Value>, NativeHostError> {
++    match props {
++        Value::Object(map) => Ok(map),
++        _ => Err(NativeHostError::InvalidArgument(
++            "props must be a JSON object".into(),
++        )),
++    }
++}
++
++/// `fontName` 을 문서 글꼴 ID 로 바꾼다. 없는 글꼴은 문서 글꼴 목록에 추가된다.
++fn resolve_font_name(
++    core: &mut DocumentCore,
++    props: &mut Map<String, Value>,
++) -> Result<(), NativeHostError> {
++    let Some(name) = props.remove("fontName") else {
++        return Ok(());
++    };
++    let name = name
++        .as_str()
++        .filter(|name| !name.trim().is_empty())
++        .ok_or_else(|| NativeHostError::InvalidArgument("fontName must be a font name".into()))?;
++    let id = core.find_or_create_font_id_native(name);
++    if id < 0 {
++        return Err(NativeHostError::InvalidArgument(format!(
++            "font is unavailable: {name}"
++        )));
++    }
++    props.insert("fontId".into(), Value::from(id));
++    Ok(())
++}
+diff --git a/src/native_host/mod.rs b/src/native_host/mod.rs
+index 821334f..8bbece2 100644
+--- a/src/native_host/mod.rs
++++ b/src/native_host/mod.rs
+@@ -6,6 +6,7 @@
+ pub mod accessibility;
+ pub mod clipboard;
+ pub mod commands;
++pub mod core_command;
+ pub mod editor;
+ pub mod fonts;
+ #[cfg(all(feature = "native-skia-d3d", target_os = "windows"))]

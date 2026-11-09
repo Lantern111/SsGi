@@ -1,0 +1,292 @@
+import CoreGraphics
+import Foundation
+
+/// 화면에서 들어온 편집 의도. 엔진 스레드에서 `EditingSession.perform` 으로 처리한다.
+nonisolated enum EditIntent: Sendable {
+    case click(page: Int, x: Double, y: Double, extend: Bool)
+    case drag(page: Int, x: Double, y: Double)
+    case insert(String)
+    /// 한글 등 입력기 조합 중인 글자 (확정 전).
+    case mark(String)
+    /// 조합 중인 글자를 그대로 확정.
+    case unmark
+    case command(EditCommand)
+    case undo
+    case redo
+    case paste(String)
+    case copy
+    case cut
+    case charFormat(CharFormatChange)
+    case paraFormat(ParaFormatChange)
+
+    /// 엔진이 기록한 편집이 앱의 실행 취소 목록에 들어가야 하는지.
+    var isUndoable: Bool {
+        switch self {
+        case .undo, .redo, .copy, .click, .drag: false
+        default: true
+        }
+    }
+
+    /// 실행 취소 메뉴에 보일 이름.
+    var undoActionName: String {
+        switch self {
+        case .charFormat: "글자 모양"
+        case .paraFormat: "문단 모양"
+        case .paste: "붙이기"
+        case .cut: "오려 두기"
+        default: "입력"
+        }
+    }
+}
+
+/// 편집 하나를 처리한 뒤의 상태. 메인 스레드의 `DocumentEditor` 가 이걸로 화면을 고친다.
+nonisolated struct EditSnapshot: Sendable {
+    var sequence: Int
+    var revision: UInt64
+    var pageCount: Int
+    /// 페이지 수가 바뀌었을 때만 채운다.
+    var pageSizes: [CGSize]?
+    var selection: TextSelection?
+    var caret: CaretRect?
+    var selectionRects: [SelectionRect]
+    var isComposing: Bool
+    var canUndo: Bool
+    var canRedo: Bool
+    var documentChanged: Bool
+    var historyChanged: Bool
+    var clipboardText: String?
+    /// 선택 시작(또는 커서) 위치의 서식.
+    var formatState: FormatState?
+}
+
+/// 열린 문서 하나의 편집 상태. **엔진 스레드에서만** 만들고 쓴다.
+///
+/// 리비전·조합 ID 같은 엔진 상태를 여기서 들고 있어서, 메인 스레드가 아직 결과를 받기 전에
+/// 다음 요청이 와도(예: 저장) 항상 최신 리비전으로 엔진을 부른다.
+nonisolated final class EditingSession: @unchecked Sendable {
+    private let engine: any DocumentEngine
+    private let session: any DocumentSession
+    private(set) var revision: UInt64
+    private(set) var pageCount: Int
+    private var selection: TextSelection?
+    private var isEditing = false
+    private var compositionID: UInt64?
+    private var preferredX: Double?
+    private var sequence = 0
+
+    init(engine: any DocumentEngine, data: Data) throws {
+        self.engine = engine
+        session = try engine.openSession(data: data, password: nil)
+        let info = try session.info()
+        revision = info.revision
+        pageCount = info.pageCount
+    }
+
+    func pageSizes() throws -> [CGSize] {
+        try (0..<pageCount).map { try session.pageSize($0) }
+    }
+
+    func render(page: Int, scale: CGFloat) throws -> (image: CGImage, revision: UInt64) {
+        (try session.renderPage(page, scale: scale), revision)
+    }
+
+    func close() {
+        session.close()
+    }
+
+    // MARK: - 편집
+
+    func perform(_ intent: EditIntent) throws -> EditSnapshot {
+        var documentChanged = false
+        var historyChanged = false
+        var clipboard: String?
+
+        func apply(_ outcome: EditOutcome) {
+            revision = outcome.revision
+            selection = outcome.selection
+            compositionID = outcome.compositionId
+            documentChanged = documentChanged || outcome.documentChanged
+            historyChanged = historyChanged || outcome.historyChanged
+        }
+
+        func ensureEditing() throws {
+            guard !isEditing else { return }
+            apply(try session.beginEdit(selection: selection ?? .caret(at: .documentStart), revision: revision))
+            isEditing = true
+        }
+
+        func select(_ newSelection: TextSelection) throws {
+            if isEditing {
+                apply(try session.setSelection(newSelection, revision: revision))
+            } else {
+                apply(try session.beginEdit(selection: newSelection, revision: revision))
+                isEditing = true
+            }
+        }
+
+        func commitComposition() throws {
+            if let id = compositionID {
+                apply(try session.commitComposition(id: id, revision: revision))
+            }
+        }
+
+        switch intent {
+        case let .click(page, x, y, extend):
+            let hit = try session.hitTest(page: page, x: x, y: y)
+            try commitComposition()
+            if extend, let current = selection {
+                try select(TextSelection(anchor: current.anchor, focus: hit.position))
+            } else {
+                try select(.caret(at: hit.position))
+            }
+            preferredX = nil
+
+        case let .drag(page, x, y):
+            let hit = try session.hitTest(page: page, x: x, y: y)
+            try select(TextSelection(anchor: selection?.anchor ?? hit.position, focus: hit.position))
+
+        case let .insert(text):
+            try ensureEditing()
+            if let id = compositionID {
+                apply(try session.updateComposition(id: id, text: text, revision: revision))
+                apply(try session.commitComposition(id: id, revision: revision))
+            } else {
+                apply(try session.replaceSelection(with: text, revision: revision))
+            }
+            preferredX = nil
+
+        case let .mark(text):
+            try ensureEditing()
+            if text.isEmpty {
+                if let id = compositionID {
+                    apply(try session.cancelComposition(id: id, revision: revision))
+                }
+            } else {
+                if compositionID == nil {
+                    apply(try session.beginComposition(revision: revision))
+                }
+                if let id = compositionID {
+                    apply(try session.updateComposition(id: id, text: text, revision: revision))
+                }
+            }
+
+        case .unmark:
+            try commitComposition()
+
+        case let .command(command):
+            try ensureEditing()
+            try commitComposition()
+            let result = try session.execute(
+                command, preferredX: command.isVertical ? preferredX : nil, revision: revision
+            )
+            apply(result.outcome)
+            preferredX = command.isVertical ? result.preferredX : nil
+
+        case .undo:
+            try ensureEditing()
+            try commitComposition()
+            apply(try session.undo(revision: revision))
+
+        case .redo:
+            try ensureEditing()
+            try commitComposition()
+            apply(try session.redo(revision: revision))
+
+        case let .paste(text):
+            try ensureEditing()
+            try commitComposition()
+            apply(try session.pasteText(text, revision: revision))
+
+        case .copy:
+            guard isEditing, let selection, !selection.isCollapsed else { break }
+            clipboard = try session.copySelection(revision: revision)
+
+        case .cut:
+            guard isEditing, let selection, !selection.isCollapsed else { break }
+            try commitComposition()
+            let result = try session.cutSelection(revision: revision)
+            clipboard = result.text
+            if let outcome = result.outcome { apply(outcome) }
+
+        case let .charFormat(change):
+            try ensureEditing()
+            try commitComposition()
+            apply(try session.applyCharFormat(change, revision: revision))
+
+        case let .paraFormat(change):
+            try ensureEditing()
+            try commitComposition()
+            apply(try session.applyParaFormat(change, revision: revision))
+        }
+
+        return try snapshot(documentChanged: documentChanged, historyChanged: historyChanged, clipboard: clipboard)
+    }
+
+    /// 지금 상태를 다시 읽는다. 리비전이 어긋나는 오류가 난 뒤에 쓴다.
+    func resync() throws -> EditSnapshot {
+        try snapshot(documentChanged: true, historyChanged: false, clipboard: nil)
+    }
+
+    private func snapshot(documentChanged: Bool, historyChanged: Bool, clipboard: String?) throws -> EditSnapshot {
+        sequence += 1
+        let info = try session.info()
+        revision = info.revision
+        var sizes: [CGSize]?
+        if info.pageCount != pageCount {
+            pageCount = info.pageCount
+            sizes = try pageSizes()
+        }
+        let caret = selection.flatMap { try? session.caretRect(for: $0.focus) }
+        let rects = selection.flatMap { $0.isCollapsed ? nil : try? session.selectionRects(for: $0) } ?? []
+        let format = selection.flatMap { try? session.formatState(at: Self.formatProbe(for: $0)) }
+        return EditSnapshot(
+            sequence: sequence, revision: revision, pageCount: pageCount, pageSizes: sizes,
+            selection: selection, caret: caret, selectionRects: rects,
+            isComposing: compositionID != nil, canUndo: info.canUndo, canRedo: info.canRedo,
+            documentChanged: documentChanged, historyChanged: historyChanged, clipboardText: clipboard,
+            formatState: format
+        )
+    }
+
+    /// 서식 표시는 선택 영역의 첫 글자 기준이다. 커서만 있으면 커서 앞 글자를 본다.
+    private static func formatProbe(for selection: TextSelection) -> TextPosition {
+        let ordered = [selection.anchor, selection.focus].sorted {
+            ($0.section, $0.paragraph, $0.scalarOffset) < ($1.section, $1.paragraph, $1.scalarOffset)
+        }
+        guard selection.isCollapsed else { return ordered[0] }
+        var position = selection.focus
+        if position.scalarOffset > 0 { position.scalarOffset -= 1 }
+        return position
+    }
+
+    // MARK: - 저장·내보내기
+
+    func prepareSave(as format: DocumentFormat) throws -> PreparedSave {
+        if let id = compositionID {
+            let outcome = try session.commitComposition(id: id, revision: revision)
+            revision = outcome.revision
+            compositionID = outcome.compositionId
+        }
+        return try session.prepareSave(as: format)
+    }
+
+    func acknowledgeSave(_ save: PreparedSave) throws {
+        try session.acknowledgeSave(save)
+    }
+
+    /// 편집 중인 내용 그대로 PDF 를 만든다. 문서의 '수정됨' 상태는 건드리지 않는다.
+    func exportPDF() throws -> URL {
+        let prepared = try prepareSave(as: .hwp)
+        try session.cancelSave(prepared)
+
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SsGi-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let input = folder.appendingPathComponent("document.hwp")
+        let output = folder.appendingPathComponent("document.pdf")
+        try prepared.data.write(to: input)
+        try engine.exportPDF(input: input, output: output, page: nil)
+        try? FileManager.default.removeItem(at: input)
+        return output
+    }
+}

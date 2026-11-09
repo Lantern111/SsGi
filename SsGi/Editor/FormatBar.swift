@@ -1,0 +1,253 @@
+import AppKit
+import SwiftUI
+
+/// 문서 창 위쪽의 서식 도구 모음 (한컴 한글의 서식 도구 상자에 해당).
+struct FormatBar: View {
+    let editor: DocumentEditor
+
+    private var state: FormatState { editor.formatState ?? FormatState() }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            FontNameMenu(editor: editor, current: state.fontName)
+            FontSizeField(editor: editor, current: state.fontSize)
+
+            Divider().frame(height: 18)
+
+            ControlGroup {
+                formatToggle("진하게 (⌘B)", symbol: "bold", isOn: state.bold, action: editor.toggleBold)
+                formatToggle("기울임 (⌘I)", symbol: "italic", isOn: state.italic, action: editor.toggleItalic)
+                formatToggle("밑줄 (⌘U)", symbol: "underline", isOn: state.underline,
+                             action: editor.toggleUnderline)
+                formatToggle("취소선 (⇧⌘X)", symbol: "strikethrough", isOn: state.strikethrough,
+                             action: editor.toggleStrikethrough)
+            }
+            .fixedSize()
+
+            TextColorPicker(editor: editor, hex: state.textColor)
+            HighlightMenu(editor: editor)
+
+            Divider().frame(height: 18)
+
+            ControlGroup {
+                ForEach(ParagraphAlignment.allCases) { alignment in
+                    formatToggle(alignment.label, symbol: alignment.symbol,
+                                 isOn: state.alignment == alignment) {
+                        editor.setAlignment(alignment)
+                    }
+                }
+            }
+            .fixedSize()
+
+            LineSpacingMenu(editor: editor, current: state.lineSpacingPercent)
+
+            Spacer(minLength: 8)
+
+            if let notice = editor.notice {
+                Label(notice, systemImage: "info.circle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .transition(.opacity)
+            }
+        }
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.bar)
+        .animation(.easeInOut(duration: 0.2), value: editor.notice)
+    }
+
+    private func formatToggle(
+        _ title: String, symbol: String, isOn: Bool, action: @escaping () -> Void
+    ) -> some View {
+        Toggle(isOn: Binding(get: { isOn }, set: { _ in action() })) {
+            Label(title, systemImage: symbol)
+                .labelStyle(.iconOnly)
+        }
+        .toggleStyle(.button)
+        .help(title)
+    }
+}
+
+// MARK: - 글꼴
+
+private struct FontNameMenu: View {
+    let editor: DocumentEditor
+    let current: String?
+
+    var body: some View {
+        Menu {
+            Section("한글 글꼴") {
+                ForEach(InstalledFonts.korean, id: \.self) { name in
+                    Button(name) { editor.setFontName(name) }
+                }
+            }
+            Section("그 밖의 글꼴") {
+                ForEach(InstalledFonts.others, id: \.self) { name in
+                    Button(name) { editor.setFontName(name) }
+                }
+            }
+        } label: {
+            Text(current ?? "글꼴")
+                .lineLimit(1)
+                .frame(width: 128, alignment: .leading)
+        }
+        .fixedSize()
+        .help("글꼴")
+    }
+}
+
+/// 이 맥에 설치된 글꼴 (표시 이름). 한글이 들어간 이름을 먼저 보여준다.
+private enum InstalledFonts {
+    static let all: [String] = {
+        let manager = NSFontManager.shared
+        let names = manager.availableFontFamilies.map { family in
+            manager.localizedName(forFamily: family, face: nil)
+        }
+        return Array(Set(names)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }()
+
+    static let korean = all.filter { $0.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) } }
+    static let others = all.filter { !korean.contains($0) }
+}
+
+private struct FontSizeField: View {
+    let editor: DocumentEditor
+    let current: Double?
+
+    @State private var text = ""
+    private static let presets: [Double] = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72]
+
+    var body: some View {
+        HStack(spacing: 2) {
+            TextField("크기", text: $text)
+                .frame(width: 38)
+                .multilineTextAlignment(.trailing)
+                .onSubmit(submit)
+            Menu {
+                ForEach(Self.presets, id: \.self) { size in
+                    Button(Self.format(size)) { editor.setFontSize(size) }
+                }
+            } label: {
+                Text("pt")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+        }
+        .help("글자 크기")
+        .onAppear { text = current.map(Self.format) ?? "" }
+        .onChange(of: current) { _, newValue in
+            text = newValue.map(Self.format) ?? ""
+        }
+    }
+
+    private func submit() {
+        guard let size = Double(text.trimmingCharacters(in: .whitespaces)), size > 0 else {
+            text = current.map(Self.format) ?? ""
+            return
+        }
+        editor.setFontSize(size)
+    }
+
+    nonisolated private static func format(_ size: Double) -> String {
+        size.rounded() == size ? String(Int(size)) : String(format: "%.1f", size)
+    }
+}
+
+// MARK: - 색
+
+private struct TextColorPicker: View {
+    let editor: DocumentEditor
+    let hex: String?
+
+    var body: some View {
+        ColorPicker(selection: Binding(
+            get: { Color(hex: hex) ?? .black },
+            set: { editor.setTextColor($0.hexString) }
+        ), supportsOpacity: false) {
+            Label("글자 색", systemImage: "character")
+        }
+        .labelsHidden()
+        .help("글자 색")
+    }
+}
+
+private struct HighlightMenu: View {
+    let editor: DocumentEditor
+
+    private static let colors: [(String, String)] = [
+        ("노랑", "#FFFF00"), ("연두", "#00FF00"), ("하늘", "#00FFFF"),
+        ("분홍", "#FF00FF"), ("주황", "#FFC000"),
+    ]
+
+    var body: some View {
+        Menu {
+            ForEach(Self.colors, id: \.1) { name, hex in
+                Button {
+                    editor.setHighlight(hex)
+                } label: {
+                    Label {
+                        Text(name)
+                    } icon: {
+                        Image(systemName: "circle.fill")
+                            .foregroundStyle(Color(hex: hex) ?? .yellow)
+                    }
+                }
+            }
+            Divider()
+            Button("형광펜 지우기") { editor.setHighlight(nil) }
+        } label: {
+            Label("형광펜", systemImage: "highlighter")
+                .labelStyle(.iconOnly)
+        }
+        .fixedSize()
+        .help("형광펜")
+    }
+}
+
+// MARK: - 줄 간격
+
+private struct LineSpacingMenu: View {
+    let editor: DocumentEditor
+    let current: Int?
+
+    private static let presets = [100, 130, 160, 180, 200, 300]
+
+    var body: some View {
+        Menu {
+            ForEach(Self.presets, id: \.self) { percent in
+                Button("\(percent)%") { editor.setLineSpacing(percent: percent) }
+            }
+        } label: {
+            Label(current.map { "\($0)%" } ?? "줄 간격", systemImage: "arrow.up.and.down.text.horizontal")
+        }
+        .fixedSize()
+        .help("줄 간격")
+    }
+}
+
+// MARK: - 색 변환
+
+extension Color {
+    /// "#RRGGBB" → Color
+    init?(hex: String?) {
+        guard var hex = hex?.trimmingCharacters(in: .whitespaces), !hex.isEmpty else { return nil }
+        if hex.hasPrefix("#") { hex.removeFirst() }
+        guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return nil }
+        self.init(
+            red: Double((value >> 16) & 0xFF) / 255,
+            green: Double((value >> 8) & 0xFF) / 255,
+            blue: Double(value & 0xFF) / 255
+        )
+    }
+
+    /// Color → "#RRGGBB" (sRGB)
+    var hexString: String {
+        let color = NSColor(self).usingColorSpace(.sRGB) ?? .black
+        let r = Int((color.redComponent * 255).rounded())
+        let g = Int((color.greenComponent * 255).rounded())
+        let b = Int((color.blueComponent * 255).rounded())
+        return String(format: "#%02X%02X%02X", r, g, b)
+    }
+}

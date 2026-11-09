@@ -1,0 +1,398 @@
+import AppKit
+import SwiftUI
+
+/// 문서 창의 페이지 영역. 확대·축소는 NSScrollView 배율로 처리한다.
+struct DocumentCanvas: NSViewRepresentable {
+    let editor: DocumentEditor
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.contentView = CenteringClipView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.allowsMagnification = true
+        scrollView.minMagnification = PagesView.minZoom
+        scrollView.maxMagnification = PagesView.maxZoom
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = .underPageBackgroundColor
+
+        let pages = PagesView(editor: editor)
+        scrollView.documentView = pages
+        pages.attach(to: scrollView)
+        editor.canvas = pages
+        return scrollView
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {}
+}
+
+/// 문서가 창보다 좁을 때 가운데 놓는다.
+final class CenteringClipView: NSClipView {
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        var rect = super.constrainBoundsRect(proposedBounds)
+        if let documentView, rect.width > documentView.frame.width {
+            rect.origin.x = (documentView.frame.width - rect.width) / 2
+        }
+        return rect
+    }
+}
+
+/// 페이지들을 위에서 아래로 그리고, 마우스·키보드·한글 입력을 편집기로 넘긴다.
+final class PagesView: NSView, NSTextInputClient {
+    static let minZoom: CGFloat = 0.25
+    static let maxZoom: CGFloat = 4
+
+    private let editor: DocumentEditor
+    private var pageFrames: [CGRect] = []
+    private let pageGap: CGFloat = 20
+    private let margin: CGFloat = 28
+
+    private var isFitWidth = false
+    private var isLiveMagnifying = false
+    private var didSetInitialZoom = false
+
+    private var caretVisible = true
+    private var blinkTimer: Timer?
+    private var markedText = ""
+
+    init(editor: DocumentEditor) {
+        self.editor = editor
+        super.init(frame: .zero)
+        layoutPages()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override var isOpaque: Bool { false }
+
+    private var magnification: CGFloat { enclosingScrollView?.magnification ?? 1 }
+
+    /// 화면에 필요한 렌더링 배율. 너무 자주 다시 그리지 않게 0.25 단위로 끊는다.
+    private var renderScale: CGFloat {
+        let raw = magnification * (window?.backingScaleFactor ?? 2)
+        return min(max((raw * 4).rounded() / 4, 0.5), 4)
+    }
+
+    // MARK: - 배치
+
+    func attach(to scrollView: NSScrollView) {
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(liveMagnifyWillStart),
+                           name: NSScrollView.willStartLiveMagnifyNotification, object: scrollView)
+        center.addObserver(self, selector: #selector(liveMagnifyDidEnd),
+                           name: NSScrollView.didEndLiveMagnifyNotification, object: scrollView)
+        scrollView.postsFrameChangedNotifications = true
+        center.addObserver(self, selector: #selector(scrollViewFrameDidChange),
+                           name: NSView.frameDidChangeNotification, object: scrollView)
+    }
+
+    func layoutPages() {
+        let sizes = editor.pageSizes
+        let maxWidth = sizes.map(\.width).max() ?? 600
+        var y = margin
+        pageFrames = sizes.map { size in
+            let frame = CGRect(x: margin + (maxWidth - size.width) / 2, y: y, width: size.width, height: size.height)
+            y += size.height + pageGap
+            return frame
+        }
+        setFrameSize(NSSize(width: maxWidth + margin * 2, height: max(y - pageGap + margin, margin * 2)))
+        window?.invalidateCursorRects(for: self)
+        needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil, !didSetInitialZoom else { return }
+        didSetInitialZoom = true
+        DispatchQueue.main.async { [weak self] in
+            self?.applyInitialZoom()
+            self?.window?.makeFirstResponder(self)
+        }
+    }
+
+    /// 처음 열 때: 페이지가 창보다 넓으면 폭에 맞추고, 아니면 100%.
+    private func applyInitialZoom() {
+        guard let scrollView = enclosingScrollView else { return }
+        if bounds.width > scrollView.contentSize.width {
+            fitWidth()
+        } else {
+            setZoom(1)
+        }
+        scroll(NSPoint(x: 0, y: 0))
+    }
+
+    // MARK: - 확대·축소
+
+    func zoom(by factor: CGFloat) {
+        setZoom(magnification * factor)
+    }
+
+    func setZoom(_ value: CGFloat, keepFitWidth: Bool = false) {
+        guard let scrollView = enclosingScrollView else { return }
+        isFitWidth = keepFitWidth
+        let clamped = min(max(value, Self.minZoom), Self.maxZoom)
+        let visible = visibleRect
+        scrollView.setMagnification(clamped, centeredAt: NSPoint(x: visible.midX, y: visible.midY))
+        zoomDidChange()
+    }
+
+    func fitWidth() {
+        guard let scrollView = enclosingScrollView, bounds.width > 0 else { return }
+        setZoom(scrollView.contentSize.width / bounds.width, keepFitWidth: true)
+    }
+
+    private func zoomDidChange() {
+        editor.zoomPercent = Int((magnification * 100).rounded())
+        editor.isFitWidth = isFitWidth
+        needsDisplay = true
+    }
+
+    @objc private func liveMagnifyWillStart(_ note: Notification) {
+        isLiveMagnifying = true
+        isFitWidth = false
+    }
+
+    @objc private func liveMagnifyDidEnd(_ note: Notification) {
+        isLiveMagnifying = false
+        zoomDidChange()
+    }
+
+    @objc private func scrollViewFrameDidChange(_ note: Notification) {
+        if isFitWidth { fitWidth() }
+    }
+
+    // MARK: - 편집기에서 오는 알림
+
+    func pageDidRender(_ page: Int) {
+        guard pageFrames.indices.contains(page) else { return }
+        setNeedsDisplay(pageFrames[page])
+    }
+
+    func documentContentDidChange() {
+        needsDisplay = true
+    }
+
+    func selectionDidChange(scrollToCaret: Bool) {
+        restartBlink()
+        needsDisplay = true
+        if scrollToCaret, let rect = caretRectInView() {
+            scrollToVisible(rect.insetBy(dx: -40, dy: -40))
+        }
+        inputContext?.invalidateCharacterCoordinates()
+    }
+
+    // MARK: - 그리기
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let scale = renderScale
+
+        for (index, frame) in pageFrames.enumerated() where frame.intersects(dirtyRect) {
+            context.saveGState()
+            context.setShadow(offset: CGSize(width: 0, height: 1), blur: 4,
+                              color: NSColor.black.withAlphaComponent(0.3).cgColor)
+            context.setFillColor(NSColor.white.cgColor)
+            context.fill(frame)
+            context.restoreGState()
+
+            if let page = editor.cachedPage(index) {
+                NSImage(cgImage: page.image, size: frame.size)
+                    .draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1,
+                          respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            }
+            if !isLiveMagnifying {
+                editor.ensureRender(page: index, scale: scale)
+            }
+        }
+
+        drawSelection()
+        drawCaret()
+        evictFarPages()
+    }
+
+    private func drawSelection() {
+        NSColor.selectedTextBackgroundColor.withAlphaComponent(0.45).setFill()
+        for rect in editor.selectionRects where pageFrames.indices.contains(rect.page) {
+            let origin = pageFrames[rect.page].origin
+            rect.bounds.cgRect.offsetBy(dx: origin.x, dy: origin.y).fill(using: .multiply)
+        }
+    }
+
+    private func drawCaret() {
+        guard caretVisible, window?.firstResponder === self, editor.selection?.isCollapsed ?? false,
+              let rect = caretRectInView()
+        else { return }
+        NSColor.black.setFill()
+        rect.fill()
+    }
+
+    private func caretRectInView() -> CGRect? {
+        guard let caret = editor.caret, pageFrames.indices.contains(caret.page) else { return nil }
+        let origin = pageFrames[caret.page].origin
+        let width = max(1.5 / magnification, 0.75)
+        return CGRect(x: origin.x + caret.x - width / 2, y: origin.y + caret.y, width: width, height: caret.height)
+    }
+
+    private func evictFarPages() {
+        let visible = visibleRect
+        let indices = pageFrames.indices.filter { pageFrames[$0].intersects(visible) }
+        guard let first = indices.first, let last = indices.last else { return }
+        editor.evictRenders(keeping: max(0, first - 2)...(last + 2))
+    }
+
+    override func resetCursorRects() {
+        for frame in pageFrames {
+            addCursorRect(frame, cursor: .iBeam)
+        }
+    }
+
+    // MARK: - 커서 깜빡임
+
+    override func becomeFirstResponder() -> Bool {
+        restartBlink()
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        blinkTimer?.invalidate()
+        blinkTimer = nil
+        needsDisplay = true
+        return true
+    }
+
+    private func restartBlink() {
+        caretVisible = true
+        blinkTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.55, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.caretVisible.toggle()
+                if let rect = self.caretRectInView() {
+                    self.setNeedsDisplay(rect.insetBy(dx: -2, dy: -2))
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        blinkTimer = timer
+    }
+
+    // MARK: - 마우스
+
+    private func pageLocation(for point: CGPoint) -> (page: Int, point: CGPoint)? {
+        guard !pageFrames.isEmpty else { return nil }
+        let index = pageFrames.firstIndex { point.y <= $0.maxY + pageGap / 2 } ?? pageFrames.count - 1
+        let frame = pageFrames[index]
+        let x = min(max(point.x - frame.minX, 0), frame.width)
+        let y = min(max(point.y - frame.minY, 0), frame.height)
+        return (index, CGPoint(x: x, y: y))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        guard let location = pageLocation(for: convert(event.locationInWindow, from: nil)) else { return }
+        editor.click(page: location.page, at: location.point, extend: event.modifierFlags.contains(.shift))
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        autoscroll(with: event)
+        guard let location = pageLocation(for: convert(event.locationInWindow, from: nil)) else { return }
+        editor.drag(page: location.page, to: location.point)
+    }
+
+    // MARK: - 키보드
+
+    override func keyDown(with event: NSEvent) {
+        if inputContext?.handleEvent(event) != true {
+            interpretKeyEvents([event])
+        }
+    }
+
+    override func doCommand(by selector: Selector) {
+        switch selector {
+        case #selector(moveLeft(_:)), #selector(moveBackward(_:)): editor.perform(.moveLeft(extend: false))
+        case #selector(moveRight(_:)), #selector(moveForward(_:)): editor.perform(.moveRight(extend: false))
+        case #selector(moveUp(_:)): editor.perform(.moveUp(extend: false))
+        case #selector(moveDown(_:)): editor.perform(.moveDown(extend: false))
+        case #selector(moveLeftAndModifySelection(_:)): editor.perform(.moveLeft(extend: true))
+        case #selector(moveRightAndModifySelection(_:)): editor.perform(.moveRight(extend: true))
+        case #selector(moveUpAndModifySelection(_:)): editor.perform(.moveUp(extend: true))
+        case #selector(moveDownAndModifySelection(_:)): editor.perform(.moveDown(extend: true))
+        case #selector(moveToBeginningOfLine(_:)), #selector(moveToLeftEndOfLine(_:)):
+            editor.perform(.lineStart(extend: false))
+        case #selector(moveToEndOfLine(_:)), #selector(moveToRightEndOfLine(_:)):
+            editor.perform(.lineEnd(extend: false))
+        case #selector(moveToBeginningOfLineAndModifySelection(_:)),
+             #selector(moveToLeftEndOfLineAndModifySelection(_:)):
+            editor.perform(.lineStart(extend: true))
+        case #selector(moveToEndOfLineAndModifySelection(_:)),
+             #selector(moveToRightEndOfLineAndModifySelection(_:)):
+            editor.perform(.lineEnd(extend: true))
+        case #selector(deleteBackward(_:)): editor.perform(.deleteBackward)
+        case #selector(deleteForward(_:)): editor.perform(.deleteForward)
+        case #selector(insertNewline(_:)), #selector(insertLineBreak(_:)): editor.perform(.splitParagraph)
+        case #selector(insertTab(_:)): editor.insertText("\t")
+        default: break
+        }
+    }
+
+    @objc func copy(_ sender: Any?) { editor.copy() }
+    @objc func cut(_ sender: Any?) { editor.cut() }
+    @objc func paste(_ sender: Any?) { editor.paste() }
+    override func selectAll(_ sender: Any?) { editor.perform(.selectAll) }
+
+    // MARK: - NSTextInputClient (한글 입력기)
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let text = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        markedText = ""
+        guard !text.isEmpty else { return }
+        editor.insertText(text)
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let text = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        markedText = text
+        editor.setMarkedText(text)
+    }
+
+    func unmarkText() {
+        markedText = ""
+        editor.unmarkText()
+    }
+
+    func selectedRange() -> NSRange {
+        NSRange(location: (markedText as NSString).length, length: 0)
+    }
+
+    func markedRange() -> NSRange {
+        markedText.isEmpty ? NSRange(location: NSNotFound, length: 0)
+            : NSRange(location: 0, length: (markedText as NSString).length)
+    }
+
+    func hasMarkedText() -> Bool {
+        !markedText.isEmpty
+    }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        nil
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        []
+    }
+
+    /// 입력기 후보 창을 커서 옆에 띄우기 위한 화면 좌표.
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        guard let window else { return .zero }
+        let rect = caretRectInView() ?? CGRect(x: visibleRect.midX, y: visibleRect.midY, width: 1, height: 16)
+        return window.convertToScreen(convert(rect, to: nil))
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        0
+    }
+}

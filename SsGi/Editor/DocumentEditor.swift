@@ -1,0 +1,352 @@
+import AppKit
+import Observation
+import SwiftUI
+
+/// 문서 창 하나의 편집기 상태 (메인 스레드).
+///
+/// 엔진 호출은 모두 `EngineThread` 로 보내고, 결과만 받아서 화면 상태를 고친다.
+/// 엔진이 바쁜 동안 들어온 입력은 합쳐서(타자는 이어 붙이고, 한글 조합은 마지막 상태만) 한 번에 보낸다.
+@Observable
+final class DocumentEditor {
+    enum Status: Equatable {
+        case loading
+        case ready
+        case failed(String)
+    }
+
+    private(set) var status: Status = .loading
+    private(set) var pageSizes: [CGSize] = []
+    private(set) var revision: UInt64 = 0
+    private(set) var selection: TextSelection?
+    private(set) var caret: CaretRect?
+    private(set) var selectionRects: [SelectionRect] = []
+    private(set) var isComposing = false
+    private(set) var canUndo = false
+    private(set) var canRedo = false
+    /// 커서·선택 위치의 서식 (서식 도구 모음 표시용).
+    private(set) var formatState: FormatState?
+    /// 잠깐 보여줄 안내 (예: 글자를 먼저 선택하세요).
+    private(set) var notice: String?
+    @ObservationIgnored private var noticeTask: Task<Void, Never>?
+
+    var hasSelection: Bool { selection.map { !$0.isCollapsed } ?? false }
+    /// 엔진이 편집을 처리하는 중 (느린 문서에서 툴바에 표시).
+    private(set) var isBusy = false
+    private(set) var isExporting = false
+
+    /// 화면이 알려 주는 현재 배율과 '폭에 맞추기' 상태 (툴바 표시용).
+    var zoomPercent = 100
+    var isFitWidth = false
+
+    var displayName = "문서"
+
+    @ObservationIgnored weak var canvas: PagesView?
+    @ObservationIgnored weak var undoManager: UndoManager?
+
+    @ObservationIgnored private var editing: EditingSession?
+    @ObservationIgnored private var pending: [EditIntent] = []
+    @ObservationIgnored private var isPumping = false
+    @ObservationIgnored private var appliedSequence = 0
+
+    @ObservationIgnored private var renderCache: [Int: RenderedPage] = [:]
+    @ObservationIgnored private var rendersInFlight: Set<Int> = []
+    @ObservationIgnored private var failedRenders: [Int: UInt64] = [:]
+
+    struct RenderedPage {
+        let image: CGImage
+        let scale: CGFloat
+        let revision: UInt64
+    }
+
+    var isReady: Bool { status == .ready }
+
+    // MARK: - 열기·닫기
+
+    func open(data: Data) async {
+        do {
+            guard let engine = EngineRegistry.current else { throw EngineError.engineUnavailable }
+            let (editing, sizes) = try await EngineThread.shared.run {
+                let session = try EditingSession(engine: engine, data: data)
+                return (session, try session.pageSizes())
+            }
+            self.editing = editing
+            revision = editing.revision
+            pageSizes = sizes
+            status = .ready
+        } catch {
+            status = .failed(error.localizedDescription)
+        }
+    }
+
+    func close() {
+        guard let editing else { return }
+        self.editing = nil
+        EngineThread.shared.enqueue { editing.close() }
+    }
+
+    // MARK: - 렌더링
+
+    func cachedPage(_ index: Int) -> RenderedPage? {
+        renderCache[index]
+    }
+
+    /// 화면에 필요한 해상도의 최신 렌더링이 없으면 엔진에 요청한다.
+    func ensureRender(page: Int, scale: CGFloat) {
+        if let cached = renderCache[page], cached.revision == revision, abs(cached.scale - scale) < 0.01 {
+            return
+        }
+        guard let editing, !rendersInFlight.contains(page), failedRenders[page] != revision else { return }
+        rendersInFlight.insert(page)
+        Task {
+            defer { rendersInFlight.remove(page) }
+            do {
+                let result = try await EngineThread.shared.run { try editing.render(page: page, scale: scale) }
+                renderCache[page] = RenderedPage(image: result.image, scale: scale, revision: result.revision)
+                canvas?.pageDidRender(page)
+            } catch {
+                failedRenders[page] = revision
+            }
+        }
+    }
+
+    /// 화면에서 먼 페이지의 렌더링을 버려 메모리를 아낀다.
+    func evictRenders(keeping range: ClosedRange<Int>) {
+        for page in renderCache.keys where !range.contains(page) {
+            renderCache[page] = nil
+        }
+    }
+
+    // MARK: - 편집 의도
+
+    func click(page: Int, at point: CGPoint, extend: Bool) {
+        enqueue(.click(page: page, x: point.x, y: point.y, extend: extend))
+    }
+
+    func drag(page: Int, to point: CGPoint) {
+        enqueue(.drag(page: page, x: point.x, y: point.y))
+    }
+
+    func insertText(_ text: String) { enqueue(.insert(text)) }
+    func setMarkedText(_ text: String) { enqueue(.mark(text)) }
+    func unmarkText() { enqueue(.unmark) }
+    func perform(_ command: EditCommand) { enqueue(.command(command)) }
+    func copy() { enqueue(.copy) }
+    func cut() { enqueue(.cut) }
+
+    func paste() {
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
+        enqueue(.paste(text))
+    }
+
+    private func enqueue(_ intent: EditIntent) {
+        guard isReady else { return }
+        switch intent {
+        case let .insert(text):
+            // 확정된 글자가 오면 그 전의 조합 상태는 보낼 필요가 없다.
+            while case .mark? = pending.last { pending.removeLast() }
+            if case let .insert(previous)? = pending.last {
+                pending[pending.count - 1] = .insert(previous + text)
+            } else {
+                pending.append(intent)
+            }
+        case .mark:
+            if case .mark? = pending.last {
+                pending[pending.count - 1] = intent
+            } else {
+                pending.append(intent)
+            }
+        case .drag:
+            if case .drag? = pending.last {
+                pending[pending.count - 1] = intent
+            } else {
+                pending.append(intent)
+            }
+        case let .charFormat(change):
+            // 색 고르기처럼 연달아 오는 변경은 하나로 합친다.
+            if case let .charFormat(previous)? = pending.last {
+                pending[pending.count - 1] = .charFormat(previous.merged(with: change))
+            } else {
+                pending.append(intent)
+            }
+        case let .paraFormat(change):
+            if case let .paraFormat(previous)? = pending.last {
+                pending[pending.count - 1] = .paraFormat(previous.merged(with: change))
+            } else {
+                pending.append(intent)
+            }
+        default:
+            pending.append(intent)
+        }
+        pump()
+    }
+
+    private func pump() {
+        guard !isPumping, let editing else { return }
+        isPumping = true
+        Task {
+            // 짧은 편집에는 진행 표시를 띄우지 않는다.
+            let busyTimer = Task {
+                try await Task.sleep(for: .milliseconds(250))
+                isBusy = true
+            }
+            while !pending.isEmpty {
+                let intent = pending.removeFirst()
+                do {
+                    let snapshot = try await EngineThread.shared.run { try editing.perform(intent) }
+                    apply(snapshot, for: intent)
+                } catch {
+                    await recover(editing)
+                }
+            }
+            busyTimer.cancel()
+            isBusy = false
+            isPumping = false
+        }
+    }
+
+    /// 리비전이 어긋나는 등 편집이 실패하면 엔진 상태를 다시 읽어 맞춘다.
+    private func recover(_ editing: EditingSession) async {
+        NSSound.beep()
+        if let snapshot = try? await EngineThread.shared.run({ try editing.resync() }) {
+            apply(snapshot, for: nil)
+        }
+    }
+
+    private func apply(_ snapshot: EditSnapshot, for intent: EditIntent?) {
+        guard snapshot.sequence > appliedSequence else { return }
+        appliedSequence = snapshot.sequence
+
+        revision = snapshot.revision
+        selection = snapshot.selection
+        caret = snapshot.caret
+        selectionRects = snapshot.selectionRects
+        isComposing = snapshot.isComposing
+        canUndo = snapshot.canUndo
+        canRedo = snapshot.canRedo
+        if let format = snapshot.formatState {
+            formatState = format
+        }
+
+        if let sizes = snapshot.pageSizes {
+            pageSizes = sizes
+            renderCache = renderCache.filter { $0.key < sizes.count }
+            canvas?.layoutPages()
+        }
+        if snapshot.documentChanged {
+            failedRenders.removeAll()
+            canvas?.documentContentDidChange()
+        }
+        if snapshot.historyChanged, let intent, intent.isUndoable {
+            registerUndo(actionName: intent.undoActionName)
+        }
+        if let text = snapshot.clipboardText {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+        canvas?.selectionDidChange(scrollToCaret: intent.map(Self.scrollsToCaret) ?? false)
+    }
+
+    nonisolated private static func scrollsToCaret(_ intent: EditIntent) -> Bool {
+        switch intent {
+        case .click, .drag, .copy: false
+        default: true
+        }
+    }
+
+    // MARK: - 실행 취소
+
+    /// 엔진의 실행 취소 기록을 macOS 실행 취소(⌘Z)와 연결한다.
+    /// 등록되면 문서가 '수정됨'으로 표시되어 저장 확인도 뜬다.
+    private func registerUndo(actionName: String, isRedo: Bool = false) {
+        guard let undoManager else { return }
+        undoManager.registerUndo(withTarget: self) { editor in
+            MainActor.assumeIsolated {
+                editor.enqueue(isRedo ? .redo : .undo)
+                editor.registerUndo(actionName: actionName, isRedo: !isRedo)
+            }
+        }
+        undoManager.setActionName(actionName)
+    }
+
+    // MARK: - 서식
+
+    func toggleBold() { applyChar(CharFormatChange(bold: !(formatState?.bold ?? false))) }
+    func toggleItalic() { applyChar(CharFormatChange(italic: !(formatState?.italic ?? false))) }
+    func toggleUnderline() { applyChar(CharFormatChange(underline: !(formatState?.underline ?? false))) }
+    func toggleStrikethrough() {
+        applyChar(CharFormatChange(strikethrough: !(formatState?.strikethrough ?? false)))
+    }
+    func toggleSuperscript() { applyChar(CharFormatChange(isSuperscript: !(formatState?.isSuperscript ?? false))) }
+    func toggleSubscript() { applyChar(CharFormatChange(isSubscript: !(formatState?.isSubscript ?? false))) }
+    func setFontName(_ name: String) { applyChar(CharFormatChange(fontName: name)) }
+    func setFontSize(_ points: Double) { applyChar(CharFormatChange(fontSize: min(max(points, 1), 4096))) }
+    func setTextColor(_ hex: String) { applyChar(CharFormatChange(textColor: hex)) }
+    func setHighlight(_ hex: String?) { applyChar(CharFormatChange(shadeColor: hex ?? "none")) }
+
+    func setAlignment(_ alignment: ParagraphAlignment) {
+        enqueue(.paraFormat(ParaFormatChange(alignment: alignment)))
+    }
+
+    func setLineSpacing(percent: Int) {
+        enqueue(.paraFormat(ParaFormatChange(lineSpacingPercent: percent)))
+    }
+
+    /// 글자 모양은 선택한 글자에만 적용된다. 커서만 있으면 안내를 띄운다.
+    private func applyChar(_ change: CharFormatChange) {
+        guard hasSelection else {
+            show(notice: "글자를 먼저 선택하세요")
+            return
+        }
+        enqueue(.charFormat(change))
+    }
+
+    private func show(notice message: String) {
+        NSSound.beep()
+        notice = message
+        noticeTask?.cancel()
+        noticeTask = Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            notice = nil
+        }
+    }
+
+    // MARK: - 저장·내보내기
+
+    /// 저장 직전에 아직 보내지 않은 입력을 모두 반영하고 문서 바이트를 만든다.
+    func saveSnapshot(as format: DocumentFormat) throws -> Data {
+        guard let editing else { throw EngineError.notReady }
+        let queued = pending
+        pending.removeAll()
+        for intent in queued {
+            if let snapshot = try? EngineThread.shared.sync({ try editing.perform(intent) }) {
+                apply(snapshot, for: intent)
+            }
+        }
+        let prepared = try EngineThread.shared.sync { try editing.prepareSave(as: format) }
+        // SwiftUI는 파일을 다 쓴 시점을 알려주지 않아서, 바이트를 받은 즉시 확정한다.
+        try EngineThread.shared.sync { try editing.acknowledgeSave(prepared) }
+        return prepared.data
+    }
+
+    /// 편집 중인 내용으로 임시 PDF 파일을 만든다.
+    func makePDF() async throws -> URL {
+        guard let editing else { throw EngineError.notReady }
+        isExporting = true
+        defer { isExporting = false }
+        return try await EngineThread.shared.run { try editing.exportPDF() }
+    }
+
+    // MARK: - 확대·축소 (화면에 맡긴다)
+
+    func zoomIn() { canvas?.zoom(by: 1.25) }
+    func zoomOut() { canvas?.zoom(by: 1 / 1.25) }
+    func zoomToActualSize() { canvas?.setZoom(1) }
+    func zoomToFitWidth() { canvas?.fitWidth() }
+    func setZoom(percent: Int) { canvas?.setZoom(CGFloat(percent) / 100) }
+}
+
+extension FocusedValues {
+    /// 지금 앞에 있는 문서 창의 편집기 (메뉴 명령에서 쓴다).
+    @Entry var documentEditor: DocumentEditor?
+}

@@ -5,80 +5,101 @@ struct ContentView: View {
     let fileURL: URL?
 
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         Group {
-            if let session = document.session {
-                PageListView(session: session)
+            if let editor = document.editor {
+                EditorScreen(editor: editor, document: document, fileURL: fileURL)
             } else {
-                DocumentInfoView(document: document, fileURL: fileURL)
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(minWidth: 600, minHeight: 500)
         .task {
             AppState.shared.openWindow = openWindow
-            document.openSessionIfNeeded()
+            document.openEditorIfNeeded(
+                undoManager: undoManager,
+                displayName: fileURL?.deletingPathExtension().lastPathComponent ?? "새 문서"
+            )
+        }
+        .onChange(of: undoManager) { _, newValue in
+            document.editor?.undoManager = newValue
+        }
+        .onChange(of: fileURL) { _, newValue in
+            document.editor?.displayName = newValue?.deletingPathExtension().lastPathComponent ?? "새 문서"
         }
     }
 }
 
-/// 엔진이 연결되면 페이지를 위에서 아래로 이어서 보여준다.
-private struct PageListView: View {
-    let session: any DocumentSession
-    @Environment(\.displayScale) private var displayScale
+private struct EditorScreen: View {
+    let editor: DocumentEditor
+    @ObservedObject var document: HWPDocument
+    let fileURL: URL?
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 16) {
-                ForEach(0..<session.pageCount, id: \.self) { index in
-                    PageView(session: session, index: index, scale: displayScale)
-                }
+        switch editor.status {
+        case .loading:
+            ProgressView("문서를 여는 중…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case let .failed(message):
+            DocumentInfoView(document: document, fileURL: fileURL, message: message)
+        case .ready:
+            VStack(spacing: 0) {
+                FormatBar(editor: editor)
+                Divider()
+                DocumentCanvas(editor: editor)
             }
-            .padding(24)
-        }
-        .background(Color(nsColor: .underPageBackgroundColor))
-    }
-}
-
-private struct PageView: View {
-    let session: any DocumentSession
-    let index: Int
-    let scale: CGFloat
-
-    @State private var image: CGImage?
-    @State private var errorMessage: String?
-
-    /// A4 (96dpi). 실제 크기는 엔진에 물어본다.
-    private var size: CGSize {
-        (try? session.pageSize(index)) ?? CGSize(width: 794, height: 1123)
-    }
-
-    var body: some View {
-        Group {
-            if let image {
-                Image(decorative: image, scale: scale)
-            } else {
-                Group {
-                    if let errorMessage {
-                        Text("\(index + 1)쪽을 그리지 못했어요\n\(errorMessage)")
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding()
-                    } else {
-                        ProgressView()
+                .focusedSceneValue(\.documentEditor, editor)
+                .toolbar {
+                    ToolbarItem(placement: .status) {
+                        if editor.isBusy || editor.isExporting {
+                            ProgressView()
+                                .controlSize(.small)
+                                .help(editor.isExporting ? "PDF를 만드는 중" : "편집 내용을 반영하는 중")
+                        }
+                    }
+                    ToolbarItemGroup {
+                        ZoomControl(editor: editor)
                     }
                 }
-                .frame(width: size.width, height: size.height)
-                .background(Color.white)
-            }
         }
-        .shadow(color: .black.opacity(0.2), radius: 3, y: 1)
-        .task(id: scale) {
-            do {
-                image = try session.renderPage(index, scale: scale)
-            } catch {
-                errorMessage = error.localizedDescription
+    }
+}
+
+/// 툴바의 확대·축소 버튼.
+private struct ZoomControl: View {
+    let editor: DocumentEditor
+
+    var body: some View {
+        ControlGroup {
+            Button {
+                editor.zoomOut()
+            } label: {
+                Label("축소", systemImage: "minus.magnifyingglass")
             }
+            .help("축소 (⌘-)")
+
+            Menu {
+                Button("폭에 맞추기") { editor.zoomToFitWidth() }
+                Divider()
+                ForEach([50, 75, 100, 125, 150, 200, 300], id: \.self) { percent in
+                    Button("\(percent)%") { editor.setZoom(percent: percent) }
+                }
+            } label: {
+                Text(editor.isFitWidth ? "폭 맞춤" : "\(editor.zoomPercent)%")
+                    .monospacedDigit()
+                    .frame(minWidth: 48)
+            }
+            .help("배율")
+
+            Button {
+                editor.zoomIn()
+            } label: {
+                Label("확대", systemImage: "plus.magnifyingglass")
+            }
+            .help("확대 (⌘+)")
         }
     }
 }
@@ -87,6 +108,7 @@ private struct PageView: View {
 private struct DocumentInfoView: View {
     @ObservedObject var document: HWPDocument
     let fileURL: URL?
+    let message: String
 
     var body: some View {
         VStack(spacing: 16) {
@@ -102,18 +124,12 @@ private struct DocumentInfoView: View {
                 LabeledContent("크기", value: document.sourceData.count.formatted(.byteCount(style: .file)))
             }
 
-            if let message = document.sessionError {
-                Text(message)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
+            Text(message)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
         }
         .frame(maxWidth: 360)
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-}
-
-#Preview {
-    ContentView(document: HWPDocument(), fileURL: nil)
 }
