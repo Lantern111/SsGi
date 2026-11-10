@@ -543,10 +543,10 @@ index c0e3ac5..f936e9d 100644
                  text.chars().count()
 diff --git a/src/native_host/core_command.rs b/src/native_host/core_command.rs
 new file mode 100644
-index 0000000..e8ea511
+index 0000000..f1fdc74
 --- /dev/null
 +++ b/src/native_host/core_command.rs
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,592 @@
 +//! 네이티브 호스트의 문서 코어 명령.
 +//!
 +//! 글자·문단 모양처럼 문서 코어에 이미 있는 편집 기능을 네이티브 편집기의
@@ -769,30 +769,79 @@ index 0000000..e8ea511
 +}
 +
 +/// 본문 문단의 컨트롤 가운데 `kinds` 갈래를 모두 지우고 지운 개수를 돌려준다.
-+/// 같은 문단 안에서는 뒤에서부터 지워 앞 컨트롤 번호가 밀리지 않게 한다.
++///
++/// 컨트롤을 하나씩 지우면 매번 구역 전체를 다시 조판·쪽 나누기 해서 수백 개면 1분 가까이 걸린다.
++/// 그래서 따로 정리할 것이 없는 갈래(각주·책갈피 밖의 표시 부호 등)는 문단마다 한꺼번에 빼고
++/// 문단 배치를 한 번 다시 잡은 뒤 구역마다 한 번 조판하고, 쪽 나누기는 마지막에 한 번만 한다.
++/// 표·그림·도형·수식·책갈피는 엔진의 전용 삭제 함수(정리 작업 포함)를 batch 모드로 부른다.
 +fn delete_controls(core: &mut DocumentCore, kinds: &[String]) -> Result<usize, NativeHostError> {
++    let was_batch = core.batch_mode;
++    core.batch_mode = true;
++    let result = delete_controls_batched(core, kinds);
++    core.batch_mode = was_batch;
++    core.paginate_if_needed();
++    result
++}
++
++fn delete_controls_batched(
++    core: &mut DocumentCore,
++    kinds: &[String],
++) -> Result<usize, NativeHostError> {
++    let wanted = |kind: &str| kinds.iter().any(|wanted| wanted == kind);
++    let dedicated = |kind: &str| matches!(kind, "table" | "picture" | "shape" | "equation" | "bookmark");
 +    let mut deleted = 0;
-+    for section in 0..core.document().sections.len() {
-+        for paragraph in (0..core.document().sections[section].paragraphs.len()).rev() {
-+            let count = core.document().sections[section].paragraphs[paragraph].controls.len();
++    for section in 0..core.document.sections.len() {
++        let mut recompose = false;
++        for paragraph in (0..core.document.sections[section].paragraphs.len()).rev() {
++            // 1) 따로 정리할 것이 없는 갈래: 컨트롤만 뺀다 (뒤에서부터라 앞 번호는 그대로).
++            let count = core.document.sections[section].paragraphs[paragraph].controls.len();
++            let mut removed = false;
 +            for control in (0..count).rev() {
-+                let Some(kind) = core.document().sections[section].paragraphs[paragraph]
++                let kind = core.document.sections[section].paragraphs[paragraph]
++                    .controls
++                    .get(control)
++                    .and_then(control_kind);
++                if kind.is_some_and(|kind| wanted(kind) && !dedicated(kind)) {
++                    core.document.sections[section].paragraphs[paragraph].remove_control(control);
++                    removed = true;
++                    deleted += 1;
++                }
++            }
++            if removed {
++                // 엔진의 컨트롤 삭제(delete_control_native)와 같은 순서로 문단 배치를 다시 잡는다.
++                let stored_end = crate::renderer::composer::paragraph_flow_end(
++                    &core.document.sections[section].paragraphs[paragraph],
++                );
++                core.reflow_paragraph(section, paragraph);
++                let hwp3_layout = core.document.layout_profile().hwp3_layout();
++                crate::renderer::composer::recalculate_section_vpos(
++                    &mut core.document.sections[section].paragraphs,
++                    paragraph,
++                    None,
++                    stored_end,
++                    &core.styles,
++                    core.dpi,
++                    hwp3_layout,
++                );
++                recompose = true;
++            }
++            // 2) 정리할 것이 있는 갈래: 전용 삭제 함수 (batch 모드라 쪽 나누기는 건너뛴다).
++            let count = core.document.sections[section].paragraphs[paragraph].controls.len();
++            for control in (0..count).rev() {
++                let Some(kind) = core.document.sections[section].paragraphs[paragraph]
 +                    .controls
 +                    .get(control)
 +                    .and_then(control_kind)
++                    .filter(|kind| wanted(kind) && dedicated(kind))
 +                else {
 +                    continue;
 +                };
-+                if !kinds.iter().any(|wanted| wanted == kind) {
-+                    continue;
-+                }
 +                let result = match kind {
 +                    "table" => core.delete_table_control_native(section, paragraph, control)?,
 +                    "picture" => core.delete_picture_control_native(section, paragraph, control)?,
 +                    "shape" => core.delete_shape_control_native(section, paragraph, control)?,
 +                    "equation" => core.delete_equation_control_native(section, paragraph, control)?,
-+                    "bookmark" => core.delete_bookmark_native(section, paragraph, control)?,
-+                    _ => core.delete_control_native(section, paragraph, control)?,
++                    _ => core.delete_bookmark_native(section, paragraph, control)?,
 +                };
 +                if result.contains("\"ok\":false") {
 +                    return Err(NativeHostError::Core(crate::error::HwpError::RenderError(
@@ -801,6 +850,10 @@ index 0000000..e8ea511
 +                }
 +                deleted += 1;
 +            }
++        }
++        if recompose {
++            core.document.sections[section].raw_stream = None;
++            core.recompose_section(section);
 +        }
 +    }
 +    Ok(deleted)

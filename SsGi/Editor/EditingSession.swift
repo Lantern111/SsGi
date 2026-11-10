@@ -27,11 +27,13 @@ nonisolated enum EditIntent: Sendable {
     case applyStyle(char: CharFormatChange, para: ParaFormatChange)
     /// 조판 부호 지우기: 고른 갈래를 문서 전체에서 지운다.
     case deleteLayoutCodes([String])
+    /// Tab/⇧Tab: 표의 다음·앞 칸 처음으로 커서를 옮긴다.
+    case moveToCell(TextPosition)
 
     /// 엔진이 기록한 편집이 앱의 실행 취소 목록에 들어가야 하는지.
     var isUndoable: Bool {
         switch self {
-        case .undo, .redo, .copy, .click, .drag, .select: false
+        case .undo, .redo, .copy, .click, .drag, .select, .moveToCell: false
         default: true
         }
     }
@@ -47,6 +49,17 @@ nonisolated enum EditIntent: Sendable {
         case .replaceAll: "모두 바꾸기"
         case .deleteLayoutCodes: "조판 부호 지우기"
         default: "입력"
+        }
+    }
+}
+
+/// 사용자에게 안내만 하면 되는 편집 실패.
+nonisolated enum EditNotice: Error {
+    case lastCell
+
+    var message: String {
+        switch self {
+        case .lastCell: "마지막 칸이에요"
         }
     }
 }
@@ -243,6 +256,15 @@ nonisolated final class EditingSession: @unchecked Sendable {
             try ensureEditing()
             try commitComposition()
             apply(try session.replaceAll(text, with: replacement, caseSensitive: caseSensitive, revision: revision))
+
+        case let .moveToCell(target):
+            try commitComposition()
+            do {
+                try select(.caret(at: target))
+            } catch let RhwpError.failed(_, message) where message.contains("outside the document") {
+                throw EditNotice.lastCell
+            }
+            preferredX = nil
 
         case let .deleteLayoutCodes(kinds):
             try ensureEditing()

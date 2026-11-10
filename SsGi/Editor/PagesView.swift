@@ -342,7 +342,12 @@ final class PagesView: NSView, NSTextInputClient {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        guard let location = pageLocation(for: convert(event.locationInWindow, from: nil)) else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        // 쪽 위아래·쪽 사이 빈 곳을 누르면 아무것도 하지 않는다. 쪽 가장자리로 옮겨 계산하면
+        // 머리말 영역을 누른 것이 되어 "고칠 수 없어요" 안내가 뜬다. 줄 왼쪽·오른쪽 빈 곳은 그대로 줄로 간다.
+        guard pageFrames.contains(where: { $0.minY <= point.y && point.y <= $0.maxY }),
+              let location = pageLocation(for: point)
+        else { return }
         editor.click(page: location.page, at: location.point, extend: event.modifierFlags.contains(.shift))
     }
 

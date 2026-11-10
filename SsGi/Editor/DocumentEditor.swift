@@ -264,7 +264,7 @@ final class DocumentEditor {
         }
         let cell = Int(leaf.cell) + (forward ? 1 : -1)
         guard cell >= 0 else {
-            NSSound.beep()
+            show(notice: "첫 칸이에요")
             return
         }
         var target = focus
@@ -272,7 +272,7 @@ final class DocumentEditor {
             control: leaf.control, cell: UInt32(cell), paragraph: 0
         )
         target.scalarOffset = 0
-        enqueue(.select(.caret(at: target)))
+        enqueue(.moveToCell(target))
     }
 
     // MARK: 쪽 이동
@@ -345,7 +345,7 @@ final class DocumentEditor {
                     let snapshot = try await EngineThread.shared.run { try editing.perform(intent) }
                     apply(snapshot, for: intent)
                 } catch {
-                    await recover(editing, after: error)
+                    await recover(editing, after: error, in: intent)
                 }
             }
             busyTimer.cancel()
@@ -356,9 +356,13 @@ final class DocumentEditor {
 
     /// 리비전이 어긋나는 등 편집이 실패하면 엔진 상태를 다시 읽어 맞춘다.
     /// 엔진이 아직 못 하는 편집이면 이유를 짧게 알려 준다.
-    private func recover(_ editing: EditingSession, after error: Error) async {
-        Self.logger.error("편집 실패: \(String(describing: error), privacy: .public)")
-        if let message = (error as? RhwpError)?.userNotice {
+    private func recover(_ editing: EditingSession, after error: Error, in intent: EditIntent? = nil) async {
+        // 입력한 글자가 시스템 기록에 남지 않게 편집 종류 이름만 남긴다.
+        let kind = intent.map { String(String(describing: $0).prefix { $0 != "(" }) } ?? "-"
+        Self.logger.error("편집 실패 \(kind, privacy: .public): \(String(describing: error), privacy: .public)")
+        if let notice = error as? EditNotice {
+            show(notice: notice.message)
+        } else if let message = (error as? RhwpError)?.userNotice {
             show(notice: message)
         } else {
             NSSound.beep()
