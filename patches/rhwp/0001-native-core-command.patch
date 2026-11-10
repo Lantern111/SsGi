@@ -40,12 +40,513 @@ index 6aacb5f..5c96745 100644
                  Request::ImeContext {expected_revision}=>Ok(json!({"ok":true,"context":record.editor_mut()?.ime_context(expected_revision)?})),
                  Request::ImeEditContext {expected_revision}=>Ok(json!({"ok":true,"context":record.editor_mut()?.ime_edit_context(expected_revision)?})),
                  Request::ApplyImeEdit {expected_revision, expected, edit}=>Ok(edit_result(record.editor_mut()?.apply_ime_edit(expected_revision,&expected,edit)?)),
+diff --git a/src/native_host/clipboard.rs b/src/native_host/clipboard.rs
+index 42ad490..be378ac 100644
+--- a/src/native_host/clipboard.rs
++++ b/src/native_host/clipboard.rs
+@@ -1,4 +1,5 @@
+ //! Bounded body-text clipboard adapters; the OS clipboard belongs to the host.
++//! Selections inside one table cell use the core's cell-path variants (SsGi patch).
+ //!
+ //! HTML uses the core's existing formatting importer/exporter, not a browser or
+ //! a general HTML sanitizer. Objects/tables and scalar/logical inline affinity
+@@ -13,7 +14,9 @@ use serde::{Deserialize, Serialize};
+ use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
+ use crate::DocumentCore;
+ 
+-use super::editor::{NativeEditOutcome, NativeEditor};
++use super::editor::{
++    at_leaf, container_paragraphs, core_path, leaf_index, NativeEditOutcome, NativeEditor,
++};
+ use super::NativeHostError;
+ 
+ pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+@@ -34,6 +37,8 @@ pub struct NativeClipboardPayload {
+ struct HtmlPasteResult {
+     ok: bool,
+     para_idx: Option<u32>,
++    /// Table-cell imports report the last cell paragraph instead of `paraIdx`.
++    cell_para_idx: Option<u32>,
+     char_offset: Option<u32>,
+     error: Option<String>,
+ }
+@@ -62,13 +67,26 @@ impl NativeEditor {
+         let html = if empty_fragment {
+             None
+         } else {
+-            let exported = self.session().document().export_selection_html_native(
+-                start.section as usize,
+-                start.paragraph as usize,
+-                start.scalar_offset as usize,
+-                end.paragraph as usize,
+-                end.scalar_offset as usize,
+-            )?;
++            let core = self.session().document();
++            let exported = if start.cell_path.is_empty() {
++                core.export_selection_html_native(
++                    start.section as usize,
++                    start.paragraph as usize,
++                    start.scalar_offset as usize,
++                    end.paragraph as usize,
++                    end.scalar_offset as usize,
++                )?
++            } else {
++                core.export_selection_in_cell_html_by_path_native(
++                    start.section as usize,
++                    start.paragraph as usize,
++                    &core_path(start),
++                    leaf_index(start) as usize,
++                    start.scalar_offset as usize,
++                    leaf_index(end) as usize,
++                    end.scalar_offset as usize,
++                )?
++            };
+             Some(compact_exported_html(&exported)?.into_owned())
+         };
+         if plain_text
+@@ -141,22 +159,44 @@ impl NativeEditor {
+                 .checked_add(lines[0].chars().count() as u32)
+                 .ok_or_else(clipboard_limit)?;
+             for line in &lines[1..] {
+-                core.split_paragraph_native(
+-                    focus.section as usize,
+-                    focus.paragraph as usize,
+-                    focus.scalar_offset as usize,
+-                    None,
+-                )?;
+-                focus.paragraph = focus.paragraph.checked_add(1).ok_or_else(clipboard_limit)?;
+-                focus.scalar_offset = 0;
+-                if !line.is_empty() {
+-                    core.insert_text_native(
++                if focus.cell_path.is_empty() {
++                    core.split_paragraph_native(
++                        focus.section as usize,
++                        focus.paragraph as usize,
++                        focus.scalar_offset as usize,
++                        None,
++                    )?;
++                } else {
++                    core.split_paragraph_in_cell_by_path(
+                         focus.section as usize,
+                         focus.paragraph as usize,
+-                        0,
+-                        line,
++                        &core_path(&focus),
++                        focus.scalar_offset as usize,
++                        None,
+                     )?;
+                 }
++                let next = leaf_index(&focus)
++                    .checked_add(1)
++                    .ok_or_else(clipboard_limit)?;
++                focus = at_leaf(&focus, next, 0);
++                if !line.is_empty() {
++                    if focus.cell_path.is_empty() {
++                        core.insert_text_native(
++                            focus.section as usize,
++                            focus.paragraph as usize,
++                            0,
++                            line,
++                        )?;
++                    } else {
++                        core.insert_text_in_cell_by_path(
++                            focus.section as usize,
++                            focus.paragraph as usize,
++                            &core_path(&focus),
++                            0,
++                            line,
++                        )?;
++                    }
++                }
+                 focus.scalar_offset = line.chars().count() as u32;
+             }
+             Ok(NativeTextSelection {
+@@ -185,15 +225,23 @@ impl NativeEditor {
+             if start != end {
+                 Self::apply_replacement(core, &selection, "")?;
+             }
+-            let before_count = core.document().sections[start.section as usize]
+-                .paragraphs
+-                .len();
+-            let json = core.paste_html_native(
+-                start.section as usize,
+-                start.paragraph as usize,
+-                start.scalar_offset as usize,
+-                &html,
+-            )?;
++            let before_count = container_paragraphs(core, start)?.len();
++            let json = if start.cell_path.is_empty() {
++                core.paste_html_native(
++                    start.section as usize,
++                    start.paragraph as usize,
++                    start.scalar_offset as usize,
++                    &html,
++                )?
++            } else {
++                core.paste_html_in_cell_by_path_native(
++                    start.section as usize,
++                    start.paragraph as usize,
++                    &core_path(start),
++                    start.scalar_offset as usize,
++                    &html,
++                )?
++            };
+             let imported: HtmlPasteResult = serde_json::from_str(&json).map_err(|_| {
+                 NativeHostError::InvalidArgument(
+                     "HTML importer returned an invalid caret response".into(),
+@@ -215,12 +263,17 @@ impl NativeEditor {
+                     "HTML importer returned conflicting status".into(),
+                 ));
+             }
+-            let mut focus = start.clone();
+-            focus.paragraph = imported.para_idx.ok_or_else(invalid_import_caret)?;
+-            focus.scalar_offset = imported.char_offset.ok_or_else(invalid_import_caret)?;
+-            let after_count = core.document().sections[start.section as usize]
+-                .paragraphs
+-                .len();
++            let leaf = if start.cell_path.is_empty() {
++                imported.para_idx
++            } else {
++                imported.cell_para_idx
++            };
++            let focus = at_leaf(
++                start,
++                leaf.ok_or_else(invalid_import_caret)?,
++                imported.char_offset.ok_or_else(invalid_import_caret)?,
++            );
++            let after_count = container_paragraphs(core, start)?.len();
+             let added = after_count
+                 .checked_sub(before_count)
+                 .ok_or_else(invalid_import_caret)?;
+@@ -229,10 +282,10 @@ impl NativeEditor {
+                     "clipboard paragraph limit exceeded".into(),
+                 ));
+             }
+-            let last = (start.paragraph as usize)
++            let last = (leaf_index(start) as usize)
+                 .checked_add(added)
+                 .ok_or_else(invalid_import_caret)?;
+-            if focus.paragraph as usize != last {
++            if leaf_index(&focus) as usize != last {
+                 return Err(invalid_import_caret());
+             }
+             // Validate every inserted paragraph, not only the final caret: the
+@@ -402,22 +455,26 @@ fn clipboard_selection_size(
+     selection: &NativeTextSelection,
+ ) -> Result<(usize, bool), NativeHostError> {
+     let (start, end) = NativeEditor::ordered(selection);
+-    let paragraphs = &core.document().sections[start.section as usize].paragraphs;
+-    let mut bytes = (end.paragraph - start.paragraph) as usize;
++    let paragraphs = container_paragraphs(core, start)?;
++    let (first, last) = (leaf_index(start), leaf_index(end));
++    let mut bytes = (last - first) as usize;
+     let mut empty_fragment = false;
+     if bytes >= MAX_CLIPBOARD_PARAGRAPHS {
+         return Err(NativeHostError::LimitExceeded(
+             "clipboard paragraph limit exceeded".into(),
+         ));
+     }
+-    for index in start.paragraph..=end.paragraph {
+-        let text = &paragraphs[index as usize].text;
+-        let from = if index == start.paragraph {
++    for index in first..=last {
++        let text = &paragraphs
++            .get(index as usize)
++            .ok_or_else(invalid_import_caret)?
++            .text;
++        let from = if index == first {
+             start.scalar_offset as usize
+         } else {
+             0
+         };
+-        let count = if index == end.paragraph {
++        let count = if index == last {
+             (end.scalar_offset as usize) - from
+         } else {
+             usize::MAX
+@@ -454,9 +511,10 @@ fn check_imported_paragraphs(
+             focus: end.clone(),
+         },
+     )?;
+-    for paragraph in &core.document().sections[start.section as usize].paragraphs
+-        [start.paragraph as usize..=end.paragraph as usize]
+-    {
++    let paragraphs = container_paragraphs(core, start)?
++        .get(leaf_index(start) as usize..=leaf_index(end) as usize)
++        .ok_or_else(invalid_import_caret)?;
++    for paragraph in paragraphs {
+         if paragraph.text.chars().any(char::is_control) {
+             return Err(NativeHostError::Unsupported(
+                 "clipboard paragraph contains unsupported control characters".into(),
+diff --git a/src/native_host/commands.rs b/src/native_host/commands.rs
+index c0e3ac5..f936e9d 100644
+--- a/src/native_host/commands.rs
++++ b/src/native_host/commands.rs
+@@ -1,8 +1,10 @@
+-//! Body editing commands over scalar addresses and extended Unicode graphemes.
++//! Editing commands over scalar addresses and extended Unicode graphemes.
+ //!
++//! Commands work inside the container of the focus: the body paragraphs of one
++//! section, or the paragraphs of one table cell (SsGi patch).
+ //! Left/right are logical text order, not visual bidi navigation. Home/End mean
+ //! paragraph boundaries; Up/Down consume the existing core visual-line query.
+-//! SelectAll selects the current body section, never cells or other sections.
++//! SelectAll selects the current container: the body section or the table cell.
+ //! Hosts must commit/cancel composition before issuing these commands.
+ 
+ use serde::{Deserialize, Serialize};
+@@ -12,7 +14,9 @@ use crate::document_core::native_interaction::{
+     NativeTextPosition, NativeTextSelection, NativeVerticalDirection,
+ };
+ 
+-use super::editor::{NativeEditOutcome, NativeEditor};
++use super::editor::{
++    at_leaf, container_paragraphs, core_path, leaf_index, NativeEditOutcome, NativeEditor,
++};
+ use super::NativeHostError;
+ 
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+@@ -134,20 +138,16 @@ impl NativeEditor {
+                         "joinPreviousParagraph requires a collapsed selection".into(),
+                     ));
+                 }
+-                self.join_at(expected_revision, self.selection().focus.paragraph)?
++                self.join_at(expected_revision, leaf_index(&self.selection().focus))?
+             }
+             NativeEditCommand::SelectAll {} => {
+-                let mut start = self.selection().focus.clone();
+-                start.paragraph = 0;
+-                start.scalar_offset = 0;
+-                let paragraphs = &self.session().document().document().sections
+-                    [start.section as usize]
+-                    .paragraphs;
+-                let mut end = start.clone();
+-                end.paragraph = u32::try_from(paragraphs.len() - 1).map_err(|_| {
+-                    NativeHostError::LimitExceeded("paragraph address range exhausted".into())
+-                })?;
+-                end.scalar_offset = scalar_len(&paragraphs[end.paragraph as usize].text)?;
++                let focus = self.selection().focus.clone();
++                let start = at_leaf(&focus, 0, 0);
++                let last = u32::try_from(self.container_len(&focus).saturating_sub(1)).map_err(
++                    |_| NativeHostError::LimitExceeded("paragraph address range exhausted".into()),
++                )?;
++                let end_length = scalar_len(self.command_text(&at_leaf(&focus, last, 0)))?;
++                let end = at_leaf(&focus, last, end_length);
+                 self.set_selection(
+                     expected_revision,
+                     NativeTextSelection {
+@@ -178,9 +178,15 @@ impl NativeEditor {
+     }
+ 
+     fn command_text(&self, position: &NativeTextPosition) -> &str {
+-        &self.session().document().document().sections[position.section as usize].paragraphs
+-            [position.paragraph as usize]
+-            .text
++        container_paragraphs(self.session().document(), position)
++            .ok()
++            .and_then(|paragraphs| paragraphs.get(leaf_index(position) as usize))
++            .map_or("", |paragraph| paragraph.text.as_str())
++    }
++
++    /// Paragraph count of the container (body section or table cell) holding `position`.
++    fn container_len(&self, position: &NativeTextPosition) -> usize {
++        container_paragraphs(self.session().document(), position).map_or(0, <[_]>::len)
+     }
+ 
+     fn horizontal_target(
+@@ -195,20 +201,19 @@ impl NativeEditor {
+         let mut target = self.selection().focus.clone();
+         let text = self.command_text(&target);
+         let length = scalar_len(text)?;
++        let leaf = leaf_index(&target);
+         if backward && target.scalar_offset == 0 {
+-            if target.paragraph > 0 {
+-                target.paragraph -= 1;
+-                target.scalar_offset = scalar_len(self.command_text(&target))?;
++            if leaf > 0 {
++                let previous = at_leaf(&target, leaf - 1, 0);
++                let previous_length = scalar_len(self.command_text(&previous))?;
++                target = at_leaf(&target, leaf - 1, previous_length);
+             }
+         } else if !backward && target.scalar_offset == length {
+-            let count = self.session().document().document().sections[target.section as usize]
+-                .paragraphs
+-                .len();
+-            if (target.paragraph as usize) + 1 < count {
+-                target.paragraph = target.paragraph.checked_add(1).ok_or_else(|| {
++            if (leaf as usize) + 1 < self.container_len(&target) {
++                let next = leaf.checked_add(1).ok_or_else(|| {
+                     NativeHostError::LimitExceeded("paragraph address range exhausted".into())
+                 })?;
+-                target.scalar_offset = 0;
++                target = at_leaf(&target, next, 0);
+             }
+         } else {
+             let (from, to) = grapheme_span(text, target.scalar_offset, backward);
+@@ -228,17 +233,15 @@ impl NativeEditor {
+         let focus = self.selection().focus.clone();
+         let text = self.command_text(&focus);
+         let length = scalar_len(text)?;
++        let leaf = leaf_index(&focus);
+         if backward && focus.scalar_offset == 0 {
+-            return self.join_at(revision, focus.paragraph);
++            return self.join_at(revision, leaf);
+         }
+         if !backward && focus.scalar_offset == length {
+-            let count = self.session().document().document().sections[focus.section as usize]
+-                .paragraphs
+-                .len();
+-            if (focus.paragraph as usize) + 1 == count {
++            if (leaf as usize) + 1 >= self.container_len(&focus) {
+                 return self.set_selection(revision, self.selection().clone());
+             }
+-            let next = focus.paragraph.checked_add(1).ok_or_else(|| {
++            let next = leaf.checked_add(1).ok_or_else(|| {
+                 NativeHostError::LimitExceeded("paragraph address range exhausted".into())
+             })?;
+             return self.join_at(revision, next);
+@@ -256,21 +259,30 @@ impl NativeEditor {
+     fn split_selection(&mut self, revision: u64) -> Result<NativeEditOutcome, NativeHostError> {
+         let selection = self.selection().clone();
+         let (start, end) = Self::ordered(&selection);
+-        let mut after = start.clone();
+-        after.paragraph = after.paragraph.checked_add(1).ok_or_else(|| {
++        let next = leaf_index(start).checked_add(1).ok_or_else(|| {
+             NativeHostError::LimitExceeded("paragraph address range exhausted".into())
+         })?;
+-        after.scalar_offset = 0;
++        let after = at_leaf(start, next, 0);
+         self.edit_transaction(revision, |core| {
+             if start != end {
+                 Self::apply_replacement(core, &selection, "")?;
+             }
+-            core.split_paragraph_native(
+-                start.section as usize,
+-                start.paragraph as usize,
+-                start.scalar_offset as usize,
+-                None,
+-            )?;
++            if start.cell_path.is_empty() {
++                core.split_paragraph_native(
++                    start.section as usize,
++                    start.paragraph as usize,
++                    start.scalar_offset as usize,
++                    None,
++                )?;
++            } else {
++                core.split_paragraph_in_cell_by_path(
++                    start.section as usize,
++                    start.paragraph as usize,
++                    &core_path(start),
++                    start.scalar_offset as usize,
++                    None,
++                )?;
++            }
+             Ok(NativeTextSelection {
+                 anchor: after.clone(),
+                 focus: after,
+@@ -278,6 +290,7 @@ impl NativeEditor {
+         })
+     }
+ 
++    /// Join paragraph `paragraph` (a leaf index in the focus container) into its predecessor.
+     fn join_at(
+         &mut self,
+         revision: u64,
+@@ -286,12 +299,10 @@ impl NativeEditor {
+         if paragraph == 0 {
+             return self.set_selection(revision, self.selection().clone());
+         }
+-        let mut next = self.selection().focus.clone();
+-        next.paragraph = paragraph;
+-        next.scalar_offset = 0;
+-        let mut previous = next.clone();
+-        previous.paragraph -= 1;
+-        previous.scalar_offset = scalar_len(self.command_text(&previous))?;
++        let focus = self.selection().focus.clone();
++        let next = at_leaf(&focus, paragraph, 0);
++        let previous_length = scalar_len(self.command_text(&at_leaf(&focus, paragraph - 1, 0)))?;
++        let previous = at_leaf(&focus, paragraph - 1, previous_length);
+         let span = NativeTextSelection {
+             anchor: previous.clone(),
+             focus: next.clone(),
+@@ -301,7 +312,15 @@ impl NativeEditor {
+         // text and controls this join would move.
+         Self::check_body_text_span(self.session().document(), &span)?;
+         self.edit_transaction(revision, |core| {
+-            core.merge_paragraph_native(next.section as usize, paragraph as usize)?;
++            if next.cell_path.is_empty() {
++                core.merge_paragraph_native(next.section as usize, paragraph as usize)?;
++            } else {
++                core.merge_paragraph_in_cell_by_path(
++                    next.section as usize,
++                    next.paragraph as usize,
++                    &core_path(&next),
++                )?;
++            }
+             Ok(NativeTextSelection {
+                 anchor: previous.clone(),
+                 focus: previous,
+@@ -354,9 +373,10 @@ impl NativeEditor {
+         let selection = self.selection();
+         Self::validate_selection(self.session().document(), selection)?;
+         let focus = &selection.focus;
+-        let document = self.session().document().document();
+-        let paragraph =
+-            &document.sections[focus.section as usize].paragraphs[focus.paragraph as usize];
++        let paragraphs = container_paragraphs(self.session().document(), focus)?;
++        let paragraph = paragraphs.get(leaf_index(focus) as usize).ok_or_else(|| {
++            NativeHostError::InvalidArgument("text position is outside the document".into())
++        })?;
+         let length = paragraph.text.chars().count();
+         let start = (focus.scalar_offset as usize).saturating_sub(NATIVE_IME_CONTEXT_SCALARS / 2);
+         let end = length.min(start.saturating_add(NATIVE_IME_CONTEXT_SCALARS));
+@@ -367,7 +387,7 @@ impl NativeEditor {
+             .take(end - start)
+             .collect();
+         let anchor = &selection.anchor;
+-        let anchor_scalar = (anchor.paragraph == focus.paragraph
++        let anchor_scalar = (leaf_index(anchor) == leaf_index(focus)
+             && (anchor.scalar_offset as usize) >= start
+             && (anchor.scalar_offset as usize) <= end)
+             .then(|| anchor.scalar_offset - start as u32);
+@@ -375,8 +395,9 @@ impl NativeEditor {
+         let mut selected = String::new();
+         let mut count = 0usize;
+         let mut truncated = false;
+-        'paragraphs: for index in from.paragraph..=to.paragraph {
+-            if index > from.paragraph {
++        let (first, last) = (leaf_index(from), leaf_index(to));
++        'paragraphs: for index in first..=last {
++            if index > first {
+                 if count == NATIVE_IME_CONTEXT_SCALARS {
+                     truncated = true;
+                     break;
+@@ -384,13 +405,15 @@ impl NativeEditor {
+                 selected.push('\n');
+                 count += 1;
+             }
+-            let text = &document.sections[from.section as usize].paragraphs[index as usize].text;
+-            let left = if index == from.paragraph {
++            let text = paragraphs
++                .get(index as usize)
++                .map_or("", |paragraph| paragraph.text.as_str());
++            let left = if index == first {
+                 from.scalar_offset as usize
+             } else {
+                 0
+             };
+-            let right = if index == to.paragraph {
++            let right = if index == last {
+                 to.scalar_offset as usize
+             } else {
+                 text.chars().count()
 diff --git a/src/native_host/core_command.rs b/src/native_host/core_command.rs
 new file mode 100644
-index 0000000..aa6dfa9
+index 0000000..e8ea511
 --- /dev/null
 +++ b/src/native_host/core_command.rs
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,539 @@
 +//! 네이티브 호스트의 문서 코어 명령.
 +//!
 +//! 글자·문단 모양처럼 문서 코어에 이미 있는 편집 기능을 네이티브 편집기의
@@ -54,14 +555,18 @@ index 0000000..aa6dfa9
 +//!
 +//! 위치는 네이티브 계약과 같은 유니코드 스칼라 오프셋을 쓴다. 본문 편집이 허용되는
 +//! 문단(의미 컨트롤 없는 본문 문단)에서는 문서 코어의 글자 오프셋과 같다.
++//! 글자·문단 모양과 그 조회는 본문과 표 셀(바깥 표, 깊이 1)에서 쓸 수 있다.
 +
 +use serde::Deserialize;
 +use serde_json::{Map, Value};
 +
 +use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
++use crate::model::control::Control;
 +use crate::DocumentCore;
 +
-+use super::editor::{NativeEditOutcome, NativeEditor};
++use super::editor::{
++    container_paragraphs, leaf_index, same_container, NativeEditOutcome, NativeEditor,
++};
 +use super::NativeHostError;
 +
 +/// 편집 세션에서 실행하는 문서 코어 명령.
@@ -85,6 +590,54 @@ index 0000000..aa6dfa9
 +        replacement: String,
 +        case_sensitive: bool,
 +    },
++    /// 조판 부호 지우기: 본문 문단에 든 컨트롤 가운데 `kinds` 갈래를 문서 전체에서 지운다.
++    /// 갈래 이름은 [`CONTROL_KINDS`] 를 따른다. 지운 것이 없으면 거절한다.
++    DeleteControls { kinds: Vec<String> },
++}
++
++/// 조판 부호 지우기가 다루는 컨트롤 갈래 (조회 결과와 명령 인자의 이름).
++/// 구역·단 정의, 누름틀·하이퍼링크(필드), 양식 개체는 글자와 얽혀 있어 다루지 않는다.
++pub const CONTROL_KINDS: [&str; 17] = [
++    "table",
++    "picture",
++    "shape",
++    "equation",
++    "footnote",
++    "endnote",
++    "header",
++    "footer",
++    "pageNumberPosition",
++    "newNumber",
++    "pageHide",
++    "bookmark",
++    "ruby",
++    "charOverlap",
++    "hiddenComment",
++    "indexMark",
++    "autoNumber",
++];
++
++fn control_kind(control: &Control) -> Option<&'static str> {
++    Some(match control {
++        Control::Table(_) => "table",
++        Control::Picture(_) => "picture",
++        Control::Shape(_) => "shape",
++        Control::Equation(_) => "equation",
++        Control::Footnote(_) => "footnote",
++        Control::Endnote(_) => "endnote",
++        Control::Header(_) => "header",
++        Control::Footer(_) => "footer",
++        Control::PageNumberPos(_) => "pageNumberPosition",
++        Control::NewNumber(_) => "newNumber",
++        Control::PageHide(_) => "pageHide",
++        Control::Bookmark(_) => "bookmark",
++        Control::Ruby(_) => "ruby",
++        Control::CharOverlap(_) => "charOverlap",
++        Control::HiddenComment(_) => "hiddenComment",
++        Control::IndexMark(_) => "indexMark",
++        Control::AutoNumber(_) => "autoNumber",
++        _ => return None,
++    })
 +}
 +
 +/// 문서를 바꾸지 않는 문서 코어 조회.
@@ -102,8 +655,12 @@ index 0000000..aa6dfa9
 +    ParaProperties { position: NativeTextPosition },
 +    /// 문서 전체에서 `text` 를 찾는다. 결과는 문서 순서의
 +    /// `[{"position": NativeTextPosition, "length": 글자 수, "inCell": bool}]` 이다.
-+    /// 표·글상자·수식 안의 결과는 `inCell: true` 이고 위치는 본문 기준이 아니다.
++    /// 표 셀 안 결과는 `cellPath` 가 있는 위치다. 커서를 둘 수 없는 결과(글상자·수식,
++    /// 인라인 개체가 든 문단)는 `inCell: true` 이고 위치는 본문 기준이 아니다.
 +    SearchAll { text: String, case_sensitive: bool },
++    /// 조판 부호 지우기용: 본문 문단에 든 컨트롤을 갈래별로 센다.
++    /// 결과는 `[{"kind": "table", "count": 2}, ...]` (개수가 0 인 갈래는 빠진다).
++    ControlSummary {},
 +}
 +
 +impl NativeEditor {
@@ -125,16 +682,30 @@ index 0000000..aa6dfa9
 +                self.edit_transaction(expected_revision, move |core| {
 +                    resolve_font_name(core, &mut props)?;
 +                    let props_json = Value::Object(props).to_string();
-+                    for span in body_spans(core, &selection)? {
-+                        if span.start < span.end {
-+                            core.apply_char_format_native(
++                    for span in spans(core, &selection)? {
++                        if span.start >= span.end {
++                            continue;
++                        }
++                        match span.cell {
++                            None => core.apply_char_format_native(
 +                                span.section,
 +                                span.paragraph,
 +                                span.start,
 +                                span.end,
 +                                &props_json,
-+                            )?;
-+                        }
++                            )?,
++                            Some((control, cell, cell_paragraph)) => core
++                                .apply_char_format_in_cell_native(
++                                    span.section,
++                                    span.paragraph,
++                                    control,
++                                    cell,
++                                    cell_paragraph,
++                                    span.start,
++                                    span.end,
++                                    &props_json,
++                                )?,
++                        };
 +                    }
 +                    Ok(selection)
 +                })
@@ -142,8 +713,23 @@ index 0000000..aa6dfa9
 +            NativeCoreCommand::ApplyParaFormat { props } => {
 +                let props_json = Value::Object(props_object(props)?).to_string();
 +                self.edit_transaction(expected_revision, move |core| {
-+                    for span in body_spans(core, &selection)? {
-+                        core.apply_para_format_native(span.section, span.paragraph, &props_json)?;
++                    for span in spans(core, &selection)? {
++                        match span.cell {
++                            None => core.apply_para_format_native(
++                                span.section,
++                                span.paragraph,
++                                &props_json,
++                            )?,
++                            Some((control, cell, cell_paragraph)) => core
++                                .apply_para_format_in_cell_native(
++                                    span.section,
++                                    span.paragraph,
++                                    control,
++                                    cell,
++                                    cell_paragraph,
++                                    &props_json,
++                                )?,
++                        };
 +                    }
 +                    Ok(selection)
 +                })
@@ -158,27 +744,114 @@ index 0000000..aa6dfa9
 +                        "search text is empty".into(),
 +                    ));
 +                }
-+                self.edit_transaction(expected_revision, move |core| {
++                self.document_transaction(expected_revision, move |core| {
 +                    core.replace_all_native(&query, &replacement, case_sensitive)?;
-+                    Ok(collapse_into_document(core, &selection))
++                    Ok(safe_caret(core, &selection))
++                })
++            }
++            NativeCoreCommand::DeleteControls { kinds } => {
++                if let Some(unknown) = kinds.iter().find(|kind| !CONTROL_KINDS.contains(&kind.as_str())) {
++                    return Err(NativeHostError::InvalidArgument(format!(
++                        "unknown control kind: {unknown}"
++                    )));
++                }
++                self.document_transaction(expected_revision, move |core| {
++                    if delete_controls(core, &kinds)? == 0 {
++                        return Err(NativeHostError::InvalidArgument(
++                            "no layout codes of the chosen kinds".into(),
++                        ));
++                    }
++                    Ok(safe_caret(core, &selection))
 +                })
 +            }
 +        }
 +    }
 +}
 +
-+/// 바뀐 문서 안에 있도록 선택 영역을 시작 위치의 커서로 접는다.
-+fn collapse_into_document(core: &DocumentCore, selection: &NativeTextSelection) -> NativeTextSelection {
-+    let (start, _) = ordered(selection);
-+    let mut position = start.clone();
-+    let length = core
++/// 본문 문단의 컨트롤 가운데 `kinds` 갈래를 모두 지우고 지운 개수를 돌려준다.
++/// 같은 문단 안에서는 뒤에서부터 지워 앞 컨트롤 번호가 밀리지 않게 한다.
++fn delete_controls(core: &mut DocumentCore, kinds: &[String]) -> Result<usize, NativeHostError> {
++    let mut deleted = 0;
++    for section in 0..core.document().sections.len() {
++        for paragraph in (0..core.document().sections[section].paragraphs.len()).rev() {
++            let count = core.document().sections[section].paragraphs[paragraph].controls.len();
++            for control in (0..count).rev() {
++                let Some(kind) = core.document().sections[section].paragraphs[paragraph]
++                    .controls
++                    .get(control)
++                    .and_then(control_kind)
++                else {
++                    continue;
++                };
++                if !kinds.iter().any(|wanted| wanted == kind) {
++                    continue;
++                }
++                let result = match kind {
++                    "table" => core.delete_table_control_native(section, paragraph, control)?,
++                    "picture" => core.delete_picture_control_native(section, paragraph, control)?,
++                    "shape" => core.delete_shape_control_native(section, paragraph, control)?,
++                    "equation" => core.delete_equation_control_native(section, paragraph, control)?,
++                    "bookmark" => core.delete_bookmark_native(section, paragraph, control)?,
++                    _ => core.delete_control_native(section, paragraph, control)?,
++                };
++                if result.contains("\"ok\":false") {
++                    return Err(NativeHostError::Core(crate::error::HwpError::RenderError(
++                        format!("could not delete a {kind} control: {result}"),
++                    )));
++                }
++                deleted += 1;
++            }
++        }
++    }
++    Ok(deleted)
++}
++
++/// 문서 전체를 바꾼 뒤 둘 커서: 원래 선택의 시작이 아직 쓸 수 있으면 그 자리, 아니면
++/// 같은 구역에서 커서를 둘 수 있는 첫 본문 문단의 처음.
++fn safe_caret(core: &DocumentCore, selection: &NativeTextSelection) -> NativeTextSelection {
++    let collapsed = collapse_into_document(core, selection);
++    if NativeEditor::validate_selection(core, &collapsed).is_ok() {
++        return collapsed;
++    }
++    let section = collapsed.focus.section;
++    let count = core
 +        .document()
 +        .sections
-+        .get(position.section as usize)
-+        .and_then(|section| section.paragraphs.get(position.paragraph as usize))
-+        .map(|paragraph| paragraph.text.chars().count())
-+        .unwrap_or(0);
-+    position.scalar_offset = position.scalar_offset.min(length as u32);
++        .get(section as usize)
++        .map_or(0, |section| section.paragraphs.len());
++    for paragraph in 0..count {
++        let position = NativeTextPosition {
++            section,
++            paragraph: paragraph as u32,
++            scalar_offset: 0,
++            cell_path: Vec::new(),
++        };
++        let caret = NativeTextSelection {
++            anchor: position.clone(),
++            focus: position,
++        };
++        if NativeEditor::validate_selection(core, &caret).is_ok() {
++            return caret;
++        }
++    }
++    collapsed
++}
++
++/// 바뀐 문서 안에 있도록 선택 영역을 시작 위치의 커서로 접는다.
++fn collapse_into_document(core: &DocumentCore, selection: &NativeTextSelection) -> NativeTextSelection {
++    let (start, _) = NativeEditor::ordered(selection);
++    let mut position = start.clone();
++    let length = container_paragraphs(core, &position)
++        .ok()
++        .and_then(|paragraphs| paragraphs.get(leaf_index(&position) as usize))
++        .map(|paragraph| paragraph.text.chars().count());
++    match length {
++        Some(length) => position.scalar_offset = position.scalar_offset.min(length as u32),
++        None => {
++            position.cell_path.clear();
++            position.scalar_offset = 0;
++        }
++    }
 +    NativeTextSelection {
 +        anchor: position.clone(),
 +        focus: position,
@@ -191,31 +864,69 @@ index 0000000..aa6dfa9
 +    query: &NativeCoreQuery,
 +) -> Result<Value, NativeHostError> {
 +    let json = match query {
-+        NativeCoreQuery::CharProperties { position } => {
-+            require_body_position(position)?;
-+            core.get_char_properties_at_native(
++        NativeCoreQuery::CharProperties { position } => match outer_cell(position)? {
++            None => core.get_char_properties_at_native(
 +                position.section as usize,
 +                position.paragraph as usize,
 +                position.scalar_offset as usize,
-+            )?
-+        }
-+        NativeCoreQuery::ParaProperties { position } => {
-+            require_body_position(position)?;
-+            core.get_para_properties_at_native(
++            )?,
++            Some((control, cell, cell_paragraph)) => core.get_cell_char_properties_at_native(
 +                position.section as usize,
 +                position.paragraph as usize,
-+            )?
-+        }
++                control,
++                cell,
++                cell_paragraph,
++                position.scalar_offset as usize,
++            )?,
++        },
++        NativeCoreQuery::ParaProperties { position } => match outer_cell(position)? {
++            None => core.get_para_properties_at_native(
++                position.section as usize,
++                position.paragraph as usize,
++            )?,
++            Some((control, cell, cell_paragraph)) => core.get_cell_para_properties_at_native(
++                position.section as usize,
++                position.paragraph as usize,
++                control,
++                cell,
++                cell_paragraph,
++            )?,
++        },
 +        NativeCoreQuery::SearchAll {
 +            text,
 +            case_sensitive,
 +        } => return search_all(core, text, *case_sensitive),
++        NativeCoreQuery::ControlSummary {} => return Ok(control_summary(core)),
 +    };
 +    serde_json::from_str(&json).map_err(|_| {
 +        NativeHostError::Core(crate::error::HwpError::RenderError(
 +            "core query returned invalid JSON".into(),
 +        ))
 +    })
++}
++
++/// 본문 문단에 든 조판 부호를 갈래별로 센다 ([`CONTROL_KINDS`] 순서).
++fn control_summary(core: &DocumentCore) -> Value {
++    let mut counts = [0usize; CONTROL_KINDS.len()];
++    for section in &core.document().sections {
++        for paragraph in &section.paragraphs {
++            for control in &paragraph.controls {
++                if let Some(kind) = control_kind(control) {
++                    if let Some(index) = CONTROL_KINDS.iter().position(|known| *known == kind) {
++                        counts[index] += 1;
++                    }
++                }
++            }
++        }
++    }
++    Value::Array(
++        CONTROL_KINDS
++            .iter()
++            .zip(counts)
++            .filter(|(_, count)| *count > 0)
++            .map(|(kind, count)| serde_json::json!({"kind": kind, "count": count}))
++            .collect(),
++    )
 +}
 +
 +/// 문서 코어 검색 결과(`searchAllText`)를 네이티브 위치로 옮긴다.
@@ -230,72 +941,98 @@ index 0000000..aa6dfa9
 +    let matches = hits
 +        .iter()
 +        .map(|hit| {
-+            let in_cell = hit.get("cellContext").is_some() || hit.get("equationControl").is_some();
++            let body = serde_json::json!({
++                "section": number(hit, "sec"),
++                "paragraph": number(hit, "para"),
++                "scalarOffset": number(hit, "charOffset"),
++                "cellPath": [],
++            });
++            // 깊이 1 표 셀은 cellContext, 중첩 표 셀은 cellPath 로 온다. 글상자도 같은
++            // 모양으로 오므로 실제로 커서를 둘 수 있는 위치인지 확인해서 가른다.
++            let cell_path: Vec<Value> = if let Some(context) = hit.get("cellContext") {
++                vec![serde_json::json!({
++                    "control": number(context, "ctrlIdx"),
++                    "cell": number(context, "cellIdx"),
++                    "paragraph": number(context, "cellPara"),
++                })]
++            } else if let Some(path) = hit.get("cellPath").and_then(Value::as_array) {
++                path.iter()
++                    .map(|entry| {
++                        serde_json::json!({
++                            "control": number(entry, "controlIndex"),
++                            "cell": number(entry, "cellIndex"),
++                            "paragraph": number(entry, "cellParaIndex"),
++                        })
++                    })
++                    .collect()
++            } else {
++                Vec::new()
++            };
++            let mut position = body.clone();
++            position["cellPath"] = Value::Array(cell_path);
++            let reachable = hit.get("equationControl").is_none()
++                && serde_json::from_value::<NativeTextPosition>(position.clone())
++                    .is_ok_and(|position| core.check_native_interaction_support(&position).is_ok());
 +            serde_json::json!({
-+                "position": {
-+                    "section": number(hit, "sec"),
-+                    "paragraph": number(hit, "para"),
-+                    "scalarOffset": number(hit, "charOffset"),
-+                    "cellPath": [],
-+                },
++                "position": if reachable { position } else { body },
 +                "length": number(hit, "length"),
-+                "inCell": in_cell,
++                "inCell": !reachable,
 +            })
 +        })
 +        .collect();
 +    Ok(Value::Array(matches))
 +}
 +
-+/// 본문 문단 하나 안의 [start, end) 스칼라 구간.
-+struct BodySpan {
++/// 문단 하나 안의 [start, end) 스칼라 구간.
++struct Span {
 +    section: usize,
++    /// 본문 문단. 표 셀이면 표가 든 본문 문단이다.
 +    paragraph: usize,
++    /// 표 셀이면 (표 컨트롤, 셀, 셀 문단).
++    cell: Option<(usize, usize, usize)>,
 +    start: usize,
 +    end: usize,
 +}
 +
-+/// 선택 영역을 문단별 구간으로 나눈다. 지금은 한 구역 안의 본문 문단만 지원한다.
-+fn body_spans(
-+    core: &DocumentCore,
-+    selection: &NativeTextSelection,
-+) -> Result<Vec<BodySpan>, NativeHostError> {
-+    let (start, end) = ordered(selection);
-+    require_body_position(start)?;
-+    require_body_position(end)?;
-+    if start.section != end.section {
++/// 선택 영역을 문단별 구간으로 나눈다. 한 구역의 본문이나 바깥 표의 한 셀 안만 지원한다.
++fn spans(core: &DocumentCore, selection: &NativeTextSelection) -> Result<Vec<Span>, NativeHostError> {
++    let (start, end) = NativeEditor::ordered(selection);
++    if !same_container(start, end) {
 +        return Err(NativeHostError::Unsupported(
-+            "core commands cannot span multiple sections".into(),
++            "core commands must stay in the body or in one table cell".into(),
 +        ));
 +    }
-+    let paragraphs = &core
-+        .document()
-+        .sections
-+        .get(start.section as usize)
-+        .ok_or_else(|| NativeHostError::InvalidArgument("section is outside the document".into()))?
-+        .paragraphs;
++    let cell = outer_cell(start)?;
++    let paragraphs = container_paragraphs(core, start)?;
++    let (first, last) = (leaf_index(start), leaf_index(end));
 +    let mut spans = Vec::new();
-+    for paragraph in start.paragraph..=end.paragraph {
++    for index in first..=last {
 +        let length = paragraphs
-+            .get(paragraph as usize)
++            .get(index as usize)
 +            .ok_or_else(|| {
 +                NativeHostError::InvalidArgument("paragraph is outside the document".into())
 +            })?
 +            .text
 +            .chars()
 +            .count();
-+        let from = if paragraph == start.paragraph {
++        let from = if index == first {
 +            start.scalar_offset as usize
 +        } else {
 +            0
 +        };
-+        let to = if paragraph == end.paragraph {
++        let to = if index == last {
 +            end.scalar_offset as usize
 +        } else {
 +            length
 +        };
-+        spans.push(BodySpan {
++        spans.push(Span {
 +            section: start.section as usize,
-+            paragraph: paragraph as usize,
++            paragraph: if cell.is_some() {
++                start.paragraph as usize
++            } else {
++                index as usize
++            },
++            cell: cell.map(|(control, cell, _)| (control, cell, index as usize)),
 +            start: from.min(length),
 +            end: to.min(length),
 +        });
@@ -303,24 +1040,19 @@ index 0000000..aa6dfa9
 +    Ok(spans)
 +}
 +
-+fn ordered(selection: &NativeTextSelection) -> (&NativeTextPosition, &NativeTextPosition) {
-+    let key = |position: &NativeTextPosition| {
-+        (position.section, position.paragraph, position.scalar_offset)
-+    };
-+    if key(&selection.anchor) <= key(&selection.focus) {
-+        (&selection.anchor, &selection.focus)
-+    } else {
-+        (&selection.focus, &selection.anchor)
-+    }
-+}
-+
-+fn require_body_position(position: &NativeTextPosition) -> Result<(), NativeHostError> {
-+    if position.cell_path.is_empty() {
-+        Ok(())
-+    } else {
-+        Err(NativeHostError::Unsupported(
-+            "core commands inside table cells are not supported yet".into(),
-+        ))
++/// 본문이면 None, 바깥 표(깊이 1) 셀이면 (표 컨트롤, 셀, 셀 문단).
++/// 문서 코어의 셀 모양 기능이 바깥 표만 받으므로 중첩 표 셀은 거절한다.
++fn outer_cell(position: &NativeTextPosition) -> Result<Option<(usize, usize, usize)>, NativeHostError> {
++    match position.cell_path.as_slice() {
++        [] => Ok(None),
++        [entry] => Ok(Some((
++            entry.control as usize,
++            entry.cell as usize,
++            entry.paragraph as usize,
++        ))),
++        _ => Err(NativeHostError::Unsupported(
++            "formatting inside nested table cells is not supported yet".into(),
++        )),
 +    }
 +}
 +
@@ -353,6 +1085,344 @@ index 0000000..aa6dfa9
 +    }
 +    props.insert("fontId".into(), Value::from(id));
 +    Ok(())
++}
+diff --git a/src/native_host/editor.rs b/src/native_host/editor.rs
+index 4da0072..76eafda 100644
+--- a/src/native_host/editor.rs
++++ b/src/native_host/editor.rs
+@@ -1,8 +1,10 @@
+ //! Opt-in native editor state. The document engine itself remains history-free.
+ //!
+-//! This first surface edits body text only. Offsets are Unicode scalar indices;
+-//! cell editing, object-bearing paragraph mutations, inline-control affinity and
+-//! tabs are rejected explicitly. Read-only selection may span floating objects.
++//! This surface edits body text and table-cell text. Offsets are Unicode scalar
++//! indices. A selection stays inside one container: the body paragraphs of one
++//! section, or the paragraphs of one table cell (SsGi patch). Object-bearing
++//! paragraph mutations, inline-control affinity and tabs are rejected explicitly.
++//! Read-only selection may span floating objects.
+ //! Paragraph split/join and grapheme navigation live in `commands`. OS IME events
+ //! and screen coordinates belong to the host, not to this session.
+ 
+@@ -10,6 +12,7 @@ use std::collections::VecDeque;
+ 
+ use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
+ use crate::model::control::Control;
++use crate::model::paragraph::Paragraph;
+ use crate::DocumentCore;
+ 
+ use super::{NativeDocumentSession, NativeHostError};
+@@ -171,6 +174,11 @@ impl NativeEditor {
+     ) -> Result<super::save::PreparedSave, NativeHostError> {
+         self.require_no_composition()?;
+         match format {
++            // The saved HWP caret addresses body text only; a caret inside a
++            // table cell keeps the document's stored caret instead.
++            super::save::NativeSaveFormat::Hwp if !self.selection.focus.cell_path.is_empty() => {
++                self.session.prepare_save(format)
++            }
+             super::save::NativeSaveFormat::Hwp => self
+                 .session
+                 .prepare_save_with_caret(format, &self.selection.focus),
+@@ -281,9 +289,30 @@ impl NativeEditor {
+         &mut self,
+         expected_revision: u64,
+         edit: impl FnOnce(&mut DocumentCore) -> Result<NativeTextSelection, NativeHostError>,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        self.transaction(expected_revision, true, edit)
++    }
++
++    /// A document-wide action (replace all, delete layout codes) does not edit
++    /// the selected span, so the selection's paragraphs need not be plain text.
++    pub(super) fn document_transaction(
++        &mut self,
++        expected_revision: u64,
++        edit: impl FnOnce(&mut DocumentCore) -> Result<NativeTextSelection, NativeHostError>,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        self.transaction(expected_revision, false, edit)
++    }
++
++    fn transaction(
++        &mut self,
++        expected_revision: u64,
++        check_span: bool,
++        edit: impl FnOnce(&mut DocumentCore) -> Result<NativeTextSelection, NativeHostError>,
+     ) -> Result<NativeEditOutcome, NativeHostError> {
+         self.check_edit_ready(expected_revision)?;
+-        Self::check_body_text_span(&self.session.core, &self.selection)?;
++        if check_span {
++            Self::check_body_text_span(&self.session.core, &self.selection)?;
++        }
+         self.check_mutation_capacity()?;
+         self.check_snapshot_slots(2)?;
+         let selection_before = self.selection.clone();
+@@ -551,12 +580,7 @@ impl NativeEditor {
+         core: &DocumentCore,
+         selection: &NativeTextSelection,
+     ) -> Result<(), NativeHostError> {
+-        if !selection.anchor.cell_path.is_empty() || !selection.focus.cell_path.is_empty() {
+-            return Err(NativeHostError::Unsupported(
+-                "native editor currently supports body text only; cell editing is not supported"
+-                    .into(),
+-            ));
+-        }
++        // Only table-cell paths validate; text boxes and header/footer roots fail here.
+         for position in [&selection.anchor, &selection.focus] {
+             core.validate_native_text_position(position)
+                 .map_err(|error| NativeHostError::InvalidArgument(error.to_string()))?;
+@@ -566,24 +590,25 @@ impl NativeEditor {
+                 "cross-section text replacement is not supported".into(),
+             ));
+         }
++        if !same_container(&selection.anchor, &selection.focus) {
++            return Err(NativeHostError::Unsupported(
++                "a selection must stay in the body or in one table cell".into(),
++            ));
++        }
+         let (start, end) = Self::ordered(selection);
+-        for paragraph in start.paragraph..=end.paragraph {
+-            core.check_native_interaction_support(&NativeTextPosition {
+-                section: start.section,
+-                paragraph,
+-                scalar_offset: 0,
+-                cell_path: Vec::new(),
+-            })
+-            .map_err(|error| NativeHostError::Unsupported(error.to_string()))?;
++        for index in leaf_index(start)..=leaf_index(end) {
++            core.check_native_interaction_support(&at_leaf(start, index, 0))
++                .map_err(|error| NativeHostError::Unsupported(error.to_string()))?;
+         }
+         Ok(())
+     }
+ 
++    /// Document order inside one container (body section or table cell).
+     pub(super) fn ordered(
+         selection: &NativeTextSelection,
+     ) -> (&NativeTextPosition, &NativeTextPosition) {
+-        if (selection.anchor.paragraph, selection.anchor.scalar_offset)
+-            <= (selection.focus.paragraph, selection.focus.scalar_offset)
++        if (leaf_index(&selection.anchor), selection.anchor.scalar_offset)
++            <= (leaf_index(&selection.focus), selection.focus.scalar_offset)
+         {
+             (&selection.anchor, &selection.focus)
+         } else {
+@@ -601,9 +626,10 @@ impl NativeEditor {
+         selection: &NativeTextSelection,
+     ) -> Result<(), NativeHostError> {
+         let (start, end) = Self::ordered(selection);
+-        for paragraph in &core.document().sections[start.section as usize].paragraphs
+-            [start.paragraph as usize..=end.paragraph as usize]
+-        {
++        let span = container_paragraphs(core, start)?
++            .get(leaf_index(start) as usize..=leaf_index(end) as usize)
++            .ok_or_else(outside_document)?;
++        for paragraph in span {
+             if paragraph.controls.iter().any(|control| {
+                 // Blank documents carry these section/column definitions; core
+                 // text editing preserves them. Other controls (including fields,
+@@ -639,21 +665,27 @@ impl NativeEditor {
+ 
+     pub(super) fn selected_text(&self, selection: &NativeTextSelection) -> String {
+         let (start, end) = Self::ordered(selection);
+-        let paragraphs = &self.session.core.document().sections[start.section as usize].paragraphs;
+-        (start.paragraph..=end.paragraph)
+-            .map(|paragraph| {
+-                let text = &paragraphs[paragraph as usize].text;
+-                let from = if paragraph == start.paragraph {
++        let paragraphs = container_paragraphs(&self.session.core, start).unwrap_or(&[]);
++        let (first, last) = (leaf_index(start), leaf_index(end));
++        (first..=last)
++            .map(|index| {
++                let text = paragraphs
++                    .get(index as usize)
++                    .map_or("", |paragraph| paragraph.text.as_str());
++                let from = if index == first {
+                     start.scalar_offset as usize
+                 } else {
+                     0
+                 };
+-                let to = if paragraph == end.paragraph {
++                let to = if index == last {
+                     end.scalar_offset as usize
+                 } else {
+                     text.chars().count()
+                 };
+-                text.chars().skip(from).take(to - from).collect::<String>()
++                text.chars()
++                    .skip(from)
++                    .take(to.saturating_sub(from))
++                    .collect::<String>()
+             })
+             .collect::<Vec<_>>()
+             .join("\n")
+@@ -668,6 +700,9 @@ impl NativeEditor {
+         // editor's current selection. This check precedes all core mutations.
+         Self::check_body_text_span(core, selection)?;
+         let (start, end) = Self::ordered(selection);
++        if !start.cell_path.is_empty() {
++            return Self::apply_cell_replacement(core, start, end, text);
++        }
+         if start.paragraph == end.paragraph
+             && end.scalar_offset - start.scalar_offset <= 8
+             && text.chars().count() <= 8
+@@ -705,6 +740,52 @@ impl NativeEditor {
+         Ok(())
+     }
+ 
++    /// Table-cell counterpart of the body replacement (SsGi patch). The core's
++    /// path functions reflow the cell and repaginate after each step.
++    fn apply_cell_replacement(
++        core: &mut DocumentCore,
++        start: &NativeTextPosition,
++        end: &NativeTextPosition,
++        text: &str,
++    ) -> Result<(), NativeHostError> {
++        let section = start.section as usize;
++        let parent = start.paragraph as usize;
++        let path = core_path(start);
++        let (first, last) = (leaf_index(start) as usize, leaf_index(end) as usize);
++        if first == last {
++            let count = end.scalar_offset.saturating_sub(start.scalar_offset) as usize;
++            if count > 0 {
++                core.delete_text_in_cell_by_path(
++                    section,
++                    parent,
++                    &path,
++                    start.scalar_offset as usize,
++                    count,
++                )?;
++            }
++        } else {
++            core.delete_range_in_cell_by_path(
++                section,
++                parent,
++                &path,
++                first,
++                start.scalar_offset as usize,
++                last,
++                end.scalar_offset as usize,
++            )?;
++        }
++        if !text.is_empty() {
++            core.insert_text_in_cell_by_path(
++                section,
++                parent,
++                &path,
++                start.scalar_offset as usize,
++                text,
++            )?;
++        }
++        Ok(())
++    }
++
+     fn rollback_and_discard(
+         &mut self,
+         snapshot: u32,
+@@ -753,3 +834,105 @@ impl NativeEditor {
+         }
+     }
+ }
++
++// --- Containers (SsGi patch) -------------------------------------------------
++//
++// A position addresses a paragraph in a container: the body paragraphs of its
++// section, or the paragraphs of the table cell its cell path ends in. Editing
++// works on paragraph indices inside that container ("leaf" indices).
++
++/// Paragraphs of the container holding `position`.
++pub(super) fn container_paragraphs<'a>(
++    core: &'a DocumentCore,
++    position: &NativeTextPosition,
++) -> Result<&'a [Paragraph], NativeHostError> {
++    let section = core
++        .document()
++        .sections
++        .get(position.section as usize)
++        .ok_or_else(outside_document)?;
++    let Some((leaf, prefix)) = position.cell_path.split_last() else {
++        return Ok(&section.paragraphs);
++    };
++    let mut paragraph = section
++        .paragraphs
++        .get(position.paragraph as usize)
++        .ok_or_else(outside_document)?;
++    for entry in prefix {
++        paragraph = table_cell_paragraphs(paragraph, entry.control, entry.cell)?
++            .get(entry.paragraph as usize)
++            .ok_or_else(outside_document)?;
++    }
++    table_cell_paragraphs(paragraph, leaf.control, leaf.cell)
++}
++
++fn table_cell_paragraphs(
++    paragraph: &Paragraph,
++    control: u32,
++    cell: u32,
++) -> Result<&[Paragraph], NativeHostError> {
++    match paragraph.controls.get(control as usize) {
++        Some(Control::Table(table)) => table
++            .cells
++            .get(cell as usize)
++            .map(|cell| cell.paragraphs.as_slice())
++            .ok_or_else(outside_document),
++        Some(_) => Err(NativeHostError::Unsupported(
++            "only table-cell paths are supported".into(),
++        )),
++        None => Err(outside_document()),
++    }
++}
++
++/// Paragraph index of `position` inside its container.
++pub(super) fn leaf_index(position: &NativeTextPosition) -> u32 {
++    position
++        .cell_path
++        .last()
++        .map_or(position.paragraph, |entry| entry.paragraph)
++}
++
++/// `position` moved to paragraph `index` of the same container at `offset`.
++pub(super) fn at_leaf(position: &NativeTextPosition, index: u32, offset: u32) -> NativeTextPosition {
++    let mut moved = position.clone();
++    match moved.cell_path.last_mut() {
++        Some(leaf) => leaf.paragraph = index,
++        None => moved.paragraph = index,
++    }
++    moved.scalar_offset = offset;
++    moved
++}
++
++/// The core's `(control, cell, paragraph)` path for a table-cell position.
++pub(super) fn core_path(position: &NativeTextPosition) -> Vec<(usize, usize, usize)> {
++    position
++        .cell_path
++        .iter()
++        .map(|entry| {
++            (
++                entry.control as usize,
++                entry.cell as usize,
++                entry.paragraph as usize,
++            )
++        })
++        .collect()
++}
++
++/// Same section and the same body or table cell.
++pub(super) fn same_container(a: &NativeTextPosition, b: &NativeTextPosition) -> bool {
++    a.section == b.section
++        && match (a.cell_path.split_last(), b.cell_path.split_last()) {
++            (None, None) => true,
++            (Some((a_leaf, a_prefix)), Some((b_leaf, b_prefix))) => {
++                a.paragraph == b.paragraph
++                    && a_prefix == b_prefix
++                    && a_leaf.control == b_leaf.control
++                    && a_leaf.cell == b_leaf.cell
++            }
++            _ => false,
++        }
++}
++
++fn outside_document() -> NativeHostError {
++    NativeHostError::InvalidArgument("text position is outside the document".into())
 +}
 diff --git a/src/native_host/mod.rs b/src/native_host/mod.rs
 index 821334f..8bbece2 100644

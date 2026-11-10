@@ -87,6 +87,8 @@ private struct FindMenuItems: View {
                 .keyboardShortcut("g", modifiers: [.command, .option])
         }
         .disabled(editor?.isReady != true)
+        Button("조판 부호 지우기…") { editor?.showLayoutCodes() }
+            .disabled(editor?.isReady != true)
     }
 }
 

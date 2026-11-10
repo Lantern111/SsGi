@@ -227,6 +227,20 @@ nonisolated final class RhwpSession: DocumentSession {
         ])
     }
 
+    func layoutCodeSummary() throws -> [LayoutCodeCount] {
+        struct Response: Decodable { var result: [LayoutCodeCount] }
+        return try request(["op": "coreQuery", "query": ["query": "controlSummary"]])
+            .decode(Response.self).result
+    }
+
+    func deleteLayoutCodes(_ kinds: [String], revision: UInt64) throws -> EditOutcome {
+        try edit([
+            "op": "coreCommand",
+            "command": ["command": "deleteControls", "kinds": kinds],
+            "expectedRevision": revision,
+        ])
+    }
+
     // MARK: - 저장
 
     func prepareSave(as format: DocumentFormat) throws -> PreparedSave {
@@ -309,6 +323,22 @@ nonisolated enum RhwpError: LocalizedError {
         case let .failed(code, message):
             "rhwp 엔진 오류 (\(code)): \(message)"
         }
+    }
+
+    /// 엔진이 아직 못 하는 편집을 사용자에게 알려 줄 짧은 문장. 알 수 없는 오류면 nil.
+    var userNotice: String? {
+        guard case let .failed(_, message) = self else { return nil }
+        let notices: [(String, String)] = [
+            ("text-box", "그림·글상자는 아직 고칠 수 없어요"),
+            ("only table-cell paths", "글상자·머리말 안은 아직 고칠 수 없어요"),
+            ("semantic-control", "표·그림·누름틀이 든 줄은 아직 고칠 수 없어요"),
+            ("inline-object affinity", "그림·개체가 글자처럼 든 줄은 아직 고칠 수 없어요"),
+            ("one table cell", "표 안과 밖, 여러 칸에 걸쳐서는 고를 수 없어요"),
+            ("nested table cells", "표 안의 표에서는 아직 모양을 바꿀 수 없어요"),
+            ("tabs", "탭 문자는 아직 넣을 수 없어요"),
+            ("cross-section", "여러 구역에 걸쳐서는 고칠 수 없어요"),
+        ]
+        return notices.first { message.contains($0.0) }?.1
     }
 }
 

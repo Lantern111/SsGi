@@ -25,6 +25,8 @@ nonisolated enum EditIntent: Sendable {
     case pasteHtml(html: String, plain: String)
     /// 모양 붙이기: 선택한 글자에 글자 모양을, 걸친 문단에 문단 모양을 적용한다.
     case applyStyle(char: CharFormatChange, para: ParaFormatChange)
+    /// 조판 부호 지우기: 고른 갈래를 문서 전체에서 지운다.
+    case deleteLayoutCodes([String])
 
     /// 엔진이 기록한 편집이 앱의 실행 취소 목록에 들어가야 하는지.
     var isUndoable: Bool {
@@ -43,6 +45,7 @@ nonisolated enum EditIntent: Sendable {
         case .applyStyle: "모양 붙이기"
         case .cut: "오려 두기"
         case .replaceAll: "모두 바꾸기"
+        case .deleteLayoutCodes: "조판 부호 지우기"
         default: "입력"
         }
     }
@@ -152,8 +155,11 @@ nonisolated final class EditingSession: @unchecked Sendable {
             preferredX = nil
 
         case let .drag(page, x, y):
-            let hit = try session.hitTest(page: page, x: x, y: y)
-            try select(TextSelection(anchor: selection?.anchor ?? hit.position, focus: hit.position))
+            // 끄는 동안 그림 위나 다른 표 칸을 지나가면 그 자리는 건너뛴다 (선택은 한 칸 안에서만).
+            guard let hit = try? session.hitTest(page: page, x: x, y: y) else { break }
+            let anchor = selection?.anchor ?? hit.position
+            guard anchor.isInSameContainer(as: hit.position) else { break }
+            try select(TextSelection(anchor: anchor, focus: hit.position))
 
         case let .insert(text):
             try ensureEditing()
@@ -205,7 +211,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
         case let .paste(text):
             try ensureEditing()
             try commitComposition()
-            apply(try session.pasteText(text, revision: revision))
+            apply(try session.pasteText(Self.pastable(text), revision: revision))
 
         case .copy:
             guard isEditing, let selection, !selection.isCollapsed else { break }
@@ -238,13 +244,18 @@ nonisolated final class EditingSession: @unchecked Sendable {
             try commitComposition()
             apply(try session.replaceAll(text, with: replacement, caseSensitive: caseSensitive, revision: revision))
 
+        case let .deleteLayoutCodes(kinds):
+            try ensureEditing()
+            try commitComposition()
+            apply(try session.deleteLayoutCodes(kinds, revision: revision))
+
         case let .pasteHtml(html, plain):
             try ensureEditing()
             try commitComposition()
             do {
                 apply(try session.pasteHtml(html, revision: revision))
             } catch {
-                apply(try session.pasteText(plain, revision: revision))
+                apply(try session.pasteText(Self.pastable(plain), revision: revision))
             }
 
         case let .applyStyle(char, para):
@@ -289,15 +300,36 @@ nonisolated final class EditingSession: @unchecked Sendable {
         )
     }
 
+    /// 엔진이 아직 탭·제어 문자를 못 넣으므로, 붙일 글자에서 탭은 빈칸 네 개로 바꾸고
+    /// 줄바꿈이 아닌 제어 문자는 뺀다 (표 계산기에서 복사한 내용도 붙도록).
+    static func pastable(_ text: String) -> String {
+        var result = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            if scalar == "\t" {
+                result.append(contentsOf: "    ".unicodeScalars)
+            } else if scalar == "\n" || scalar == "\r" || scalar.properties.generalCategory != .control {
+                result.append(scalar)
+            }
+        }
+        return String(result)
+    }
+
     /// 서식 표시는 선택 영역의 첫 글자 기준이다. 커서만 있으면 커서 앞 글자를 본다.
     private static func formatProbe(for selection: TextSelection) -> TextPosition {
         let ordered = [selection.anchor, selection.focus].sorted {
-            ($0.section, $0.paragraph, $0.scalarOffset) < ($1.section, $1.paragraph, $1.scalarOffset)
+            ($0.section, $0.paragraph, $0.leafParagraph, $0.scalarOffset)
+                < ($1.section, $1.paragraph, $1.leafParagraph, $1.scalarOffset)
         }
         guard selection.isCollapsed else { return ordered[0] }
         var position = selection.focus
         if position.scalarOffset > 0 { position.scalarOffset -= 1 }
         return position
+    }
+
+    // MARK: - 조판 부호
+
+    func layoutCodeSummary() throws -> [LayoutCodeCount] {
+        try session.layoutCodeSummary()
     }
 
     // MARK: - 찾기

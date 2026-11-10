@@ -23,6 +23,11 @@ struct StatusBar: View {
                     .monospacedDigit()
             }
 
+            if editor.selection?.focus.isInTable == true {
+                Label("표 칸 안 · Tab 다음 칸, ⇧Tab 앞 칸", systemImage: "tablecells")
+                    .help("표 칸 안에서 글자를 고치고 있어요. Tab 으로 다음 칸, ⇧Tab 으로 앞 칸으로 가요.")
+            }
+
             if editor.isPaintingFormat {
                 Label("서식 붓 켜짐 — 글자를 드래그하세요", systemImage: "paintbrush.pointed.fill")
                     .foregroundStyle(Color.accentColor)

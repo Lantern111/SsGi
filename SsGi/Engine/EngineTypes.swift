@@ -18,6 +18,26 @@ nonisolated struct TextPosition: Codable, Hashable, Sendable {
     var cellPath: [CellPathEntry]
 
     static let documentStart = TextPosition(section: 0, paragraph: 0, scalarOffset: 0, cellPath: [])
+
+    /// 이 위치가 든 문단의 번호: 본문이면 본문 문단, 표 칸 안이면 그 칸의 문단.
+    var leafParagraph: UInt32 { cellPath.last?.paragraph ?? paragraph }
+
+    var isInTable: Bool { !cellPath.isEmpty }
+
+    /// 같은 구역의 본문끼리, 또는 같은 표 칸 안끼리인지 (엔진은 이 안에서만 선택을 받는다).
+    func isInSameContainer(as other: TextPosition) -> Bool {
+        guard section == other.section else { return false }
+        switch (cellPath.last, other.cellPath.last) {
+        case (nil, nil):
+            return true
+        case let (leaf?, otherLeaf?):
+            return paragraph == other.paragraph
+                && cellPath.dropLast() == other.cellPath.dropLast()
+                && leaf.control == otherLeaf.control && leaf.cell == otherLeaf.cell
+        default:
+            return false
+        }
+    }
 }
 
 nonisolated struct TextSelection: Codable, Hashable, Sendable {
@@ -120,7 +140,8 @@ nonisolated struct ClipboardContent: Sendable {
     var html: String?
 }
 
-/// 찾기 결과 하나. `inCell` 이면 표·글상자 안이라 위치가 본문 기준이 아니다.
+/// 찾기 결과 하나. 표 칸 안 결과는 `position.cellPath` 가 있다.
+/// `inCell` 이면 커서를 둘 수 없는 곳(글상자·수식 등)이라 위치가 본문 기준이 아니다.
 nonisolated struct SearchMatch: Decodable, Sendable, Equatable {
     var position: TextPosition
     var length: Int
@@ -141,6 +162,66 @@ nonisolated struct FindResult: Sendable {
     var matches: [SearchMatch]
     /// `matches` 와 같은 순서의 강조 영역.
     var highlights: [[SelectionRect]]
+}
+
+/// 조판 부호(컨트롤) 갈래 하나와 그 개수 (조판 부호 지우기).
+nonisolated struct LayoutCodeCount: Decodable, Sendable, Identifiable, Equatable {
+    /// 엔진의 갈래 이름 (`table`, `picture`, `footnote` …).
+    var kind: String
+    var count: Int
+
+    var id: String { kind }
+
+    /// 한컴 한글에서 쓰는 이름.
+    var label: String {
+        switch kind {
+        case "table": "표"
+        case "picture": "그림"
+        case "shape": "그리기 개체·글상자"
+        case "equation": "수식"
+        case "footnote": "각주"
+        case "endnote": "미주"
+        case "header": "머리말"
+        case "footer": "꼬리말"
+        case "pageNumberPosition": "쪽 번호 위치"
+        case "newNumber": "새 번호로 시작"
+        case "pageHide": "감추기"
+        case "bookmark": "책갈피"
+        case "ruby": "덧말"
+        case "charOverlap": "글자 겹치기"
+        case "hiddenComment": "숨은 설명"
+        case "indexMark": "찾아보기 표시"
+        case "autoNumber": "번호 넣기"
+        default: kind
+        }
+    }
+
+    var symbol: String {
+        switch kind {
+        case "table": "tablecells"
+        case "picture": "photo"
+        case "shape": "square.on.circle"
+        case "equation": "function"
+        case "footnote", "endnote": "note.text"
+        case "header": "rectangle.topthird.inset.filled"
+        case "footer": "rectangle.bottomthird.inset.filled"
+        case "pageNumberPosition", "autoNumber": "number"
+        case "newNumber": "arrow.counterclockwise"
+        case "pageHide": "eye.slash"
+        case "bookmark": "bookmark"
+        case "ruby": "textformat.size.smaller"
+        case "charOverlap": "circle.circle"
+        case "hiddenComment": "text.bubble"
+        case "indexMark": "list.bullet.indent"
+        default: "chevron.left.forwardslash.chevron.right"
+        }
+    }
+
+    /// 지우면 안의 내용까지 사라지는 갈래.
+    var removesContent: Bool {
+        ["table", "picture", "shape", "equation", "footnote", "endnote", "header", "footer", "hiddenComment"]
+            .contains(kind)
+    }
 }
 
 nonisolated struct HitTestResult: Decodable, Sendable {

@@ -100,6 +100,6 @@ struct FindBar: View {
 
     private var inCellHint: String {
         let hidden = editor.findTotal - editor.findMatches.count
-        return hidden > 0 ? "표·글상자 안 결과 \(hidden)개는 '모두 바꾸기'에는 포함되지만 아직 이동할 수 없어요." : ""
+        return hidden > 0 ? "글상자·수식 안 결과 \(hidden)개는 '모두 바꾸기'에는 포함되지만 아직 이동할 수 없어요." : ""
     }
 }

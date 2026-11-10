@@ -414,7 +414,8 @@ final class PagesView: NSView, NSTextInputClient {
         case #selector(deleteBackward(_:)): editor.perform(.deleteBackward)
         case #selector(deleteForward(_:)): editor.perform(.deleteForward)
         case #selector(insertNewline(_:)), #selector(insertLineBreak(_:)): editor.perform(.splitParagraph)
-        case #selector(insertTab(_:)): editor.insertText("\t")
+        case #selector(insertTab(_:)): editor.tabKey(forward: true)
+        case #selector(insertBacktab(_:)): editor.tabKey(forward: false)
         default: break
         }
     }

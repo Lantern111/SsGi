@@ -59,6 +59,9 @@ private struct EditorScreen: View {
                 StatusBar(editor: editor)
             }
             .animation(.easeInOut(duration: 0.15), value: editor.isFindBarVisible)
+            .sheet(isPresented: Bindable(editor).isLayoutCodesPresented) {
+                LayoutCodesSheet(editor: editor)
+            }
                 .focusedSceneValue(\.documentEditor, editor)
                 .toolbar {
                     ToolbarItem(placement: .status) {

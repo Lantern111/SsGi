@@ -1,4 +1,5 @@
 import AppKit
+import os
 import Observation
 import SwiftUI
 
@@ -8,6 +9,7 @@ import SwiftUI
 /// 엔진이 바쁜 동안 들어온 입력은 합쳐서(타자는 이어 붙이고, 한글 조합은 마지막 상태만) 한 번에 보낸다.
 @Observable
 final class DocumentEditor {
+    private static let logger = Logger(subsystem: "com.lantern111.ssgi", category: "editor")
     enum Status: Equatable {
         case loading
         case ready
@@ -224,6 +226,55 @@ final class DocumentEditor {
         pasteStyle()
     }
 
+    // MARK: 조판 부호 지우기
+
+    var isLayoutCodesPresented = false
+    /// 지금 문서 본문에 든 조판 부호 (갈래별 개수).
+    private(set) var layoutCodeCounts: [LayoutCodeCount] = []
+    private(set) var isLoadingLayoutCodes = false
+
+    /// 조판 부호 지우기 창을 열고 문서에 든 조판 부호를 센다.
+    func showLayoutCodes() {
+        guard isReady, let editing else { return }
+        layoutCodeCounts = []
+        isLoadingLayoutCodes = true
+        isLayoutCodesPresented = true
+        Task {
+            let counts = (try? await EngineThread.shared.run { try editing.layoutCodeSummary() }) ?? []
+            layoutCodeCounts = counts
+            isLoadingLayoutCodes = false
+        }
+    }
+
+    func deleteLayoutCodes(_ kinds: Set<String>) {
+        let total = layoutCodeCounts.filter { kinds.contains($0.kind) }.reduce(0) { $0 + $1.count }
+        isLayoutCodesPresented = false
+        guard total > 0 else { return }
+        enqueue(.deleteLayoutCodes(kinds.sorted()))
+        show(notice: "조판 부호 \(total)개를 지웠어요", beep: false)
+    }
+
+    // MARK: 표 칸 이동
+
+    /// Tab: 표 칸 안이면 다음 칸(⇧Tab 은 앞 칸)의 처음으로 간다. 표 밖에서는 탭 문자를 넣는다.
+    func tabKey(forward: Bool) {
+        guard let focus = selection?.focus, let leaf = focus.cellPath.last else {
+            if forward { insertText("\t") }
+            return
+        }
+        let cell = Int(leaf.cell) + (forward ? 1 : -1)
+        guard cell >= 0 else {
+            NSSound.beep()
+            return
+        }
+        var target = focus
+        target.cellPath[target.cellPath.count - 1] = CellPathEntry(
+            control: leaf.control, cell: UInt32(cell), paragraph: 0
+        )
+        target.scalarOffset = 0
+        enqueue(.select(.caret(at: target)))
+    }
+
     // MARK: 쪽 이동
 
     /// 화면 가운데에 보이는 쪽 (0부터).
@@ -294,7 +345,7 @@ final class DocumentEditor {
                     let snapshot = try await EngineThread.shared.run { try editing.perform(intent) }
                     apply(snapshot, for: intent)
                 } catch {
-                    await recover(editing)
+                    await recover(editing, after: error)
                 }
             }
             busyTimer.cancel()
@@ -304,8 +355,14 @@ final class DocumentEditor {
     }
 
     /// 리비전이 어긋나는 등 편집이 실패하면 엔진 상태를 다시 읽어 맞춘다.
-    private func recover(_ editing: EditingSession) async {
-        NSSound.beep()
+    /// 엔진이 아직 못 하는 편집이면 이유를 짧게 알려 준다.
+    private func recover(_ editing: EditingSession, after error: Error) async {
+        Self.logger.error("편집 실패: \(String(describing: error), privacy: .public)")
+        if let message = (error as? RhwpError)?.userNotice {
+            show(notice: message)
+        } else {
+            NSSound.beep()
+        }
         if let snapshot = try? await EngineThread.shared.run({ try editing.resync() }) {
             apply(snapshot, for: nil)
         }

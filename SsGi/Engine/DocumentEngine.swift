@@ -55,6 +55,11 @@ nonisolated protocol DocumentSession: AnyObject {
 
     /// 문서 전체에서 글자를 찾는다 (문서 순서).
     func searchAll(_ text: String, caseSensitive: Bool) throws -> [SearchMatch]
+    /// 조판 부호 지우기: 본문에 든 조판 부호를 갈래별로 센다 (0개인 갈래는 빠진다).
+    func layoutCodeSummary() throws -> [LayoutCodeCount]
+    /// 고른 갈래의 조판 부호를 문서 전체 본문에서 지운다 (실행 취소 한 단위).
+    func deleteLayoutCodes(_ kinds: [String], revision: UInt64) throws -> EditOutcome
+
     /// 문서 전체에서 모두 바꾼다 (실행 취소 한 단위).
     func replaceAll(_ text: String, with replacement: String, caseSensitive: Bool, revision: UInt64) throws
         -> EditOutcome
