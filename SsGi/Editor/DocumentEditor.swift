@@ -155,9 +155,86 @@ final class DocumentEditor {
     func copy() { enqueue(.copy) }
     func cut() { enqueue(.cut) }
 
+    /// 붙이기: 서식(HTML)이 있으면 서식을 살려서, 없으면 글자만 붙인다.
     func paste() {
+        let pasteboard = NSPasteboard.general
+        let plain = pasteboard.string(forType: .string) ?? ""
+        if let html = pasteboard.string(forType: .html), !html.isEmpty {
+            enqueue(.pasteHtml(html: html, plain: plain))
+        } else if !plain.isEmpty {
+            enqueue(.paste(plain))
+        }
+    }
+
+    /// 서식 없이 붙이기 (⌥⇧⌘V): 글자만 붙인다.
+    func pastePlain() {
         guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
         enqueue(.paste(text))
+    }
+
+    var canPaste: Bool {
+        NSPasteboard.general.availableType(from: [.string, .html]) != nil
+    }
+
+    // MARK: 모양 복사
+
+    /// 복사해 둔 글자·문단 모양 (모양 복사 ⌥⌘C).
+    private(set) var copiedStyle: CopiedStyle?
+    /// 서식 붓: 켜 두면 다음에 드래그로 고른 글자에 모양을 칠한다.
+    private(set) var isPaintingFormat = false
+
+    struct CopiedStyle: Equatable {
+        var char: CharFormatChange
+        var para: ParaFormatChange
+    }
+
+    func copyStyle() {
+        guard let state = formatState else {
+            show(notice: "모양을 가져올 글자를 먼저 누르세요")
+            return
+        }
+        copiedStyle = CopiedStyle(char: CharFormatChange(copying: state), para: ParaFormatChange(copying: state))
+        show(notice: "모양을 복사했어요", beep: false)
+    }
+
+    func pasteStyle() {
+        guard let style = copiedStyle else {
+            show(notice: "먼저 모양을 복사하세요 (⌥⌘C)")
+            return
+        }
+        enqueue(.applyStyle(char: style.char, para: style.para))
+    }
+
+    /// 서식 붓 켜기·끄기. 켜면 지금 모양을 복사하고, 다음 드래그가 끝날 때 칠한다.
+    func toggleFormatPainter() {
+        if isPaintingFormat {
+            isPaintingFormat = false
+            return
+        }
+        copyStyle()
+        guard copiedStyle != nil else { return }
+        isPaintingFormat = true
+        show(notice: "모양을 입힐 글자를 드래그하세요", beep: false)
+    }
+
+    /// 드래그가 끝났을 때 서식 붓이 켜져 있으면 칠하고 끈다.
+    func finishPaintingIfNeeded() {
+        guard isPaintingFormat else { return }
+        isPaintingFormat = false
+        pasteStyle()
+    }
+
+    // MARK: 쪽 이동
+
+    /// 화면 가운데에 보이는 쪽 (0부터).
+    var visiblePage = 0
+    var isGoToPagePresented = false
+
+    func goToPage(_ number: Int) {
+        guard !pageSizes.isEmpty else { return }
+        let index = min(max(number - 1, 0), pageSizes.count - 1)
+        canvas?.scrollToPage(index)
+        canvas?.focusDocument()
     }
 
     private func enqueue(_ intent: EditIntent) {
@@ -261,12 +338,17 @@ final class DocumentEditor {
                 scheduleSearch(delay: .milliseconds(50))
             }
         }
-        if snapshot.historyChanged, let intent, intent.isUndoable {
-            registerUndo(actionName: intent.undoActionName)
+        if let intent, intent.isUndoable, snapshot.historyEntries > 0 {
+            // ⌘Z 한 번이 이 편집으로 쌓인 엔진 기록을 모두 되돌린다 (모양 붙이기 = 글자 + 문단).
+            registerUndo(actionName: intent.undoActionName, steps: snapshot.historyEntries)
         }
-        if let text = snapshot.clipboardText {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+        if let content = snapshot.clipboard {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(content.plain, forType: .string)
+            if let html = content.html, !html.isEmpty {
+                pasteboard.setString(html, forType: .html)
+            }
         }
         canvas?.selectionDidChange(scrollToCaret: intent.map(Self.scrollsToCaret) ?? false)
     }
@@ -282,12 +364,14 @@ final class DocumentEditor {
 
     /// 엔진의 실행 취소 기록을 macOS 실행 취소(⌘Z)와 연결한다.
     /// 등록되면 문서가 '수정됨'으로 표시되어 저장 확인도 뜬다.
-    private func registerUndo(actionName: String, isRedo: Bool = false) {
+    private func registerUndo(actionName: String, steps: Int, isRedo: Bool = false) {
         guard let undoManager else { return }
         undoManager.registerUndo(withTarget: self) { editor in
             MainActor.assumeIsolated {
-                editor.enqueue(isRedo ? .redo : .undo)
-                editor.registerUndo(actionName: actionName, isRedo: !isRedo)
+                for _ in 0..<steps {
+                    editor.enqueue(isRedo ? .redo : .undo)
+                }
+                editor.registerUndo(actionName: actionName, steps: steps, isRedo: !isRedo)
             }
         }
         undoManager.setActionName(actionName)

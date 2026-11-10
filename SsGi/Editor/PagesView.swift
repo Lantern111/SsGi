@@ -88,6 +88,31 @@ final class PagesView: NSView, NSTextInputClient {
         scrollView.postsFrameChangedNotifications = true
         center.addObserver(self, selector: #selector(scrollViewFrameDidChange),
                            name: NSView.frameDidChangeNotification, object: scrollView)
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        center.addObserver(self, selector: #selector(clipViewBoundsDidChange),
+                           name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
+    }
+
+    // MARK: - 쪽 위치
+
+    @objc private func clipViewBoundsDidChange(_ note: Notification) {
+        updateVisiblePage()
+    }
+
+    /// 화면 가운데에 걸친 쪽을 편집기에 알린다 (상태 표시줄 "3 / 20쪽").
+    private func updateVisiblePage() {
+        guard !pageFrames.isEmpty else { return }
+        let middle = visibleRect.midY
+        let index = pageFrames.firstIndex { $0.maxY + pageGap / 2 >= middle } ?? pageFrames.count - 1
+        if editor.visiblePage != index {
+            editor.visiblePage = index
+        }
+    }
+
+    func scrollToPage(_ index: Int) {
+        guard pageFrames.indices.contains(index) else { return }
+        scroll(NSPoint(x: visibleRect.minX, y: max(pageFrames[index].minY - pageGap / 2, 0)))
+        updateVisiblePage()
     }
 
     func layoutPages() {
@@ -325,6 +350,37 @@ final class PagesView: NSView, NSTextInputClient {
         autoscroll(with: event)
         guard let location = pageLocation(for: convert(event.locationInWindow, from: nil)) else { return }
         editor.drag(page: location.page, to: location.point)
+        didDragSinceMouseDown = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        // 서식 붓: 드래그로 고른 글자에 복사한 모양을 칠한다.
+        if didDragSinceMouseDown {
+            editor.finishPaintingIfNeeded()
+        }
+        didDragSinceMouseDown = false
+    }
+
+    private var didDragSinceMouseDown = false
+
+    // MARK: - 오른쪽 클릭 메뉴
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        window?.makeFirstResponder(self)
+        let point = convert(event.locationInWindow, from: nil)
+        // 선택 영역 밖을 누르면 그 자리로 커서를 옮긴 뒤 메뉴를 연다 (TextEdit 과 같다).
+        if !selectionContains(point), let location = pageLocation(for: point) {
+            editor.click(page: location.page, at: location.point, extend: false)
+        }
+        return ContextMenuBuilder(editor: editor).menu()
+    }
+
+    private func selectionContains(_ point: CGPoint) -> Bool {
+        editor.selectionRects.contains { rect in
+            guard pageFrames.indices.contains(rect.page) else { return false }
+            let origin = pageFrames[rect.page].origin
+            return rect.bounds.cgRect.offsetBy(dx: origin.x, dy: origin.y).contains(point)
+        }
     }
 
     // MARK: - 키보드
@@ -366,6 +422,7 @@ final class PagesView: NSView, NSTextInputClient {
     @objc func copy(_ sender: Any?) { editor.copy() }
     @objc func cut(_ sender: Any?) { editor.cut() }
     @objc func paste(_ sender: Any?) { editor.paste() }
+    @objc func pasteAsPlainText(_ sender: Any?) { editor.pastePlain() }
     override func selectAll(_ sender: Any?) { editor.perform(.selectAll) }
 
     // MARK: - NSTextInputClient (한글 입력기)

@@ -55,6 +55,8 @@ private struct EditorScreen: View {
                     Divider()
                 }
                 DocumentCanvas(editor: editor)
+                Divider()
+                StatusBar(editor: editor)
             }
             .animation(.easeInOut(duration: 0.15), value: editor.isFindBarVisible)
                 .focusedSceneValue(\.documentEditor, editor)

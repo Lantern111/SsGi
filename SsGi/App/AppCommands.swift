@@ -61,6 +61,16 @@ private struct FindMenuItems: View {
     @FocusedValue(\.documentEditor) private var editor
 
     var body: some View {
+        Button("서식 없이 붙이기") { editor?.pastePlain() }
+            .keyboardShortcut("v", modifiers: [.command, .option, .shift])
+            .disabled(editor?.isReady != true)
+        Divider()
+        Button("모양 복사") { editor?.copyStyle() }
+            .keyboardShortcut("c", modifiers: [.command, .option])
+            .disabled(editor?.isReady != true)
+        Button("모양 붙이기") { editor?.pasteStyle() }
+            .keyboardShortcut("v", modifiers: [.command, .option])
+            .disabled(editor?.copiedStyle == nil)
         Divider()
         Menu("찾기") {
             Button("찾기…") { editor?.showFind() }
@@ -72,6 +82,9 @@ private struct FindMenuItems: View {
                 .keyboardShortcut("g")
             Button("이전 찾기") { editor?.findPrevious() }
                 .keyboardShortcut("g", modifiers: [.command, .shift])
+            Divider()
+            Button("찾아가기…") { editor?.isGoToPagePresented = true }
+                .keyboardShortcut("g", modifiers: [.command, .option])
         }
         .disabled(editor?.isReady != true)
     }

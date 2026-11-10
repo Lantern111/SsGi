@@ -155,19 +155,24 @@ nonisolated final class RhwpSession: DocumentSession {
         try edit(["op": "redo", "expectedRevision": revision])
     }
 
-    func copySelection(revision: UInt64) throws -> String {
-        try request(["op": "copySelection", "expectedRevision": revision]).decode(ClipboardResponse.self)
-            .payload.plainText
+    func copySelection(revision: UInt64) throws -> ClipboardContent {
+        let payload = try request(["op": "copySelection", "expectedRevision": revision])
+            .decode(ClipboardResponse.self).payload
+        return ClipboardContent(plain: payload.plainText, html: payload.html)
     }
 
-    func cutSelection(revision: UInt64) throws -> (text: String, outcome: EditOutcome?) {
+    func cutSelection(revision: UInt64) throws -> (content: ClipboardContent, outcome: EditOutcome?) {
         let response = try request(["op": "cutSelection", "expectedRevision": revision])
             .decode(ClipboardResponse.self)
-        return (response.payload.plainText, response.outcome)
+        return (ClipboardContent(plain: response.payload.plainText, html: response.payload.html), response.outcome)
+    }
+
+    func pasteHtml(_ html: String, revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "pasteHtml", "html": html, "expectedRevision": revision])
     }
 
     private struct ClipboardResponse: Decodable {
-        struct Payload: Decodable { var plainText: String }
+        struct Payload: Decodable { var plainText: String; var html: String? }
         var payload: Payload
         var outcome: EditOutcome?
     }
@@ -408,6 +413,9 @@ private nonisolated extension FormatState {
         fontName = char["fontFamily"] as? String
         fontSize = (char["fontSize"] as? NSNumber).map { $0.doubleValue / 100 }
         textColor = char["textColor"] as? String
+        if let shade = (char["shadeColor"] as? String)?.lowercased(), shade != "#ffffff" {
+            shadeColor = shade
+        }
         alignment = (para["alignment"] as? String).flatMap(ParagraphAlignment.init(rawValue:))
         if (para["lineSpacingType"] as? String) == "Percent" {
             lineSpacingPercent = (para["lineSpacing"] as? NSNumber).map { Int($0.doubleValue.rounded()) }

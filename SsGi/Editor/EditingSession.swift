@@ -21,6 +21,10 @@ nonisolated enum EditIntent: Sendable {
     /// 프로그램이 정한 선택 영역 (찾기 결과로 이동 등).
     case select(TextSelection)
     case replaceAll(text: String, replacement: String, caseSensitive: Bool)
+    /// 서식을 살려 붙이기. 엔진이 HTML 을 못 받으면 `plain` 으로 붙인다.
+    case pasteHtml(html: String, plain: String)
+    /// 모양 붙이기: 선택한 글자에 글자 모양을, 걸친 문단에 문단 모양을 적용한다.
+    case applyStyle(char: CharFormatChange, para: ParaFormatChange)
 
     /// 엔진이 기록한 편집이 앱의 실행 취소 목록에 들어가야 하는지.
     var isUndoable: Bool {
@@ -35,7 +39,8 @@ nonisolated enum EditIntent: Sendable {
         switch self {
         case .charFormat: "글자 모양"
         case .paraFormat: "문단 모양"
-        case .paste: "붙이기"
+        case .paste, .pasteHtml: "붙이기"
+        case .applyStyle: "모양 붙이기"
         case .cut: "오려 두기"
         case .replaceAll: "모두 바꾸기"
         default: "입력"
@@ -57,8 +62,9 @@ nonisolated struct EditSnapshot: Sendable {
     var canUndo: Bool
     var canRedo: Bool
     var documentChanged: Bool
-    var historyChanged: Bool
-    var clipboardText: String?
+    /// 이 편집으로 엔진 실행 취소 기록에 쌓인 개수 (앱 실행 취소도 같은 수만큼 등록한다).
+    var historyEntries: Int
+    var clipboard: ClipboardContent?
     /// 선택 시작(또는 커서) 위치의 서식.
     var formatState: FormatState?
 }
@@ -102,15 +108,15 @@ nonisolated final class EditingSession: @unchecked Sendable {
 
     func perform(_ intent: EditIntent) throws -> EditSnapshot {
         var documentChanged = false
-        var historyChanged = false
-        var clipboard: String?
+        var historyEntries = 0
+        var clipboard: ClipboardContent?
 
         func apply(_ outcome: EditOutcome) {
             revision = outcome.revision
             selection = outcome.selection
             compositionID = outcome.compositionId
             documentChanged = documentChanged || outcome.documentChanged
-            historyChanged = historyChanged || outcome.historyChanged
+            if outcome.historyChanged { historyEntries += 1 }
         }
 
         func ensureEditing() throws {
@@ -209,7 +215,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
             guard isEditing, let selection, !selection.isCollapsed else { break }
             try commitComposition()
             let result = try session.cutSelection(revision: revision)
-            clipboard = result.text
+            clipboard = result.content
             if let outcome = result.outcome { apply(outcome) }
 
         case let .charFormat(change):
@@ -231,17 +237,38 @@ nonisolated final class EditingSession: @unchecked Sendable {
             try ensureEditing()
             try commitComposition()
             apply(try session.replaceAll(text, with: replacement, caseSensitive: caseSensitive, revision: revision))
+
+        case let .pasteHtml(html, plain):
+            try ensureEditing()
+            try commitComposition()
+            do {
+                apply(try session.pasteHtml(html, revision: revision))
+            } catch {
+                apply(try session.pasteText(plain, revision: revision))
+            }
+
+        case let .applyStyle(char, para):
+            try ensureEditing()
+            try commitComposition()
+            if let selection, !selection.isCollapsed {
+                apply(try session.applyCharFormat(char, revision: revision))
+            }
+            if para != ParaFormatChange() {
+                apply(try session.applyParaFormat(para, revision: revision))
+            }
         }
 
-        return try snapshot(documentChanged: documentChanged, historyChanged: historyChanged, clipboard: clipboard)
+        return try snapshot(documentChanged: documentChanged, historyEntries: historyEntries, clipboard: clipboard)
     }
 
     /// 지금 상태를 다시 읽는다. 리비전이 어긋나는 오류가 난 뒤에 쓴다.
     func resync() throws -> EditSnapshot {
-        try snapshot(documentChanged: true, historyChanged: false, clipboard: nil)
+        try snapshot(documentChanged: true, historyEntries: 0, clipboard: nil)
     }
 
-    private func snapshot(documentChanged: Bool, historyChanged: Bool, clipboard: String?) throws -> EditSnapshot {
+    private func snapshot(documentChanged: Bool, historyEntries: Int, clipboard: ClipboardContent?) throws
+        -> EditSnapshot
+    {
         sequence += 1
         let info = try session.info()
         revision = info.revision
@@ -257,7 +284,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
             sequence: sequence, revision: revision, pageCount: pageCount, pageSizes: sizes,
             selection: selection, caret: caret, selectionRects: rects,
             isComposing: compositionID != nil, canUndo: info.canUndo, canRedo: info.canRedo,
-            documentChanged: documentChanged, historyChanged: historyChanged, clipboardText: clipboard,
+            documentChanged: documentChanged, historyEntries: historyEntries, clipboard: clipboard,
             formatState: format
         )
     }

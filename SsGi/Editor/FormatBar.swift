@@ -9,6 +9,13 @@ struct FormatBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            Toggle(isOn: Binding(get: { editor.isPaintingFormat }, set: { _ in editor.toggleFormatPainter() })) {
+                Label("서식 붓", systemImage: "paintbrush.pointed")
+                    .labelStyle(.iconOnly)
+            }
+            .toggleStyle(.button)
+            .help("서식 붓: 지금 모양을 복사해서 다음에 드래그한 글자에 입혀요 (모양 복사 ⌥⌘C · 붙이기 ⌥⌘V)")
+
             FontNameMenu(editor: editor, current: state.fontName)
             FontSizeField(editor: editor, current: state.fontSize)
 

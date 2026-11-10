@@ -39,10 +39,12 @@ nonisolated protocol DocumentSession: AnyObject {
         -> (outcome: EditOutcome, preferredX: Double?)
     func undo(revision: UInt64) throws -> EditOutcome
     func redo(revision: UInt64) throws -> EditOutcome
-    /// 선택한 글자를 돌려준다.
-    func copySelection(revision: UInt64) throws -> String
-    /// 선택한 글자를 돌려주고 지운다.
-    func cutSelection(revision: UInt64) throws -> (text: String, outcome: EditOutcome?)
+    /// 선택한 내용을 돌려준다 (일반 텍스트 + 서식을 담은 HTML).
+    func copySelection(revision: UInt64) throws -> ClipboardContent
+    /// 선택한 내용을 돌려주고 지운다.
+    func cutSelection(revision: UInt64) throws -> (content: ClipboardContent, outcome: EditOutcome?)
+    /// HTML 을 서식을 살려 붙인다.
+    func pasteHtml(_ html: String, revision: UInt64) throws -> EditOutcome
 
     /// 선택한 글자의 모양을 바꾼다 (실행 취소 한 단위).
     func applyCharFormat(_ change: CharFormatChange, revision: UInt64) throws -> EditOutcome

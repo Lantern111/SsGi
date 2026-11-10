@@ -114,6 +114,12 @@ nonisolated struct DocumentInfo: Decodable, Sendable {
     var isDirty: Bool
 }
 
+/// 클립보드에 올릴 내용. `html` 은 서식을 살린 붙이기에 쓴다.
+nonisolated struct ClipboardContent: Sendable {
+    var plain: String
+    var html: String?
+}
+
 /// 찾기 결과 하나. `inCell` 이면 표·글상자 안이라 위치가 본문 기준이 아니다.
 nonisolated struct SearchMatch: Decodable, Sendable, Equatable {
     var position: TextPosition

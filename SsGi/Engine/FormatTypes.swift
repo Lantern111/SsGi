@@ -95,6 +95,26 @@ nonisolated struct FormatState: Sendable, Equatable {
     var fontSize: Double?
     /// "#RRGGBB"
     var textColor: String?
+    /// 형광펜 색 (없으면 nil)
+    var shadeColor: String?
     var alignment: ParagraphAlignment?
     var lineSpacingPercent: Int?
+}
+
+extension CharFormatChange {
+    /// 모양 복사: 지금 서식을 그대로 옮길 변경으로 만든다.
+    nonisolated init(copying state: FormatState) {
+        self.init(
+            bold: state.bold, italic: state.italic, underline: state.underline,
+            strikethrough: state.strikethrough, isSuperscript: state.isSuperscript,
+            isSubscript: state.isSubscript, fontName: state.fontName, fontSize: state.fontSize,
+            textColor: state.textColor, shadeColor: state.shadeColor ?? "none"
+        )
+    }
+}
+
+extension ParaFormatChange {
+    nonisolated init(copying state: FormatState) {
+        self.init(alignment: state.alignment, lineSpacingPercent: state.lineSpacingPercent)
+    }
 }
