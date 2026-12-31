@@ -5,7 +5,7 @@ import SwiftUI
 struct DocumentCanvas: NSViewRepresentable {
     let editor: DocumentEditor
 
-    func makeNSView(context: Context) -> NSScrollView {
+    func makeNSView(context: Context) -> CanvasContainerView {
         let scrollView = NSScrollView()
         scrollView.contentView = CenteringClipView()
         scrollView.hasVerticalScroller = true
@@ -21,10 +21,14 @@ struct DocumentCanvas: NSViewRepresentable {
         scrollView.documentView = pages
         pages.attach(to: scrollView)
         editor.canvas = pages
-        return scrollView
+
+        let container = CanvasContainerView(scrollView: scrollView, pages: pages)
+        container.showsRulers = editor.isRulerVisible
+        pages.container = container
+        return container
     }
 
-    func updateNSView(_ nsView: NSScrollView, context: Context) {}
+    func updateNSView(_ nsView: CanvasContainerView, context: Context) {}
 }
 
 /// 문서가 창보다 좁을 때 가운데 놓는다.
@@ -38,17 +42,18 @@ final class CenteringClipView: NSClipView {
     }
 }
 
-/// 페이지들을 위에서 아래로 그리고, 마우스·키보드·한글 입력을 편집기로 넘긴다.
+/// 페이지들을 쪽 모양에 맞춰 그리고, 마우스·키보드·한글 입력을 편집기로 넘긴다.
 final class PagesView: NSView, NSTextInputClient {
     static let minZoom: CGFloat = 0.25
     static let maxZoom: CGFloat = 4
 
     private let editor: DocumentEditor
+    weak var container: CanvasContainerView?
     private var pageFrames: [CGRect] = []
     private let pageGap: CGFloat = 20
     private let margin: CGFloat = 28
 
-    private var isFitWidth = false
+    private var zoomMode: ZoomMode = .custom
     private var isLiveMagnifying = false
     private var didSetInitialZoom = false
 
@@ -97,13 +102,21 @@ final class PagesView: NSView, NSTextInputClient {
 
     @objc private func clipViewBoundsDidChange(_ note: Notification) {
         updateVisiblePage()
+        rulersNeedDisplay()
     }
 
+    /// 마지막으로 고른 쪽 (커서를 두었거나 찾아간 쪽). 나란히 보이는 쪽 가운데 어느 쪽인지 가를 때 쓴다.
+    private var chosenPage = 0
+
     /// 화면 가운데에 걸친 쪽을 편집기에 알린다 (상태 표시줄 "3 / 20쪽").
+    /// 여러 쪽을 나란히 볼 때 고른 쪽이 그 줄에 있으면 그 쪽, 아니면 줄의 첫 쪽이다.
     private func updateVisiblePage() {
         guard !pageFrames.isEmpty else { return }
         let middle = visibleRect.midY
-        let index = pageFrames.firstIndex { $0.maxY + pageGap / 2 >= middle } ?? pageFrames.count - 1
+        var index = pageFrames.firstIndex { $0.maxY + pageGap / 2 >= middle } ?? pageFrames.count - 1
+        if pageFrames.indices.contains(chosenPage), pageFrames[chosenPage].minY == pageFrames[index].minY {
+            index = chosenPage
+        }
         if editor.visiblePage != index {
             editor.visiblePage = index
         }
@@ -111,22 +124,51 @@ final class PagesView: NSView, NSTextInputClient {
 
     func scrollToPage(_ index: Int) {
         guard pageFrames.indices.contains(index) else { return }
-        scroll(NSPoint(x: visibleRect.minX, y: max(pageFrames[index].minY - pageGap / 2, 0)))
+        chosenPage = index
+        let frame = pageFrames[index]
+        // 여러 쪽을 나란히 볼 때 확대해 두었으면 옆으로도 옮겨야 그 쪽이 보인다.
+        let isShownSideways = visibleRect.minX <= frame.midX && frame.midX <= visibleRect.maxX
+        let x = isShownSideways ? visibleRect.minX : max(frame.minX - margin, 0)
+        scroll(NSPoint(x: x, y: max(frame.minY - pageGap / 2, 0)))
         updateVisiblePage()
     }
 
     func layoutPages() {
         let sizes = editor.pageSizes
-        let maxWidth = sizes.map(\.width).max() ?? 600
+        // 쪽이 한 장뿐이면 두 쪽·세 쪽이어도 빈 자리를 남기지 않는다.
+        let columns = min(editor.pageArrangement.columns, max(sizes.count, 1))
+        let cellWidth = sizes.map(\.width).max() ?? 600
         var y = margin
-        pageFrames = sizes.map { size in
-            let frame = CGRect(x: margin + (maxWidth - size.width) / 2, y: y, width: size.width, height: size.height)
-            y += size.height + pageGap
-            return frame
+        pageFrames = []
+        pageFrames.reserveCapacity(sizes.count)
+        for rowStart in stride(from: 0, to: sizes.count, by: columns) {
+            let row = sizes[rowStart..<min(rowStart + columns, sizes.count)]
+            for (column, size) in row.enumerated() {
+                let cellX = margin + CGFloat(column) * (cellWidth + pageGap)
+                pageFrames.append(CGRect(
+                    x: cellX + (cellWidth - size.width) / 2, y: y, width: size.width, height: size.height
+                ))
+            }
+            y += (row.map(\.height).max() ?? 0) + pageGap
         }
-        setFrameSize(NSSize(width: maxWidth + margin * 2, height: max(y - pageGap + margin, margin * 2)))
+        let width = CGFloat(columns) * cellWidth + CGFloat(columns - 1) * pageGap + margin * 2
+        setFrameSize(NSSize(width: width, height: max(y - pageGap + margin, margin * 2)))
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
+        rulersNeedDisplay()
+    }
+
+    /// 쪽 모양을 바꾸면 보던 쪽을 그대로 두고, 창보다 넓어지면 폭에 맞춘다.
+    func pageArrangementDidChange() {
+        let page = editor.visiblePage
+        layoutPages()
+        if zoomMode == .custom, let scrollView = enclosingScrollView,
+           bounds.width * magnification > scrollView.contentSize.width
+        {
+            zoomMode = .fitWidth
+        }
+        refit()
+        scrollToPage(page)
     }
 
     override func viewDidMoveToWindow() {
@@ -156,9 +198,9 @@ final class PagesView: NSView, NSTextInputClient {
         setZoom(magnification * factor)
     }
 
-    func setZoom(_ value: CGFloat, keepFitWidth: Bool = false) {
+    func setZoom(_ value: CGFloat, mode: ZoomMode = .custom) {
         guard let scrollView = enclosingScrollView else { return }
-        isFitWidth = keepFitWidth
+        zoomMode = mode
         let clamped = min(max(value, Self.minZoom), Self.maxZoom)
         let visible = visibleRect
         scrollView.setMagnification(clamped, centeredAt: NSPoint(x: visible.midX, y: visible.midY))
@@ -167,18 +209,41 @@ final class PagesView: NSView, NSTextInputClient {
 
     func fitWidth() {
         guard let scrollView = enclosingScrollView, bounds.width > 0 else { return }
-        setZoom(scrollView.contentSize.width / bounds.width, keepFitWidth: true)
+        setZoom(scrollView.contentSize.width / bounds.width, mode: .fitWidth)
+    }
+
+    /// 지금 보는 줄의 쪽이 창에 다 들어오게 한다.
+    func fitPage() {
+        guard let scrollView = enclosingScrollView, bounds.width > 0,
+              pageFrames.indices.contains(editor.visiblePage)
+        else { return }
+        let page = editor.visiblePage
+        let top = pageFrames[page].minY
+        let rowHeight = pageFrames.filter { $0.minY == top }.map(\.height).max() ?? pageFrames[page].height
+        let size = scrollView.contentSize
+        setZoom(min(size.width / bounds.width, size.height / (rowHeight + pageGap)), mode: .fitPage)
+        scrollToPage(page)
+    }
+
+    /// 맞춤 상태면 지금 크기에 다시 맞춘다.
+    private func refit() {
+        switch zoomMode {
+        case .custom: zoomDidChange()
+        case .fitWidth: fitWidth()
+        case .fitPage: fitPage()
+        }
     }
 
     private func zoomDidChange() {
         editor.zoomPercent = Int((magnification * 100).rounded())
-        editor.isFitWidth = isFitWidth
+        editor.zoomMode = zoomMode
         needsDisplay = true
+        rulersNeedDisplay()
     }
 
     @objc private func liveMagnifyWillStart(_ note: Notification) {
         isLiveMagnifying = true
-        isFitWidth = false
+        zoomMode = .custom
     }
 
     @objc private func liveMagnifyDidEnd(_ note: Notification) {
@@ -187,7 +252,26 @@ final class PagesView: NSView, NSTextInputClient {
     }
 
     @objc private func scrollViewFrameDidChange(_ note: Notification) {
-        if isFitWidth { fitWidth() }
+        if zoomMode != .custom { refit() }
+    }
+
+    // MARK: - 눈금자
+
+    func rulerVisibilityDidChange() {
+        container?.showsRulers = editor.isRulerVisible
+    }
+
+    func rulersNeedDisplay() {
+        container?.rulersNeedDisplay()
+    }
+
+    /// 눈금자가 재는 쪽: 커서가 화면에 보이면 커서가 있는 쪽, 아니면 지금 보는 쪽.
+    func rulerPage() -> (frame: CGRect, metrics: PageMetrics?, caret: CGRect?)? {
+        let caret = caretRectInView()
+        var index = editor.visiblePage
+        if let caret, caret.intersects(visibleRect), let page = editor.caret?.page { index = page }
+        guard pageFrames.indices.contains(index) else { return nil }
+        return (pageFrames[index], editor.pageMetrics(index), index == editor.caret?.page ? caret : nil)
     }
 
     // MARK: - 편집기에서 오는 알림
@@ -202,12 +286,17 @@ final class PagesView: NSView, NSTextInputClient {
     }
 
     func selectionDidChange(scrollToCaret: Bool) {
+        if let page = editor.caret?.page {
+            chosenPage = page
+            updateVisiblePage()
+        }
         restartBlink()
         needsDisplay = true
         if scrollToCaret, let rect = caretRectInView() {
             scrollToVisible(rect.insetBy(dx: -40, dy: -40))
         }
         inputContext?.invalidateCharacterCoordinates()
+        rulersNeedDisplay()
     }
 
     // MARK: - 그리기
@@ -229,6 +318,9 @@ final class PagesView: NSView, NSTextInputClient {
                     .draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1,
                           respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
             }
+            if editor.isGridVisible {
+                drawGrid(on: frame, in: dirtyRect, context: context)
+            }
             if !isLiveMagnifying {
                 editor.ensureRender(page: index, scale: scale)
             }
@@ -238,6 +330,27 @@ final class PagesView: NSView, NSTextInputClient {
         drawSelection()
         drawCaret()
         evictFarPages()
+    }
+
+    /// 격자: 종이 왼쪽 위부터 5mm 간격.
+    private func drawGrid(on frame: CGRect, in dirtyRect: CGRect, context: CGContext) {
+        let area = frame.intersection(dirtyRect)
+        guard !area.isEmpty else { return }
+        let step = RulerView.pixelsPerMillimeter * 5
+        context.saveGState()
+        context.clip(to: area)
+        context.setStrokeColor(NSColor.systemBlue.withAlphaComponent(0.22).cgColor)
+        context.setLineWidth(0.5 / magnification)
+        for column in stride(from: ((area.minX - frame.minX) / step).rounded(.down) * step, through: area.maxX - frame.minX, by: step) {
+            context.move(to: CGPoint(x: frame.minX + column, y: area.minY))
+            context.addLine(to: CGPoint(x: frame.minX + column, y: area.maxY))
+        }
+        for row in stride(from: ((area.minY - frame.minY) / step).rounded(.down) * step, through: area.maxY - frame.minY, by: step) {
+            context.move(to: CGPoint(x: area.minX, y: frame.minY + row))
+            context.addLine(to: CGPoint(x: area.maxX, y: frame.minY + row))
+        }
+        context.strokePath()
+        context.restoreGState()
     }
 
     /// 찾기 결과: 모두 노랑, 지금 결과는 주황.
@@ -332,8 +445,14 @@ final class PagesView: NSView, NSTextInputClient {
     // MARK: - 마우스
 
     private func pageLocation(for point: CGPoint) -> (page: Int, point: CGPoint)? {
-        guard !pageFrames.isEmpty else { return nil }
-        let index = pageFrames.firstIndex { point.y <= $0.maxY + pageGap / 2 } ?? pageFrames.count - 1
+        // 가장 가까운 쪽. 쪽을 나란히 놓아도 맞는다.
+        func distance(_ frame: CGRect) -> CGFloat {
+            let dx = max(frame.minX - point.x, 0, point.x - frame.maxX)
+            let dy = max(frame.minY - point.y, 0, point.y - frame.maxY)
+            return dx * dx + dy * dy
+        }
+        guard let index = pageFrames.indices.min(by: { distance(pageFrames[$0]) < distance(pageFrames[$1]) })
+        else { return nil }
         let frame = pageFrames[index]
         let x = min(max(point.x - frame.minX, 0), frame.width)
         let y = min(max(point.y - frame.minY, 0), frame.height)

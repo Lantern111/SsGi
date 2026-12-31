@@ -48,21 +48,12 @@ struct FormatBar: View {
 
             LineSpacingMenu(editor: editor, current: state.lineSpacingPercent)
 
-            Spacer(minLength: 8)
-
-            if let notice = editor.notice {
-                Label(notice, systemImage: "info.circle")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .transition(.opacity)
-            }
+            Spacer(minLength: 0)
         }
         .controlSize(.small)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(.bar)
-        .animation(.easeInOut(duration: 0.2), value: editor.notice)
     }
 
     private func formatToggle(

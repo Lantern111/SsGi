@@ -15,6 +15,7 @@ struct AppCommands: Commands {
         }
         CommandGroup(after: .toolbar) {
             ZoomMenuItems()
+            ViewMenuItems()
         }
         CommandMenu("서식") {
             FormatMenuItems()
@@ -142,5 +143,46 @@ private struct ZoomMenuItems: View {
         Button("폭에 맞추기") { editor?.zoomToFitWidth() }
             .keyboardShortcut("9")
             .disabled(editor == nil)
+        Button("쪽에 맞추기") { editor?.zoomToFitPage() }
+            .keyboardShortcut("8")
+            .disabled(editor == nil)
+    }
+}
+
+/// 보기 › 쪽 모양·눈금자·격자·조판 부호. 화면에만 보이고 인쇄·PDF 는 그대로다.
+private struct ViewMenuItems: View {
+    @FocusedValue(\.documentEditor) private var editor
+
+    var body: some View {
+        Group {
+            Divider()
+            Picker("쪽 모양", selection: Binding(
+                get: { editor?.pageArrangement ?? .one },
+                set: { editor?.pageArrangement = $0 }
+            )) {
+                ForEach(PageArrangement.allCases) { arrangement in
+                    Text(arrangement.label).tag(arrangement)
+                }
+            }
+            Divider()
+            Toggle("눈금자", isOn: binding(\.isRulerVisible))
+                .keyboardShortcut("r")
+            Toggle("격자", isOn: binding(\.isGridVisible))
+            Divider()
+            Toggle("조판 부호", isOn: binding(\.screenMarks.controlCodes))
+                .keyboardShortcut("8", modifiers: [.command, .shift])
+            Toggle("문단 부호", isOn: binding(\.screenMarks.paragraphMarks))
+                // 조판 부호를 켜면 문단 부호도 함께 보인다.
+                .disabled(editor?.screenMarks.controlCodes == true)
+            Toggle("투명 선", isOn: binding(\.screenMarks.transparentBorders))
+        }
+        .disabled(editor?.isReady != true)
+    }
+
+    private func binding(_ keyPath: ReferenceWritableKeyPath<DocumentEditor, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { editor?[keyPath: keyPath] ?? false },
+            set: { editor?[keyPath: keyPath] = $0 }
+        )
     }
 }

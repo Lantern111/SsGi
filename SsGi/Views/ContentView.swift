@@ -55,6 +55,7 @@ private struct EditorScreen: View {
                     Divider()
                 }
                 DocumentCanvas(editor: editor)
+                    .overlay(alignment: .bottom) { NoticeToast(text: editor.notice) }
                 Divider()
                 StatusBar(editor: editor)
             }
@@ -93,13 +94,14 @@ private struct ZoomControl: View {
             .help("축소 (⌘-)")
 
             Menu {
-                Button("폭에 맞추기") { editor.zoomToFitWidth() }
+                Button("폭에 맞추기 (⌘9)") { editor.zoomToFitWidth() }
+                Button("쪽에 맞추기 (⌘8)") { editor.zoomToFitPage() }
                 Divider()
                 ForEach([50, 75, 100, 125, 150, 200, 300], id: \.self) { percent in
                     Button("\(percent)%") { editor.setZoom(percent: percent) }
                 }
             } label: {
-                Text(editor.isFitWidth ? "폭 맞춤" : "\(editor.zoomPercent)%")
+                Text(editor.zoomLabel)
                     .monospacedDigit()
                     .frame(minWidth: 48)
             }

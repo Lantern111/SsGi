@@ -23,6 +23,11 @@ nonisolated protocol DocumentSession: AnyObject {
     /// `scale` 1.0 = 96dpi. 레티나 화면에서 100% 는 2.0 이다.
     func renderPage(_ index: Int, scale: CGFloat) throws -> CGImage
 
+    /// 쪽의 여백·본문 영역·단 위치.
+    func pageMetrics(_ index: Int) throws -> PageMetrics
+    /// 화면에만 보이는 표시를 켜고 끈다. 문서도 리비전도 바뀌지 않으므로 화면은 직접 다시 그려야 한다.
+    func setScreenMarks(_ marks: ScreenMarks) throws
+
     func hitTest(page: Int, x: Double, y: Double) throws -> HitTestResult
     func caretRect(for position: TextPosition) throws -> CaretRect?
     func selectionRects(for selection: TextSelection) throws -> [SelectionRect]

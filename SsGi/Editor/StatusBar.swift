@@ -41,7 +41,21 @@ struct StatusBar: View {
                 Text("반영하는 중…")
             }
 
-            Text(editor.isFitWidth ? "폭 맞춤" : "\(editor.zoomPercent)%")
+            Picker("쪽 모양", selection: $editor.pageArrangement) {
+                ForEach(PageArrangement.allCases) { arrangement in
+                    Label(arrangement.label, systemImage: arrangement.symbol)
+                        .labelStyle(.iconOnly)
+                        .help(arrangement.label)
+                        .tag(arrangement)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.mini)
+            .fixedSize()
+            .help("쪽 모양: 한 쪽·두 쪽·세 쪽")
+
+            Text(editor.zoomLabel)
                 .monospacedDigit()
         }
         .font(.caption)

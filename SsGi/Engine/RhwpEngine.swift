@@ -227,6 +227,23 @@ nonisolated final class RhwpSession: DocumentSession {
         ])
     }
 
+    func pageMetrics(_ index: Int) throws -> PageMetrics {
+        struct Response: Decodable { var result: PageMetrics }
+        return try request(["op": "coreQuery", "query": ["query": "pageInfo", "page": index]])
+            .decode(Response.self).result
+    }
+
+    func setScreenMarks(_ marks: ScreenMarks) throws {
+        _ = try request([
+            "op": "setViewOptions",
+            "options": [
+                "controlCodes": marks.controlCodes,
+                "paragraphMarks": marks.paragraphMarks,
+                "transparentBorders": marks.transparentBorders,
+            ],
+        ])
+    }
+
     func layoutCodeSummary() throws -> [LayoutCodeCount] {
         struct Response: Decodable { var result: [LayoutCodeCount] }
         return try request(["op": "coreQuery", "query": ["query": "controlSummary"]])

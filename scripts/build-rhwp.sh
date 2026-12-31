@@ -9,6 +9,7 @@ set -euo pipefail
 ROOT="${0:A:h:h}"
 RHWP="$ROOT/ThirdParty/rhwp"
 OUT="$ROOT/ThirdParty/RhwpNative"
+# 개발 중에는 RHWP_PROFILE=release-test 가 훨씬 빠르다 (LTO 없음, 1~5분). 배포용은 기본값(release, 약 15분).
 PROFILE="${RHWP_PROFILE:-release}"
 TARGETS=(${=RHWP_TARGETS:-aarch64-apple-darwin})
 # 페이지 렌더링(Render 요청)과 PDF 내보내기는 Skia 가 있어야 동작한다.
@@ -17,6 +18,8 @@ FEATURES="${RHWP_FEATURES:-native-skia}"
 
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="$ROOT/build/rhwp-target"
+# C 로 된 의존성(ring 등)이 이 맥의 macOS 버전이 아니라 앱의 최소 버전에 맞춰 빌드되게 한다.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-27.0}"
 
 if [[ ! -f "$RHWP/bindings/Native/Cargo.toml" ]]; then
     echo "rhwp 소스가 없어요. 먼저 scripts/fetch-rhwp.sh 를 실행하세요." >&2

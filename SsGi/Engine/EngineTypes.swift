@@ -224,6 +224,44 @@ nonisolated struct LayoutCodeCount: Decodable, Sendable, Identifiable, Equatable
     }
 }
 
+/// 화면에만 보이는 표시. 인쇄·PDF 에는 나오지 않는다.
+nonisolated struct ScreenMarks: Codable, Equatable, Sendable {
+    /// 표·그림 같은 개체 표시와 문단 부호.
+    var controlCodes = false
+    /// 문단 부호만.
+    var paragraphMarks = false
+    /// 선이 없는 표 테두리를 흐린 선으로.
+    var transparentBorders = false
+}
+
+/// 쪽 하나의 여백과 본문 영역 (눈금자용, 96dpi 픽셀 = 화면 포인트).
+nonisolated struct PageMetrics: Decodable, Sendable, Equatable {
+    struct Column: Decodable, Sendable, Equatable {
+        var x: Double
+        var width: Double
+    }
+
+    struct Area: Decodable, Sendable, Equatable {
+        var x: Double
+        var y: Double
+        var width: Double
+        var height: Double
+    }
+
+    var width: Double
+    var height: Double
+    var bodyLeft: Double
+    var bodyRight: Double
+    var headerArea: Area
+    var footerArea: Area
+    /// 단마다의 가로 위치. 단이 하나면 본문 폭과 같다.
+    var columns: [Column]
+
+    /// 본문은 머리말 영역 바로 아래에서 시작해 꼬리말 영역 바로 위에서 끝난다.
+    var bodyTop: Double { headerArea.y + headerArea.height }
+    var bodyBottom: Double { footerArea.y }
+}
+
 nonisolated struct HitTestResult: Decodable, Sendable {
     var position: TextPosition
     var caret: CaretRect?

@@ -23,6 +23,19 @@
 | 6 | 표 셀 안 편집 | 완료 | rhwp 패치로 편집기가 '본문 또는 표 한 칸' 안의 선택을 받음. 칸 안 글자 넣기·지우기·Enter·한글 조합·복사/붙이기(HTML)·서식(바깥 표)·모두 선택(=칸 전체)·Tab/⇧Tab 칸 이동·HWP 저장. 찾기 결과도 표 칸이면 이동 가능. 중첩 표 칸은 글자 편집만(서식은 거절) |
 | 7 | 조판 부호 지우기 | 완료 | 편집 › 조판 부호 지우기… 창: 본문의 조판 부호 17갈래를 개수와 함께 보여 주고 고른 갈래를 한 번에 지움(실행 취소 한 번, 내용째 지워지는 갈래는 주황 경고). 엔진 `controlSummary` 조회·`deleteControls` 명령. 미주 223개도 0.05초 |
 
+## 보기 메뉴 (브랜치 `feature/view-menu`)
+
+| 기능 | 상태 | 메모 |
+|---|---|---|
+| 쪽에 맞추기 (⌘8) | 완료 | `ZoomMode` (custom·fitWidth·fitPage). 맞춤이면 창 크기를 바꿀 때 다시 맞춤 |
+| 쪽 모양 한·두·세 쪽 | 완료 | `PagesView.layoutPages` 가 줄 단위로 놓음. 상태 표시줄 쪽 번호는 고른 쪽을 따라감 |
+| 눈금자 (⌘R) | 완료 | `RulerView`. 엔진 `pageInfo` 조회로 여백·단 위치를 받음. 보기 전용 |
+| 격자 | 완료 | 앱이 그림 (5mm) |
+| 조판 부호(⇧⌘8)·문단 부호·투명 선 | 완료 | 엔진 `setViewOptions` 요청. 글자 사이에 그려져 위치가 밀리므로 켜고 끌 때 커서·선택을 다시 읽음 |
+| 쪽 윤곽, 메모 표시 | 할 일 | |
+
+눈금자·격자·부호 설정은 `UserDefaults` 에 저장되어 다음에 여는 문서에도 이어진다. 쪽 모양·배율은 창마다 따로다.
+
 ## 개발 메모
 
 - 엔진 호출은 모두 `EngineThread` → `EditingSession.perform(EditIntent)` 를 거친다. 새 편집은 `EditIntent` 케이스 + `DocumentSession` 메서드 + `RhwpSession` 구현 순서로 추가한다.
@@ -30,6 +43,10 @@
   rhwp 엔진 재빌드는 `./scripts/build-rhwp.sh` (LTO 라 13~20분, 백그라운드로 돌린다).
 - 앱 빌드: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -scheme SsGi -configuration Debug -destination 'platform=macOS' CODE_SIGN_IDENTITY="-" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" build`
   (엔진 라이브러리를 바꾼 뒤에는 `clean build`). 테스트 앱은 `build/SsGi.app` 에 복사해 둔다.
+- 엔진을 고치며 시험할 때는 `RHWP_PROFILE=release-test ./scripts/build-rhwp.sh` (LTO 없음, 처음 5분·다음부터 1~3분). 배포용은 기본값(release, 약 15분)으로 만든다.
+- 오래 쉬었다가 돌아와 빌드가 멈춘 듯 느리면 iCloud 가 `~/Documents` 의 파일을 내려보낸 것이다(컴파일러가 파일을 하나씩 다시 받는다). 먼저 한꺼번에 받는다:
+  `find ThirdParty SsGi -type f -flags +dataless -print0 | xargs -0 -P 24 -n 4 cat > /dev/null`
+- 따로 받지 않아도 되는 시험 문서: `ThirdParty/rhwp/samples/hwpx/aift.hwpx`(74쪽, 표 많음), `ThirdParty/rhwp/template/111111.hwp`.
 - 시험 문서: `https://raw.githubusercontent.com/edwardkim/rhwp/v0.9.0/samples/` 의 `exam_kor.hwp`(편집 빠름), `form-01.hwp`, `SO-SUEOP.hwpx`(편집 느림).
 - 편집이 되는 범위: 의미 컨트롤이 없는 본문 문단과 표 칸 안 문단. 글상자·머리말·누름틀·인라인 개체가 든 문단은 엔진이 거부한다(앱은 이유를 안내).
 - rhwp 패치는 `patches/rhwp/0001-native-core-command.patch` 하나에 누적한다(엔진 명령 통로 + 찾기/바꾸기 + 표 칸 편집 + 조판 부호).
@@ -71,3 +88,15 @@
   고친 것: 쪽 위아래·쪽 사이 빈 곳을 누르면 무시(머리말 영역으로 들어가 "고칠 수 없어요"가 뜨던 것).
   편집 실패는 `DocumentEditor` 가 시스템 기록에 편집 종류와 엔진 오류만 남긴다(입력 글자는 남기지 않음).
   알아 둘 것: 컴퓨터 사용 도구의 백그라운드 클릭은 실제 클릭 전에 창 원점 쪽으로 클릭을 하나 더 보내서 안내가 뜰 수 있다(실제 마우스는 해당 없음).
+- 2026-12-31 13:00 — 보기 메뉴(`feature/view-menu`): 쪽에 맞추기, 한·두·세 쪽 보기, 눈금자, 격자, 조판 부호·문단 부호·투명 선.
+  엔진 확인(`viewprobe`, aift.hwpx 5·12쪽과 111111.hwp): 여백 정보와 실제 커서 위치가 맞음, 표시를 켜면 화면만 바뀌고
+  끄면 픽셀까지 원래대로, 켜 둔 채 저장해도 HWP·HWPX 파일이 똑같음. `cellprobe` 111111.hwp 모두 통과.
+  앱 확인: 두 쪽·세 쪽·쪽 맞춤·100% 전환(보던 쪽 유지), 오른쪽 쪽을 누르면 상태 표시줄 "2 / 74쪽", 눈금자 0 = 본문 시작,
+  설정이 다음 실행에 이어짐.
+  고친 것:
+  - 문단 부호·빈칸 표시가 빈 상자로 나옴 → 엔진이 macOS 에 없는 DejaVu Sans 를 찾던 것. 글리프가 있는 글꼴(Menlo)을 고르게 패치.
+  - 문서를 열고 아무 데도 안 누른 채 조판 부호 지우기·모두 바꾸기를 하면, 첫 줄에 표가 글자처럼 든 문서에서 실패하면서
+    "지웠어요" 안내는 떴음 → 커서를 둘 수 있는 첫 자리를 찾아 시작하고, 안내는 끝난 뒤에만 띄움 (`startprobe` 가 회귀 시험).
+  - 안내 문구가 도구 모음에서 잘림 → 문서 아래쪽 알림(`NoticeToast`)으로 옮김.
+  - 엔진의 C 의존성이 이 맥 버전(27.3)용으로 빌드되던 것 → `MACOSX_DEPLOYMENT_TARGET=27.0` 고정 (배포 때 필요).
+  알려진 점: 탭 문자가 든 문단에는 서식(HTML) 붙이기를 엔진이 거절해서 글자만 붙는다.

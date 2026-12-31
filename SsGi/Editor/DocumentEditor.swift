@@ -30,6 +30,8 @@ final class DocumentEditor {
     /// 잠깐 보여줄 안내 (예: 글자를 먼저 선택하세요).
     private(set) var notice: String?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
+    /// 문서 전체를 고치는 명령이 정말 끝났을 때 보여줄 안내. 실패하면 버린다.
+    @ObservationIgnored private var noticeAfterEdit: String?
 
     var hasSelection: Bool { selection.map { !$0.isCollapsed } ?? false }
 
@@ -58,9 +60,44 @@ final class DocumentEditor {
     private(set) var isBusy = false
     private(set) var isExporting = false
 
-    /// 화면이 알려 주는 현재 배율과 '폭에 맞추기' 상태 (툴바 표시용).
+    // MARK: 보기 상태
+
+    /// 화면이 알려 주는 현재 배율과 맞춤 상태 (툴바·상태 표시줄 표시용).
     var zoomPercent = 100
-    var isFitWidth = false
+    var zoomMode: ZoomMode = .custom
+
+    var zoomLabel: String {
+        switch zoomMode {
+        case .custom: "\(zoomPercent)%"
+        case .fitWidth: "폭 맞춤"
+        case .fitPage: "쪽 맞춤"
+        }
+    }
+
+    /// 쪽 모양 (한 쪽·두 쪽·세 쪽).
+    var pageArrangement: PageArrangement = .one {
+        didSet { if pageArrangement != oldValue { canvas?.pageArrangementDidChange() } }
+    }
+    var isRulerVisible = ViewDefaults.ruler {
+        didSet {
+            ViewDefaults.ruler = isRulerVisible
+            canvas?.rulerVisibilityDidChange()
+        }
+    }
+    var isGridVisible = ViewDefaults.grid {
+        didSet {
+            ViewDefaults.grid = isGridVisible
+            canvas?.needsDisplay = true
+        }
+    }
+    /// 조판 부호·문단 부호·투명 선 표시.
+    var screenMarks = ViewDefaults.marks {
+        didSet {
+            guard screenMarks != oldValue else { return }
+            ViewDefaults.marks = screenMarks
+            applyScreenMarks()
+        }
+    }
 
     var displayName = "문서"
 
@@ -75,11 +112,16 @@ final class DocumentEditor {
     @ObservationIgnored private var renderCache: [Int: RenderedPage] = [:]
     @ObservationIgnored private var rendersInFlight: Set<Int> = []
     @ObservationIgnored private var failedRenders: [Int: UInt64] = [:]
+    /// 문서는 그대로인데 화면 표시만 바뀔 때 올린다. 렌더링이 최신인지 리비전과 함께 본다.
+    @ObservationIgnored private var renderGeneration = 0
+    @ObservationIgnored private var pageMetricsCache: [Int: PageMetrics] = [:]
+    @ObservationIgnored private var pageMetricsInFlight: Set<Int> = []
 
     struct RenderedPage {
         let image: CGImage
         let scale: CGFloat
         let revision: UInt64
+        let generation: Int
     }
 
     var isReady: Bool { status == .ready }
@@ -89,8 +131,10 @@ final class DocumentEditor {
     func open(data: Data) async {
         do {
             guard let engine = EngineRegistry.current else { throw EngineError.engineUnavailable }
+            let marks = screenMarks
             let (editing, sizes) = try await EngineThread.shared.run {
                 let session = try EditingSession(engine: engine, data: data)
+                if marks != ScreenMarks() { _ = try? session.setScreenMarks(marks) }
                 return (session, try session.pageSizes())
             }
             self.editing = editing
@@ -116,7 +160,10 @@ final class DocumentEditor {
 
     /// 화면에 필요한 해상도의 최신 렌더링이 없으면 엔진에 요청한다.
     func ensureRender(page: Int, scale: CGFloat) {
-        if let cached = renderCache[page], cached.revision == revision, abs(cached.scale - scale) < 0.01 {
+        let generation = renderGeneration
+        if let cached = renderCache[page], cached.revision == revision, cached.generation == generation,
+           abs(cached.scale - scale) < 0.01
+        {
             return
         }
         guard let editing, !rendersInFlight.contains(page), failedRenders[page] != revision else { return }
@@ -125,11 +172,41 @@ final class DocumentEditor {
             defer { rendersInFlight.remove(page) }
             do {
                 let result = try await EngineThread.shared.run { try editing.render(page: page, scale: scale) }
-                renderCache[page] = RenderedPage(image: result.image, scale: scale, revision: result.revision)
+                renderCache[page] = RenderedPage(
+                    image: result.image, scale: scale, revision: result.revision, generation: generation
+                )
                 canvas?.pageDidRender(page)
             } catch {
                 failedRenders[page] = revision
             }
+        }
+    }
+
+    /// 쪽 여백 정보. 아직 없으면 엔진에 요청하고, 오면 눈금자를 다시 그린다.
+    func pageMetrics(_ page: Int) -> PageMetrics? {
+        if let cached = pageMetricsCache[page] { return cached }
+        guard let editing, pageSizes.indices.contains(page), !pageMetricsInFlight.contains(page) else { return nil }
+        pageMetricsInFlight.insert(page)
+        Task {
+            defer { pageMetricsInFlight.remove(page) }
+            if let metrics = try? await EngineThread.shared.run({ try editing.pageMetrics(page) }) {
+                pageMetricsCache[page] = metrics
+                canvas?.rulersNeedDisplay()
+            }
+        }
+        return nil
+    }
+
+    private func applyScreenMarks() {
+        guard let editing else { return }
+        let marks = screenMarks
+        Task {
+            guard let snapshot = try? await EngineThread.shared.run({ try editing.setScreenMarks(marks) })
+            else { return }
+            // 엔진이 표시를 바꾼 뒤에 올려야, 그 전에 요청한 렌더링이 새 것으로 남지 않는다.
+            renderGeneration += 1
+            apply(snapshot, for: nil)
+            canvas?.needsDisplay = true
         }
     }
 
@@ -250,8 +327,8 @@ final class DocumentEditor {
         let total = layoutCodeCounts.filter { kinds.contains($0.kind) }.reduce(0) { $0 + $1.count }
         isLayoutCodesPresented = false
         guard total > 0 else { return }
+        noticeAfterEdit = "조판 부호 \(total)개를 지웠어요"
         enqueue(.deleteLayoutCodes(kinds.sorted()))
-        show(notice: "조판 부호 \(total)개를 지웠어요", beep: false)
     }
 
     // MARK: 표 칸 이동
@@ -344,7 +421,12 @@ final class DocumentEditor {
                 do {
                     let snapshot = try await EngineThread.shared.run { try editing.perform(intent) }
                     apply(snapshot, for: intent)
+                    if intent.isDocumentWide, let message = noticeAfterEdit {
+                        noticeAfterEdit = nil
+                        show(notice: message, beep: false)
+                    }
                 } catch {
+                    if intent.isDocumentWide { noticeAfterEdit = nil }
                     await recover(editing, after: error, in: intent)
                 }
             }
@@ -389,6 +471,7 @@ final class DocumentEditor {
 
         if let sizes = snapshot.pageSizes {
             pageSizes = sizes
+            pageMetricsCache.removeAll()
             renderCache = renderCache.filter { $0.key < sizes.count }
             canvas?.layoutPages()
         }
@@ -522,9 +605,8 @@ final class DocumentEditor {
             show(notice: "바꿀 내용을 찾지 못했어요")
             return
         }
-        let count = findTotal
+        noticeAfterEdit = "\(findTotal)개를 바꿨어요"
         enqueue(.replaceAll(text: findText, replacement: replaceText, caseSensitive: findCaseSensitive))
-        show(notice: "\(count)개를 바꿨어요", beep: false)
     }
 
     private func moveToMatch(forward: Bool) {
@@ -646,6 +728,7 @@ final class DocumentEditor {
     func zoomOut() { canvas?.zoom(by: 1 / 1.25) }
     func zoomToActualSize() { canvas?.setZoom(1) }
     func zoomToFitWidth() { canvas?.fitWidth() }
+    func zoomToFitPage() { canvas?.fitPage() }
     func setZoom(percent: Int) { canvas?.setZoom(CGFloat(percent) / 100) }
 }
 

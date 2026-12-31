@@ -38,6 +38,14 @@ nonisolated enum EditIntent: Sendable {
         }
     }
 
+    /// 커서 자리와 상관없이 문서 전체를 고치는 명령인지.
+    var isDocumentWide: Bool {
+        switch self {
+        case .replaceAll, .deleteLayoutCodes: true
+        default: false
+        }
+    }
+
     /// 실행 취소 메뉴에 보일 이름.
     var undoActionName: String {
         switch self {
@@ -137,7 +145,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
 
         func ensureEditing() throws {
             guard !isEditing else { return }
-            apply(try session.beginEdit(selection: selection ?? .caret(at: .documentStart), revision: revision))
+            apply(try selection.map { try session.beginEdit(selection: $0, revision: revision) } ?? beginAtFirstCaret())
             isEditing = true
         }
 
@@ -294,6 +302,33 @@ nonisolated final class EditingSession: @unchecked Sendable {
         return try snapshot(documentChanged: documentChanged, historyEntries: historyEntries, clipboard: clipboard)
     }
 
+    /// 아무 데도 누르지 않고 편집을 시작할 때(모두 바꾸기·조판 부호 지우기 등) 커서를 둘 수 있는 첫 자리에서 시작한다.
+    /// 첫 줄에 표나 그림이 글자처럼 들어 있으면 엔진이 그 줄을 거절하므로 다음 문단이나 표 첫 칸을 찾는다.
+    private func beginAtFirstCaret() throws -> EditOutcome {
+        var firstError: Error?
+        for section in UInt32(0)... {
+            for paragraph in UInt32(0)... {
+                var position = TextPosition(section: section, paragraph: paragraph, scalarOffset: 0, cellPath: [])
+                do {
+                    return try session.beginEdit(selection: .caret(at: position), revision: revision)
+                } catch let RhwpError.failed(_, message) where message.contains("outside the document") {
+                    // 이 구역의 끝. 구역의 첫 문단부터 없으면 문서의 끝이다.
+                    if paragraph == 0 { throw firstError ?? EngineError.notReady }
+                    break
+                } catch {
+                    if firstError == nil { firstError = error }
+                }
+                for control in UInt32(0)..<4 {
+                    position.cellPath = [CellPathEntry(control: control, cell: 0, paragraph: 0)]
+                    if let outcome = try? session.beginEdit(selection: .caret(at: position), revision: revision) {
+                        return outcome
+                    }
+                }
+            }
+        }
+        throw firstError ?? EngineError.notReady
+    }
+
     /// 지금 상태를 다시 읽는다. 리비전이 어긋나는 오류가 난 뒤에 쓴다.
     func resync() throws -> EditSnapshot {
         try snapshot(documentChanged: true, historyEntries: 0, clipboard: nil)
@@ -346,6 +381,18 @@ nonisolated final class EditingSession: @unchecked Sendable {
         var position = selection.focus
         if position.scalarOffset > 0 { position.scalarOffset -= 1 }
         return position
+    }
+
+    // MARK: - 보기
+
+    func pageMetrics(_ index: Int) throws -> PageMetrics {
+        try session.pageMetrics(index)
+    }
+
+    /// 표시를 바꾸고 상태를 다시 읽는다. 조판 부호는 글자 사이에 그려져서 커서·선택 위치가 밀린다.
+    func setScreenMarks(_ marks: ScreenMarks) throws -> EditSnapshot {
+        try session.setScreenMarks(marks)
+        return try resync()
     }
 
     // MARK: - 조판 부호
