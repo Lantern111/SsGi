@@ -192,7 +192,6 @@ nonisolated final class EditingSession: @unchecked Sendable {
     func perform(_ intent: EditIntent) throws -> EditSnapshot {
         var documentChanged = false
         var historyEntries = intent.isUndoable ? unreportedEntries : 0
-        if intent.isUndoable { unreportedEntries = 0 }
         var clipboard: ClipboardContent?
 
         func apply(_ outcome: EditOutcome) {
@@ -522,6 +521,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
             }
         }
 
+        if intent.isUndoable { unreportedEntries = 0 }
         return try snapshot(documentChanged: documentChanged, historyEntries: historyEntries, clipboard: clipboard)
     }
 
