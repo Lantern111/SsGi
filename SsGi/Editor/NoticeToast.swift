@@ -11,7 +11,7 @@ struct NoticeToast: View {
                     .font(.callout)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(.regularMaterial, in: Capsule())
+                    .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
                     .overlay(Capsule().strokeBorder(.separator))
                     .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))

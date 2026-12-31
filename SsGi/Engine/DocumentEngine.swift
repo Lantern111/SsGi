@@ -51,10 +51,22 @@ nonisolated protocol DocumentSession: AnyObject {
     /// HTML 을 서식을 살려 붙인다.
     func pasteHtml(_ html: String, revision: UInt64) throws -> EditOutcome
 
-    /// 선택한 글자의 모양을 바꾼다 (실행 취소 한 단위).
-    func applyCharFormat(_ change: CharFormatChange, revision: UInt64) throws -> EditOutcome
-    /// 선택 영역이 걸친 문단들의 모양을 바꾼다 (실행 취소 한 단위).
-    func applyParaFormat(_ change: ParaFormatChange, revision: UInt64) throws -> EditOutcome
+    /// 선택한 글자의 모양을 바꾼다 (실행 취소 한 단위). `block` 을 주면 그 셀들의 글자 전체에 적용한다.
+    func applyCharFormat(_ change: CharFormatChange, block: CellBlock?, revision: UInt64) throws -> EditOutcome
+    /// 선택 영역이 걸친 문단들의 모양을 바꾼다 (실행 취소 한 단위). `block` 을 주면 그 셀들의 문단 전체에 적용한다.
+    func applyParaFormat(_ change: ParaFormatChange, block: CellBlock?, revision: UInt64) throws -> EditOutcome
+
+    /// 방금 한 편집을 그 앞 편집과 실행 취소 한 단위로 묶는다 (이어서 친 글자를 낱말 단위로 되돌리기 위해).
+    func mergeLastEdits(revision: UInt64) throws -> EditOutcome
+
+    /// 표 만들기·편집 (실행 취소 한 단위). `block` 이 없으면 커서가 든 셀에 실행한다.
+    func table(_ action: TableAction, block: CellBlock?, revision: UInt64) throws -> EditOutcome
+    /// 위치가 든 바깥 표의 구조. 표 밖이거나 표 안의 표면 오류다.
+    func tableInfo(at position: TextPosition) throws -> TableInfo
+    /// 위치가 든 표에서 그 쪽에 놓인 셀들의 자리.
+    func tableGeometry(at position: TextPosition, page: Int) throws -> [CellRect]
+    /// 셀 블록의 글. 병합 셀이 덮은 자리는 nil.
+    func cellTexts(at position: TextPosition, block: CellBlock) throws -> [[CellText?]]
     /// 위치의 글자·문단 모양.
     func formatState(at position: TextPosition) throws -> FormatState
 
@@ -73,6 +85,16 @@ nonisolated protocol DocumentSession: AnyObject {
     func acknowledgeSave(_ save: PreparedSave) throws
     func cancelSave(_ save: PreparedSave) throws
     func close()
+}
+
+nonisolated extension DocumentSession {
+    func applyCharFormat(_ change: CharFormatChange, revision: UInt64) throws -> EditOutcome {
+        try applyCharFormat(change, block: nil, revision: revision)
+    }
+
+    func applyParaFormat(_ change: ParaFormatChange, revision: UInt64) throws -> EditOutcome {
+        try applyParaFormat(change, block: nil, revision: revision)
+    }
 }
 
 /// 엔진이 직렬화한 저장 결과. 디스크에 쓴 뒤 acknowledge 해야 dirty 상태가 풀린다.

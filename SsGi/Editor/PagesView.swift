@@ -22,7 +22,7 @@ struct DocumentCanvas: NSViewRepresentable {
         pages.attach(to: scrollView)
         editor.canvas = pages
 
-        let container = CanvasContainerView(scrollView: scrollView, pages: pages)
+        let container = CanvasContainerView(scrollView: scrollView, pages: pages, editor: editor)
         container.showsRulers = editor.isRulerVisible
         pages.container = container
         return container
@@ -103,6 +103,7 @@ final class PagesView: NSView, NSTextInputClient {
     @objc private func clipViewBoundsDidChange(_ note: Notification) {
         updateVisiblePage()
         rulersNeedDisplay()
+        tableToolbarNeedsLayout()
     }
 
     /// 마지막으로 고른 쪽 (커서를 두었거나 찾아간 쪽). 나란히 보이는 쪽 가운데 어느 쪽인지 가를 때 쓴다.
@@ -153,7 +154,6 @@ final class PagesView: NSView, NSTextInputClient {
         }
         let width = CGFloat(columns) * cellWidth + CGFloat(columns - 1) * pageGap + margin * 2
         setFrameSize(NSSize(width: width, height: max(y - pageGap + margin, margin * 2)))
-        window?.invalidateCursorRects(for: self)
         needsDisplay = true
         rulersNeedDisplay()
     }
@@ -239,6 +239,7 @@ final class PagesView: NSView, NSTextInputClient {
         editor.zoomMode = zoomMode
         needsDisplay = true
         rulersNeedDisplay()
+        tableToolbarNeedsLayout()
     }
 
     @objc private func liveMagnifyWillStart(_ note: Notification) {
@@ -274,6 +275,55 @@ final class PagesView: NSView, NSTextInputClient {
         return (pageFrames[index], editor.pageMetrics(index), index == editor.caret?.page ? caret : nil)
     }
 
+    // MARK: - 표
+
+    /// 표 도구 막대를 붙일 기준: 커서가 있는 쪽에 놓인 표의 자리.
+    func tableToolbarAnchor() -> CGRect? {
+        guard editor.isTableToolbarVisible, let table = editor.table, let page = editor.caret?.page,
+              pageFrames.indices.contains(page),
+              let bounds = table.rects.filter({ $0.pageIndex == page }).map(\.cgRect).enclosingRect
+        else { return nil }
+        return bounds.offsetBy(dx: pageFrames[page].minX, dy: pageFrames[page].minY)
+    }
+
+    func tableToolbarNeedsLayout() {
+        container?.layoutTableToolbar()
+    }
+
+    /// 경계선을 잡을 수 있는 거리 (화면에서 4pt).
+    private var borderTolerance: Double { 4 / magnification }
+
+    private func tableBorder(at point: CGPoint) -> TableBorderDrag? {
+        guard let table = editor.table, let location = pageLocation(for: point),
+              pageFrames[location.page].contains(point)
+        else { return nil }
+        return TableBorderDrag.hit(at: location.point, page: location.page, in: table, tolerance: borderTolerance)
+    }
+
+    /// 끌어서 고른 셀 블록: 셀을 옅게 칠하고 바깥을 강조색으로 두른다.
+    private func drawCellBlock() {
+        guard let table = editor.table, let block = table.block else { return }
+        let chosen = table.rects.filter { block.contains(row: $0.row, col: $0.col) }
+        for (page, rects) in Dictionary(grouping: chosen, by: \.pageIndex) where pageFrames.indices.contains(page) {
+            let origin = pageFrames[page].origin
+            let frames = rects.map { $0.cgRect.offsetBy(dx: origin.x, dy: origin.y) }
+            Self.selectionColor.setFill()
+            for frame in frames { frame.fill(using: .multiply) }
+            guard let outline = frames.enclosingRect else { continue }
+            NSColor.controlAccentColor.setStroke()
+            let path = NSBezierPath(rect: outline)
+            path.lineWidth = 2 / magnification
+            path.stroke()
+        }
+    }
+
+    private func drawBorderDrag() {
+        guard let borderDrag, pageFrames.indices.contains(borderDrag.page) else { return }
+        let origin = pageFrames[borderDrag.page].origin
+        NSColor.controlAccentColor.setFill()
+        borderDrag.guide(thickness: 2 / magnification).offsetBy(dx: origin.x, dy: origin.y).fill()
+    }
+
     // MARK: - 편집기에서 오는 알림
 
     func pageDidRender(_ page: Int) {
@@ -297,6 +347,7 @@ final class PagesView: NSView, NSTextInputClient {
         }
         inputContext?.invalidateCharacterCoordinates()
         rulersNeedDisplay()
+        tableToolbarNeedsLayout()
     }
 
     // MARK: - 그리기
@@ -328,7 +379,9 @@ final class PagesView: NSView, NSTextInputClient {
 
         drawFindHighlights()
         drawSelection()
+        drawCellBlock()
         drawCaret()
+        drawBorderDrag()
         evictFarPages()
     }
 
@@ -376,8 +429,17 @@ final class PagesView: NSView, NSTextInputClient {
         window?.makeFirstResponder(self)
     }
 
+    /// 고른 글자·셀 위에 겹쳐 칠하는 색. 종이는 어두운 모드에서도 흰색이라 늘 밝은 모드의 색을 쓴다.
+    private static var selectionColor: NSColor {
+        var color = NSColor.selectedTextBackgroundColor
+        NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+            color = color.usingColorSpace(.sRGB) ?? color
+        }
+        return color.withAlphaComponent(0.45)
+    }
+
     private func drawSelection() {
-        NSColor.selectedTextBackgroundColor.withAlphaComponent(0.45).setFill()
+        Self.selectionColor.setFill()
         for rect in editor.selectionRects where pageFrames.indices.contains(rect.page) {
             let origin = pageFrames[rect.page].origin
             rect.bounds.cgRect.offsetBy(dx: origin.x, dy: origin.y).fill(using: .multiply)
@@ -386,7 +448,7 @@ final class PagesView: NSView, NSTextInputClient {
 
     private func drawCaret() {
         guard caretVisible, window?.firstResponder === self, editor.selection?.isCollapsed ?? false,
-              let rect = caretRectInView()
+              editor.table?.block == nil, let rect = caretRectInView()
         else { return }
         NSColor.black.setFill()
         rect.fill()
@@ -406,9 +468,32 @@ final class PagesView: NSView, NSTextInputClient {
         editor.evictRenders(keeping: max(0, first - 2)...(last + 2))
     }
 
-    override func resetCursorRects() {
-        for frame in pageFrames {
-            addCursorRect(frame, cursor: .iBeam)
+    // MARK: - 마우스 모양
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: .zero, options: [.mouseMoved, .cursorUpdate, .activeInKeyWindow, .inVisibleRect], owner: self
+        ))
+    }
+
+    override func mouseMoved(with event: NSEvent) { updateCursor(at: event.locationInWindow) }
+    override func cursorUpdate(with event: NSEvent) { updateCursor(at: event.locationInWindow) }
+
+    /// 표의 경계선 위에서는 크기 바꾸기, 쪽 위에서는 글자 넣기, 나머지는 화살표.
+    private func updateCursor(at location: NSPoint) {
+        let point = convert(location, from: nil)
+        // 표 도구 막대처럼 위에 겹친 화면에서는 그쪽 모양을 따른다.
+        let isCovered = window?.contentView.map { $0.hitTest($0.superview?.convert(location, from: nil) ?? location) !== self }
+        if isCovered == true {
+            NSCursor.arrow.set()
+        } else if let border = tableBorder(at: point) {
+            border.cursor.set()
+        } else if pageFrames.contains(where: { $0.contains(point) }) {
+            NSCursor.iBeam.set()
+        } else {
+            NSCursor.arrow.set()
         }
     }
 
@@ -462,6 +547,11 @@ final class PagesView: NSView, NSTextInputClient {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
+        // 표의 경계선을 잡으면 크기 바꾸기.
+        if !event.modifierFlags.contains(.shift), let border = tableBorder(at: point) {
+            borderDrag = border
+            return
+        }
         // 쪽 위아래·쪽 사이 빈 곳을 누르면 아무것도 하지 않는다. 쪽 가장자리로 옮겨 계산하면
         // 머리말 영역을 누른 것이 되어 "고칠 수 없어요" 안내가 뜬다. 줄 왼쪽·오른쪽 빈 곳은 그대로 줄로 간다.
         guard pageFrames.contains(where: { $0.minY <= point.y && point.y <= $0.maxY }),
@@ -471,6 +561,13 @@ final class PagesView: NSView, NSTextInputClient {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let page = borderDrag?.page, pageFrames.indices.contains(page) {
+            let point = convert(event.locationInWindow, from: nil)
+            borderDrag?.move(to: CGPoint(x: point.x - pageFrames[page].minX, y: point.y - pageFrames[page].minY))
+            borderDrag?.cursor.set()
+            needsDisplay = true
+            return
+        }
         autoscroll(with: event)
         guard let location = pageLocation(for: convert(event.locationInWindow, from: nil)) else { return }
         editor.drag(page: location.page, to: location.point)
@@ -478,6 +575,17 @@ final class PagesView: NSView, NSTextInputClient {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if let border = borderDrag {
+            borderDrag = nil
+            needsDisplay = true
+            if let table = editor.table, let action = border.action(in: table) {
+                editor.table(action)
+            } else if !border.isMoved, let location = pageLocation(for: convert(event.locationInWindow, from: nil)) {
+                // 끌지 않고 눌렀다 떼기만 했으면 보통 클릭으로 본다.
+                editor.click(page: location.page, at: location.point, extend: false)
+            }
+            return
+        }
         // 서식 붓: 드래그로 고른 글자에 복사한 모양을 칠한다.
         if didDragSinceMouseDown {
             editor.finishPaintingIfNeeded()
@@ -486,6 +594,7 @@ final class PagesView: NSView, NSTextInputClient {
     }
 
     private var didDragSinceMouseDown = false
+    private var borderDrag: TableBorderDrag?
 
     // MARK: - 오른쪽 클릭 메뉴
 
@@ -493,23 +602,32 @@ final class PagesView: NSView, NSTextInputClient {
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
         // 선택 영역 밖을 누르면 그 자리로 커서를 옮긴 뒤 메뉴를 연다 (TextEdit 과 같다).
+        // 메뉴에 표 명령을 넣을지 알아야 하므로 커서가 옮겨질 때까지 기다린다.
         if !selectionContains(point), let location = pageLocation(for: point) {
-            editor.click(page: location.page, at: location.point, extend: false)
+            editor.clickAndWait(page: location.page, at: location.point)
         }
         return ContextMenuBuilder(editor: editor).menu()
     }
 
     private func selectionContains(_ point: CGPoint) -> Bool {
-        editor.selectionRects.contains { rect in
-            guard pageFrames.indices.contains(rect.page) else { return false }
-            let origin = pageFrames[rect.page].origin
-            return rect.bounds.cgRect.offsetBy(dx: origin.x, dy: origin.y).contains(point)
+        func contains(_ rect: CGRect, on page: Int) -> Bool {
+            guard pageFrames.indices.contains(page) else { return false }
+            let origin = pageFrames[page].origin
+            return rect.offsetBy(dx: origin.x, dy: origin.y).contains(point)
         }
+        if let table = editor.table, let block = table.block {
+            return table.rects.contains { block.contains(row: $0.row, col: $0.col) && contains($0.cgRect, on: $0.pageIndex) }
+        }
+        return editor.selectionRects.contains { contains($0.bounds.cgRect, on: $0.page) }
     }
 
     // MARK: - 키보드
 
     override func keyDown(with event: NSEvent) {
+        if event.specialKey == .f5 {
+            editor.extendCellBlock()
+            return
+        }
         if inputContext?.handleEvent(event) != true {
             interpretKeyEvents([event])
         }
@@ -540,6 +658,7 @@ final class PagesView: NSView, NSTextInputClient {
         case #selector(insertNewline(_:)), #selector(insertLineBreak(_:)): editor.perform(.splitParagraph)
         case #selector(insertTab(_:)): editor.tabKey(forward: true)
         case #selector(insertBacktab(_:)): editor.tabKey(forward: false)
+        case #selector(cancelOperation(_:)): editor.cancelCellBlock()
         default: break
         }
     }
@@ -568,6 +687,14 @@ final class PagesView: NSView, NSTextInputClient {
     func unmarkText() {
         markedText = ""
         editor.unmarkText()
+    }
+
+    /// 조합하던 글자를 확정하고 입력기에도 끝났다고 알린다 (다른 곳을 누르거나 메뉴 명령을 쓸 때).
+    /// 알리지 않으면 입력기가 그 글자를 새 커서 자리에 한 번 더 넣는다.
+    func finishComposition() {
+        guard hasMarkedText() else { return }
+        unmarkText()
+        inputContext?.discardMarkedText()
     }
 
     func selectedRange() -> NSRange {

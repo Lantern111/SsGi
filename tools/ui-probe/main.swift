@@ -1,0 +1,515 @@
+import AppKit
+import SwiftUI
+
+// 앱의 문서 창을 화면 밖에 띄우고 실제 마우스·키 이벤트를 보내 표 편집을 확인한다.
+// 사용법: uiprobe <그림 폴더> <edit | clipboard | saving | panels | 문서 경로> (run.sh 가 갈래마다 따로 띄워 동시에 돌린다)
+
+setvbuf(stdout, nil, _IONBF, 0)
+let pictures = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let section = CommandLine.arguments[2]
+/// UIPROBE_DARK=1 이면 어두운 모드로 그린다.
+let appearance = NSAppearance(named: ProcessInfo.processInfo.environment["UIPROBE_DARK"] == nil ? .aqua : .darkAqua)
+
+var failures = 0
+func check(_ label: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+    if !ok { failures += 1 }
+    print(ok ? "✅" : "❌", label, ok ? "" : detail())
+}
+
+/// 화면 밖 문서 창 하나.
+final class Stage {
+    let window: NSWindow
+    let document: HWPDocument
+    /// 편집기는 실행 취소 관리자를 약하게 잡으므로 여기서 들고 있는다.
+    let undo = UndoManager()
+
+    var editor: DocumentEditor { document.editor! }
+    var pages: PagesView { editor.canvas! }
+    var container: CanvasContainerView { pages.container! }
+
+    init(data: Data = Data(), size: CGSize = CGSize(width: 1000, height: 760)) async {
+        document = HWPDocument(data: data, format: DocumentFormat.sniff(data))
+        window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -6000, y: -6000), size: size),
+                          styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = appearance
+        window.contentView = NSHostingView(rootView: ContentView(document: document, fileURL: nil))
+        document.openEditorIfNeeded(undoManager: undo, displayName: "시험")
+        window.orderBack(nil)
+        // 앱에서는 이벤트마다 실행 취소 묶음이 닫힌다. 여기서는 입력 하나를 한 묶음으로 직접 묶는다.
+        undo.groupsByEvent = false
+        for _ in 0..<200 where !(document.editor?.isReady == true && document.editor?.canvas?.window != nil) {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        await settle()
+        editor.pasteboard = NSPasteboard(name: NSPasteboard.Name("ssgi-ui-probe-\(ProcessInfo.processInfo.processIdentifier)"))
+        window.makeFirstResponder(pages)
+        await settle()
+    }
+
+    /// 보낸 편집과 다시 그리기가 끝나기를 기다린다.
+    func settle() async {
+        for _ in 0..<3 {
+            _ = try? await EngineThread.shared.run { 0 }
+            try? await Task.sleep(for: .milliseconds(60))
+        }
+        // 창 환경이 바뀌면 화면이 실행 취소 관리자를 다시 넣으므로 단계마다 시험용으로 맞춘다.
+        if editor.undoManager !== undo { editor.undoManager = undo }
+    }
+
+    // MARK: 좌표
+
+    /// 쪽 안 좌표를 화면(PagesView) 좌표로. 한 쪽씩 보는 상태의 배치와 같다.
+    func point(_ x: Double, _ y: Double, page: Int) -> CGPoint {
+        let sizes = editor.pageSizes
+        let widest = sizes.map(\.width).max()!
+        let top = 28 + sizes.prefix(page).reduce(0) { $0 + $1.height + 20 }
+        return CGPoint(x: 28 + (widest - sizes[page].width) / 2 + x, y: top + y)
+    }
+
+    func rect(_ row: Int, _ col: Int) -> CellRect {
+        editor.table!.rects.first { rect in
+            (rect.row..<rect.row + rect.rowSpan).contains(row) && (rect.col..<rect.col + rect.colSpan).contains(col)
+        }!
+    }
+
+    func center(_ row: Int, _ col: Int) -> CGPoint {
+        let cell = rect(row, col)
+        return point(cell.cgRect.midX, cell.cgRect.midY, page: cell.pageIndex)
+    }
+
+    /// 그 자리로 마우스를 옮겼을 때의 마우스 모양.
+    func cursor(at point: CGPoint) -> NSCursor {
+        pages.mouseMoved(with: event(.mouseMoved, pages.convert(point, to: nil), []))
+        return NSCursor.current
+    }
+
+    /// 표 도구 막대의 자리 (PagesView 좌표). 안 보이면 nil.
+    func toolbarFrame() -> CGRect? {
+        container.subviews.first { $0 is NSHostingView<TableToolbar> && !$0.isHidden }
+            .map { pages.convert($0.frame, from: container) }
+    }
+
+    // MARK: 입력
+
+    private func event(_ type: NSEvent.EventType, _ location: CGPoint, _ modifiers: NSEvent.ModifierFlags) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: location, modifierFlags: modifiers,
+                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                           context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+
+    /// 입력 하나를 보내고 반영을 기다린다. 그동안의 편집은 실행 취소 한 번에 묶인다.
+    private func step(_ work: () async -> Void) async {
+        undo.beginUndoGrouping()
+        await work()
+        await settle()
+        undo.endUndoGrouping()
+    }
+
+    /// PagesView 좌표로 누르고 끌고 뗀다. 창을 거쳐 보내서 위에 겹친 것이 있으면 그쪽이 받는다.
+    func drag(_ points: [CGPoint], modifiers: NSEvent.ModifierFlags = []) async {
+        await step { await sendDrag(points, modifiers: modifiers) }
+    }
+
+    private func sendDrag(_ points: [CGPoint], modifiers: NSEvent.ModifierFlags) async {
+        let locations = points.map { pages.convert($0, to: nil) }
+        window.sendEvent(event(.leftMouseDown, locations[0], modifiers))
+        await settle()
+        for location in locations.dropFirst() {
+            window.sendEvent(event(.leftMouseDragged, location, modifiers))
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+        await settle()
+        window.sendEvent(event(.leftMouseUp, locations.last!, modifiers))
+    }
+
+    func click(_ point: CGPoint, modifiers: NSEvent.ModifierFlags = []) async {
+        await drag([point], modifiers: modifiers)
+    }
+
+    func type(_ text: String) async {
+        await step { pages.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+    }
+
+    /// 입력기가 조합 중인 글자를 보내는 것처럼.
+    func mark(_ text: String) async {
+        await step {
+            pages.setMarkedText(text, selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
+    }
+
+    func key(_ selector: Selector) async {
+        await step { pages.doCommand(by: selector) }
+    }
+
+    func run(_ action: () -> Void) async {
+        await step { action() }
+    }
+
+    /// 한 단계를 되돌리거나 다시 실행한다 (편집이 없던 단계는 건너뛴다).
+    func undoOnce() async {
+        undo.undo()
+        await settle()
+    }
+
+    /// 실제로 문서를 바꾼 마지막 단계까지 되돌린다.
+    func undoEdit() async {
+        let revision = editor.revision
+        while undo.canUndo, editor.revision == revision { await undoOnce() }
+    }
+
+    func redoOnce() async {
+        undo.redo()
+        await settle()
+    }
+
+    // MARK: 그림
+
+    func picture(_ name: String, of view: NSView? = nil) async {
+        guard let view = view ?? window.contentView else { return }
+        // 처음 그릴 때 쪽 그림을 요청하고, 오면 다시 그린다.
+        for _ in 0..<2 {
+            view.layoutSubtreeIfNeeded()
+            if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) { view.cacheDisplay(in: view.bounds, to: rep) }
+            await settle()
+        }
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try? FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true)
+        try? rep.representation(using: .png, properties: [:])?.write(to: pictures.appendingPathComponent("\(name).png"))
+    }
+
+    func close() {
+        window.close()
+        editor.close()
+    }
+}
+
+func titles(_ menu: NSMenu) -> [String] {
+    menu.items.map { $0.isSeparatorItem ? "—" : $0.title + ($0.isEnabled ? "" : "(꺼짐)") + ($0.state == .on ? "✓" : "") }
+}
+
+func tableEditing() async {
+    print("— 새 문서")
+    let stage = await Stage()
+    let editor = stage.editor
+    await stage.click(stage.point(200, 160, page: 0))
+    await stage.type("표 만들기 시험")
+    let textLine = stage.point(editor.caret!.x - 4, editor.caret!.y + editor.caret!.height / 2, page: 0)
+    check("표 밖에서는 도구 막대가 없음", editor.table == nil)
+    await stage.run { editor.insertTable(rows: 4, cols: 4) }
+    check("표 넣기, 커서는 첫 셀", editor.table?.info.rowCount == 4 && editor.table?.info.cell == 0)
+    for (index, name) in ["이름", "국어", "수학", "합계"].enumerated() {
+        if index > 0 { await stage.key(#selector(NSResponder.insertTab(_:))) }
+        await stage.type(name)
+    }
+    for (row, line) in [["홍길동", "90", "85"], ["김철수", "75", "95"]].enumerated() {
+        for (col, text) in line.enumerated() {
+            await stage.click(stage.center(row + 1, col))
+            await stage.type(text)
+        }
+    }
+    await stage.click(stage.center(1, 3))
+    await stage.run { editor.table(.formula(TableFormula(function: .sum, direction: .left))) }
+    await stage.picture("01-표와 도구 막대")
+    check("눌러서 옮긴 셀", editor.table?.info.caretCell.row == 1 && editor.table?.info.caretCell.col == 3)
+    check("가로 합계", editor.table?.info.hasFormula == true)
+
+    print("— 한글 조합 중에 다른 곳 누르기")
+    await stage.click(stage.center(3, 0))
+    for piece in ["ㅊ", "초", "총"] { await stage.mark(piece) }
+    check("조합 중", stage.pages.hasMarkedText() && editor.isComposing)
+    await stage.click(stage.center(3, 1))
+    check("누르면 확정되고 입력기 조합도 끝남", !stage.pages.hasMarkedText() && !editor.isComposing)
+    await stage.type("표")
+    await stage.drag([stage.center(3, 0), stage.center(3, 1)])
+    await stage.run { editor.copy() }
+    check("글자가 두 번 들어가지 않음", editor.pasteboard.string(forType: .string) == "총\t표",
+          editor.pasteboard.string(forType: .string) ?? "없음")
+    await stage.run { editor.table(.clearCells) }
+
+    print("— 셀 블록")
+    await stage.drag([stage.center(0, 0), stage.center(0, 2), stage.center(0, 3)])
+    check("끌어서 첫 줄 고르기", editor.table?.block == CellBlock(startRow: 0, startCol: 0, endRow: 0, endCol: 3),
+          "\(String(describing: editor.table?.block))")
+    await stage.run { editor.table(.fill("#DCE6F2")) }
+    await stage.run { editor.toggleBold() }
+    await stage.run { editor.setAlignment(.center) }
+    await stage.picture("02-셀 블록")
+    check("블록에 진하게", editor.formatState?.bold == true && editor.table?.block != nil)
+    await stage.key(#selector(NSResponder.moveDownAndModifySelection(_:)))
+    check("⇧↓ 로 블록 늘리기", editor.table?.block?.rowCount == 2)
+    await stage.key(#selector(NSResponder.cancelOperation(_:)))
+    check("Esc 로 풀기", editor.table?.block == nil && editor.table != nil)
+    await stage.run { editor.extendCellBlock() }
+    await stage.run { editor.extendCellBlock() }
+    check("F5 두 번 → 표 전체", editor.table?.block == editor.table?.info.whole)
+    await stage.click(stage.center(2, 1))
+    check("다른 셀을 누르면 풀림", editor.table?.block == nil && editor.table?.info.caretCell.row == 2)
+    await stage.click(stage.center(3, 3), modifiers: .shift)
+    check("⇧클릭으로 블록", editor.table?.block == CellBlock(startRow: 2, startCol: 1, endRow: 3, endCol: 3),
+          "\(String(describing: editor.table?.block))")
+
+    print("— 오른쪽 클릭 메뉴")
+    let inside = stage.center(2, 2)
+    func contextMenu(at point: CGPoint) -> NSMenu? {
+        let event = NSEvent.mouseEvent(with: .rightMouseDown, location: stage.pages.convert(point, to: nil), modifierFlags: [],
+                                       timestamp: 0, windowNumber: stage.window.windowNumber, context: nil, eventNumber: 0,
+                                       clickCount: 1, pressure: 1)!
+        return stage.pages.menu(for: event)
+    }
+    var menu = titles(contextMenu(at: inside)!)
+    check("블록 안에서 열면 블록이 남고 합치기가 켜짐", editor.table?.block != nil && menu.contains("셀 합치기")
+          && menu.contains("위에 2줄 추가") && menu.contains("오른쪽에 3칸 추가"), "\(menu)")
+    print("  ", menu.joined(separator: " | "))
+    menu = titles(contextMenu(at: stage.center(0, 0))!)
+    check("블록 밖에서 열면 그 셀로 옮김", editor.table?.block == nil && editor.table?.info.cell == 0 && menu.contains("위에 줄 추가")
+          && menu.contains("셀 합치기(꺼짐)"), "\(menu)")
+    menu = titles(contextMenu(at: textLine)!)
+    check("표 밖에서는 표 넣기만", menu.contains("표 넣기…") && !menu.contains("셀 합치기"), "\(menu)")
+
+    print("— 경계선 끌기")
+    await stage.click(inside)
+    await stage.click(stage.center(1, 1))
+    let before = editor.table!.info.columnWidths
+    let border = stage.rect(1, 0)
+    let edge = stage.point(border.x + border.w, border.cgRect.midY, page: 0)
+    check("마우스 모양: 세로 경계·가로 경계·글·바깥", stage.cursor(at: edge) == .columnResize
+          && stage.cursor(at: stage.point(border.cgRect.midX, border.y + border.h, page: 0)) == .rowResize
+          && stage.cursor(at: stage.center(1, 1)) == .iBeam && stage.cursor(at: CGPoint(x: 5, y: 300)) == .arrow)
+    let toolbar = stage.toolbarFrame()
+    check("도구 막대는 표 오른쪽 여백에 있고, 그 위에서는 화살표", toolbar.map { stage.cursor(at: CGPoint(x: $0.midX, y: $0.midY)) } == .arrow
+          && toolbar!.minX > stage.point(stage.rect(0, 3).x + stage.rect(0, 3).w, 0, page: 0).x, "\(String(describing: toolbar))")
+    await stage.drag([edge, CGPoint(x: edge.x - 20, y: edge.y), CGPoint(x: edge.x - 40, y: edge.y)])
+    let after = editor.table!.info.columnWidths
+    check("칸 경계 40px 왼쪽으로", abs(before[0] - after[0] - 3000) < 20 && abs(after[1] - before[1] - 3000) < 20
+          && after[2] == before[2], "\(before) → \(after)")
+    let old = stage.rect(1, 1)
+    let bottom = stage.point(old.cgRect.midX, old.y + old.h, page: 0)
+    await stage.drag([bottom, CGPoint(x: bottom.x, y: bottom.y + 25)])
+    check("줄 경계 25px 아래로", abs(stage.rect(1, 1).h - old.h - 25) < 1.5, "\(old.h) → \(stage.rect(1, 1).h)")
+    await stage.click(edge)
+    check("경계를 누르기만 하면 크기는 그대로", editor.table!.info.columnWidths == after)
+
+    print("— 합치기·나누기·지우기")
+    await stage.drag([stage.center(3, 0), stage.center(3, 2)])
+    await stage.run { editor.table(.mergeCells) }
+    check("셀 합치기", editor.table?.info.caretCell.colSpan == 3)
+    await stage.type("합친 셀")
+    await stage.run { editor.table(.borders(TableBorderPreset.outside.edges, TableBorderLine(kind: .double, width: 7, color: "#C00000"))) }
+    await stage.picture("03-합치기와 테두리")
+    await stage.click(stage.center(3, 3))
+    await stage.key(#selector(NSResponder.insertTab(_:)))
+    check("마지막 셀에서 Tab → 줄 추가와 안내", editor.table?.info.rowCount == 5 && editor.notice != nil, editor.notice ?? "안내 없음")
+
+    print("— 실행 취소")
+    let undo = stage.undo
+    await stage.undoOnce()
+    check("줄 추가 되돌리기", editor.table?.info.rowCount == 4, "\(String(describing: editor.table?.info.rowCount))")
+    var count = 0
+    while undo.canUndo, count < 80 {
+        await stage.undoOnce()
+        count += 1
+    }
+    check("모두 되돌리면 빈 문서 (\(count)번)", editor.table == nil && editor.pageSizes.count == 1)
+    await stage.picture("04-모두 되돌림")
+    for _ in 0..<count + 1 { await stage.redoOnce() }
+    await stage.click(CGPoint(x: textLine.x - 60, y: textLine.y + 26))
+    check("모두 다시 실행", editor.table?.info.rowCount == 5, "\(String(describing: editor.table?.info.rowCount))")
+
+    print("— 창")
+    await stage.run { editor.isRulerVisible = true }
+    await stage.picture("05-눈금자와 함께")
+    stage.window.setContentSize(CGSize(width: 640, height: 560))
+    await stage.settle()
+    await stage.picture("06-좁은 창")
+    stage.close()
+}
+
+/// 셀 블록 복사와, 표 안팎에 붙이기. 사용자의 클립보드는 쓰지 않는다.
+func clipboard() async {
+    let stage = await Stage()
+    let editor = stage.editor
+    await stage.click(stage.point(200, 160, page: 0))
+    await stage.type("표 만들기 시험")
+    let textLine = stage.point(editor.caret!.x - 4, editor.caret!.y + editor.caret!.height / 2, page: 0)
+    await stage.run { editor.insertTable(rows: 4, cols: 4) }
+    for (row, line) in [["이름", "국어"], ["홍길동", "90"]].enumerated() {
+        for (col, text) in line.enumerated() {
+            await stage.click(stage.center(row, col))
+            await stage.type(text)
+        }
+    }
+    print("— 복사·붙이기")
+    let general = NSPasteboard.general.changeCount
+    await stage.drag([stage.center(0, 0), stage.center(1, 1)])
+    await stage.run { editor.copy() }
+    check("셀 블록 복사", editor.pasteboard.string(forType: .string) == "이름\t국어\n홍길동\t90",
+          editor.pasteboard.string(forType: .string) ?? "없음")
+    await stage.click(stage.center(2, 2))
+    await stage.run { editor.paste() }
+    await stage.drag([stage.center(2, 2), stage.center(3, 3)])
+    await stage.run { editor.copy() }
+    check("표 안에 붙이면 지금 셀부터 채움", editor.pasteboard.string(forType: .string) == "이름\t국어\n홍길동\t90",
+          editor.pasteboard.string(forType: .string) ?? "없음")
+    await stage.undoEdit()
+    // "시험" 두 글자를 골라 두고 붙이면 그 글자를 대신한다.
+    await stage.click(textLine)
+    await stage.key(#selector(NSResponder.moveToEndOfLine(_:)))
+    await stage.key(#selector(NSResponder.moveLeftAndModifySelection(_:)))
+    await stage.key(#selector(NSResponder.moveLeftAndModifySelection(_:)))
+    await stage.run { editor.paste() }
+    check("본문에 붙이면 새 표", editor.table?.info.rowCount == 2 && editor.table?.info.colCount == 2 && editor.table?.info.cell == 0,
+          "\(String(describing: editor.table?.info.rowCount))")
+    await stage.picture("12-붙인 표")
+    editor.isFindBarVisible = true
+    editor.findText = "시험"
+    try? await Task.sleep(for: .milliseconds(600))
+    check("골라 둔 글자를 대신함", editor.findTotal == 0, "시험 \(editor.findTotal)개")
+    editor.closeFind()
+    await stage.undoEdit()
+    check("사용자의 클립보드는 그대로", NSPasteboard.general.changeCount == general)
+    stage.close()
+}
+
+/// 자동 저장이 하는 것처럼 백그라운드 스레드에서 저장본을 만든다.
+nonisolated func snapshotInBackground<Document: ReferenceFileDocument>(_ document: Document) -> Document.Snapshot? {
+    nonisolated(unsafe) var result: Document.Snapshot?
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        result = try? document.snapshot(contentType: .hwpx)
+        done.signal()
+    }
+    done.wait()
+    return result
+}
+
+/// 입력이 밀려 있을 때 자동 저장이 끼어들어도 꺼지거나 빠지는 글자가 없는지.
+func saving() async {
+    print("— 자동 저장")
+    let stage = await Stage()
+    let editor = stage.editor
+    await stage.click(stage.point(200, 160, page: 0))
+    await stage.run { editor.insertTable(rows: 3, cols: 3) }
+    var data: Data?
+    await stage.run {
+        // 반영을 기다리지 않고 이어서 보낸 뒤 바로 저장한다 (메인 스레드는 저장이 끝날 때까지 막혀 있다).
+        for text in ["저", "장", " ", "시", "험"] { stage.pages.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+        editor.table(.insertRows(below: true, count: 1, enter: false))
+        data = snapshotInBackground(stage.document)
+    }
+    check("백그라운드에서 저장본을 만듦", data?.isEmpty == false)
+    check("저장한 뒤 화면 상태도 맞음", editor.table?.info.rowCount == 4 && stage.undo.canUndo, "\(String(describing: editor.table?.info.rowCount))")
+    let reopened = await Stage(data: data ?? Data())
+    reopened.editor.isFindBarVisible = true
+    reopened.editor.findText = "저장 시험"
+    try? await Task.sleep(for: .milliseconds(600))
+    check("저장본에 밀려 있던 입력이 모두 들어 있음", reopened.editor.findTotal == 1, "\(reopened.editor.findTotal)")
+    reopened.close()
+    stage.close()
+}
+
+/// 표 넣기 격자를 실제 마우스로 누르기.
+func picker() async {
+    print("— 표 넣기 격자 누르기")
+    var picked: (Int, Int)?
+    let host = NSHostingView(rootView: TableSizePicker(
+        gridRows: 8, gridCols: 10, limit: 1...100, initial: (3, 3), buttonTitle: "넣기"
+    ) { picked = ($0, $1) }.padding(16))
+    let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -6000, y: -4000), size: host.fittingSize),
+                          styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    window.orderBack(nil)
+    try? await Task.sleep(for: .milliseconds(200))
+    // 제목 아래 격자: 셀 20pt, 사이 3pt. 넷째 줄 다섯째 칸의 가운데.
+    let gridTop = host.fittingSize.height - 16 - 22 - 10 - 1 - 10 - (8 * 23 - 3)
+    let point = CGPoint(x: 16 + 4 * 23 + 10, y: host.fittingSize.height - (gridTop + 3 * 23 + 10))
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        try? await Task.sleep(for: .milliseconds(100))
+    }
+    check("넷째 줄 다섯째 칸을 누르면 4줄 5칸", picked.map { $0 == (4, 5) } ?? false, "\(String(describing: picked))")
+    window.close()
+}
+
+/// 배경·테두리·크기 고르기 창의 모양.
+func panels() async {
+    print("— 고르기 창")
+    let stage = await Stage()
+    await stage.click(stage.point(200, 160, page: 0))
+    await stage.run { stage.editor.insertTable(rows: 3, cols: 3) }
+    for (name, view) in [
+        ("07-표 넣기", AnyView(TableSizePicker(gridRows: 8, gridCols: 10, limit: 1...100, initial: (3, 4), buttonTitle: "넣기") { _, _ in }.padding(16))),
+        ("08-셀 나누기", AnyView(SplitCellsSheet(editor: stage.editor))),
+        ("09-배경", AnyView(TableFillPicker(editor: stage.editor))),
+        ("10-테두리", AnyView(TableBorderPicker(editor: stage.editor))),
+        ("11-도구 막대", AnyView(TableToolbar(editor: stage.editor).padding(10))),
+    ] {
+        let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -6000, y: -4000), size: host.fittingSize),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = appearance
+        window.contentView = host
+        window.orderBack(nil)
+        await stage.settle()
+        await stage.picture(name, of: host)
+        window.close()
+    }
+    stage.close()
+}
+
+/// 원래 있던 문서에서 표를 누르고 도구 막대·블록이 맞게 보이는지.
+func openDocument(_ url: URL) async {
+    print("— \(url.lastPathComponent)")
+    guard let data = try? Data(contentsOf: url) else { return check("읽기", false) }
+    let stage = await Stage(data: data, size: CGSize(width: 1000, height: 900))
+    let editor = stage.editor
+    check("\(editor.pageSizes.count)쪽 열기", editor.isReady && !editor.pageSizes.isEmpty)
+    // 쪽마다 눌러 보며 커서가 표에 들어가는 자리를 찾는다.
+    search: for page in 0..<min(editor.pageSizes.count, 12) {
+        editor.goToPage(page + 1)
+        await stage.settle()
+        for y in stride(from: 150.0, to: editor.pageSizes[page].height - 100, by: 60) {
+            for x in [180.0, 400] {
+                let point = stage.point(x, y, page: page)
+                stage.pages.scrollToVisible(CGRect(origin: point, size: .zero).insetBy(dx: -40, dy: -120))
+                await stage.click(point)
+                guard let table = editor.table, table.info.rowCount * table.info.colCount > 3 else { continue }
+                print("  \(page + 1)쪽 표 \(table.info.rowCount)×\(table.info.colCount)")
+                await stage.picture("20-\(url.deletingPathExtension().lastPathComponent)")
+                // 화면에 보이는 셀 가운데 가장 먼 셀까지
+                let start = table.info.caretCell
+                let visible = table.rects.map { ($0, stage.point($0.cgRect.midX, $0.cgRect.midY, page: $0.pageIndex)) }
+                    .filter { stage.pages.visibleRect.insetBy(dx: 70, dy: 20).contains($0.1) }
+                guard let far = visible.max(by: {
+                    abs($0.0.row - start.row) + abs($0.0.col - start.col) < abs($1.0.row - start.row) + abs($1.0.col - start.col)
+                }) else { continue }
+                await stage.click(far.1, modifiers: .shift)
+                check("⇧클릭으로 블록 \(start.row),\(start.col) → \(far.0.row),\(far.0.col)", editor.table?.block != nil)
+                await stage.picture("21-\(url.deletingPathExtension().lastPathComponent)-블록")
+                break search
+            }
+        }
+    }
+    stage.close()
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+Task {
+    switch section {
+    case "edit": await tableEditing()
+    case "clipboard": await clipboard()
+    case "saving": await saving()
+    case "panels":
+        await picker()
+        await panels()
+    default: await openDocument(URL(fileURLWithPath: section))
+    }
+    print(failures == 0 ? "모두 통과" : "실패 \(failures)개")
+    exit(failures == 0 ? 0 : 1)
+}
+app.run()

@@ -48,7 +48,7 @@ struct LayoutCodesSheet: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
-            Text("지운 뒤에도 실행 취소(⌘Z)로 되돌릴 수 있어요. 표 칸·머리말 안에 든 조판 부호는 지우지 않아요.")
+            Text("지운 뒤에도 실행 취소(⌘Z)로 되돌릴 수 있어요. 표 셀·머리말 안에 든 조판 부호는 지우지 않아요.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -1,5 +1,5 @@
 diff --git a/bindings/Native/src/session.rs b/bindings/Native/src/session.rs
-index 6aacb5f..4404b8c 100644
+index 6aacb5f..e121e9f 100644
 --- a/bindings/Native/src/session.rs
 +++ b/bindings/Native/src/session.rs
 @@ -10,6 +10,7 @@ use rhwp_core::document_core::native_interaction::{
@@ -43,7 +43,17 @@ index 6aacb5f..4404b8c 100644
      ImeContext {
          expected_revision: u64,
      },
-@@ -881,6 +901,17 @@ pub unsafe extern "C" fn rhwp_session_request(
+@@ -270,6 +290,9 @@ enum Request {
+     ClearHistory {
+         expected_revision: u64,
+     },
++    MergeLastEdits {
++        expected_revision: u64,
++    },
+     HitTest {
+         page: u32,
+         x: f64,
+@@ -881,6 +904,17 @@ pub unsafe extern "C" fn rhwp_session_request(
                      Ok(json!({"ok":true,"snapshot":session.accessibility_snapshot(&request, selection)?}))
                  }
                  Request::ExecuteCommand {command,expected_revision}=>{let result=record.editor_mut()?.execute_command(expected_revision,command)?;Ok(json!({"ok":true,"outcome":result.outcome,"preferredX":result.preferred_x}))},
@@ -61,8 +71,16 @@ index 6aacb5f..4404b8c 100644
                  Request::ImeContext {expected_revision}=>Ok(json!({"ok":true,"context":record.editor_mut()?.ime_context(expected_revision)?})),
                  Request::ImeEditContext {expected_revision}=>Ok(json!({"ok":true,"context":record.editor_mut()?.ime_edit_context(expected_revision)?})),
                  Request::ApplyImeEdit {expected_revision, expected, edit}=>Ok(edit_result(record.editor_mut()?.apply_ime_edit(expected_revision,&expected,edit)?)),
+@@ -927,6 +961,7 @@ pub unsafe extern "C" fn rhwp_session_request(
+                 Request::Undo { expected_revision } => Ok(edit_result(record.editor_mut()?.undo(expected_revision)?)),
+                 Request::Redo { expected_revision } => Ok(edit_result(record.editor_mut()?.redo(expected_revision)?)),
+                 Request::ClearHistory { expected_revision } => Ok(edit_result(record.editor_mut()?.clear_history(expected_revision)?)),
++                Request::MergeLastEdits { expected_revision } => Ok(edit_result(record.editor_mut()?.merge_last_edits(expected_revision)?)),
+                 Request::HitTest { page, x, y } => Ok(json!({"ok":true,"hit":session.document().native_hit_test(page,x,y)?})),
+                 Request::Caret { position } => Ok(json!({"ok":true,"caret":session.document().native_caret_rect(&position)?})),
+                 Request::SelectionRects { selection } => Ok(json!({"ok":true,"rects":session.document().native_selection_rects(&selection)?})),
 diff --git a/src/native_host/clipboard.rs b/src/native_host/clipboard.rs
-index 42ad490..be378ac 100644
+index 42ad490..d5a5f40 100644
 --- a/src/native_host/clipboard.rs
 +++ b/src/native_host/clipboard.rs
 @@ -1,4 +1,5 @@
@@ -71,7 +89,7 @@ index 42ad490..be378ac 100644
  //!
  //! HTML uses the core's existing formatting importer/exporter, not a browser or
  //! a general HTML sanitizer. Objects/tables and scalar/logical inline affinity
-@@ -13,7 +14,9 @@ use serde::{Deserialize, Serialize};
+@@ -13,12 +14,15 @@ use serde::{Deserialize, Serialize};
  use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
  use crate::DocumentCore;
  
@@ -79,10 +97,17 @@ index 42ad490..be378ac 100644
 +use super::editor::{
 +    at_leaf, container_paragraphs, core_path, leaf_index, NativeEditOutcome, NativeEditor,
 +};
++use super::table_command::batched;
  use super::NativeHostError;
  
  pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
-@@ -34,6 +37,8 @@ pub struct NativeClipboardPayload {
+ /// Bound the number of core split/reflow operations in one plain-text paste.
+-pub const MAX_CLIPBOARD_PARAGRAPHS: usize = 256;
++pub const MAX_CLIPBOARD_PARAGRAPHS: usize = 10_000;
+ 
+ #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase", deny_unknown_fields)]
+@@ -34,6 +38,8 @@ pub struct NativeClipboardPayload {
  struct HtmlPasteResult {
      ok: bool,
      para_idx: Option<u32>,
@@ -91,7 +116,7 @@ index 42ad490..be378ac 100644
      char_offset: Option<u32>,
      error: Option<String>,
  }
-@@ -62,13 +67,26 @@ impl NativeEditor {
+@@ -62,13 +68,26 @@ impl NativeEditor {
          let html = if empty_fragment {
              None
          } else {
@@ -125,10 +150,19 @@ index 42ad490..be378ac 100644
              Some(compact_exported_html(&exported)?.into_owned())
          };
          if plain_text
-@@ -141,22 +159,44 @@ impl NativeEditor {
-                 .checked_add(lines[0].chars().count() as u32)
-                 .ok_or_else(clipboard_limit)?;
-             for line in &lines[1..] {
+@@ -133,35 +152,60 @@ impl NativeEditor {
+                 },
+             );
+         }
++        // Paginating after every pasted line would make long text take minutes.
+         self.edit_transaction(expected_revision, |core| {
+-            Self::apply_replacement(core, &selection, lines[0])?;
+-            let mut focus = start.clone();
+-            focus.scalar_offset = focus
+-                .scalar_offset
+-                .checked_add(lines[0].chars().count() as u32)
+-                .ok_or_else(clipboard_limit)?;
+-            for line in &lines[1..] {
 -                core.split_paragraph_native(
 -                    focus.section as usize,
 -                    focus.paragraph as usize,
@@ -139,50 +173,72 @@ index 42ad490..be378ac 100644
 -                focus.scalar_offset = 0;
 -                if !line.is_empty() {
 -                    core.insert_text_native(
-+                if focus.cell_path.is_empty() {
-+                    core.split_paragraph_native(
-+                        focus.section as usize,
-+                        focus.paragraph as usize,
-+                        focus.scalar_offset as usize,
-+                        None,
-+                    )?;
-+                } else {
-+                    core.split_paragraph_in_cell_by_path(
-                         focus.section as usize,
-                         focus.paragraph as usize,
+-                        focus.section as usize,
+-                        focus.paragraph as usize,
 -                        0,
 -                        line,
-+                        &core_path(&focus),
-+                        focus.scalar_offset as usize,
-+                        None,
-                     )?;
-                 }
-+                let next = leaf_index(&focus)
-+                    .checked_add(1)
+-                    )?;
++            batched(core, |core| {
++                Self::apply_replacement(core, &selection, lines[0])?;
++                let mut focus = start.clone();
++                focus.scalar_offset = focus
++                    .scalar_offset
++                    .checked_add(lines[0].chars().count() as u32)
 +                    .ok_or_else(clipboard_limit)?;
-+                focus = at_leaf(&focus, next, 0);
-+                if !line.is_empty() {
++                for line in &lines[1..] {
 +                    if focus.cell_path.is_empty() {
-+                        core.insert_text_native(
++                        core.split_paragraph_native(
 +                            focus.section as usize,
 +                            focus.paragraph as usize,
-+                            0,
-+                            line,
++                            focus.scalar_offset as usize,
++                            None,
 +                        )?;
 +                    } else {
-+                        core.insert_text_in_cell_by_path(
++                        core.split_paragraph_in_cell_by_path(
 +                            focus.section as usize,
 +                            focus.paragraph as usize,
 +                            &core_path(&focus),
-+                            0,
-+                            line,
++                            focus.scalar_offset as usize,
++                            None,
 +                        )?;
 +                    }
-+                }
-                 focus.scalar_offset = line.chars().count() as u32;
-             }
-             Ok(NativeTextSelection {
-@@ -185,15 +225,23 @@ impl NativeEditor {
++                    let next = leaf_index(&focus)
++                        .checked_add(1)
++                        .ok_or_else(clipboard_limit)?;
++                    focus = at_leaf(&focus, next, 0);
++                    if !line.is_empty() {
++                        if focus.cell_path.is_empty() {
++                            core.insert_text_native(
++                                focus.section as usize,
++                                focus.paragraph as usize,
++                                0,
++                                line,
++                            )?;
++                        } else {
++                            core.insert_text_in_cell_by_path(
++                                focus.section as usize,
++                                focus.paragraph as usize,
++                                &core_path(&focus),
++                                0,
++                                line,
++                            )?;
++                        }
++                    }
++                    focus.scalar_offset = line.chars().count() as u32;
+                 }
+-                focus.scalar_offset = line.chars().count() as u32;
+-            }
+-            Ok(NativeTextSelection {
+-                anchor: focus.clone(),
+-                focus,
++                Ok(NativeTextSelection {
++                    anchor: focus.clone(),
++                    focus,
++                })
+             })
+         })
+     }
+@@ -185,15 +229,23 @@ impl NativeEditor {
              if start != end {
                  Self::apply_replacement(core, &selection, "")?;
              }
@@ -215,7 +271,7 @@ index 42ad490..be378ac 100644
              let imported: HtmlPasteResult = serde_json::from_str(&json).map_err(|_| {
                  NativeHostError::InvalidArgument(
                      "HTML importer returned an invalid caret response".into(),
-@@ -215,12 +263,17 @@ impl NativeEditor {
+@@ -215,12 +267,17 @@ impl NativeEditor {
                      "HTML importer returned conflicting status".into(),
                  ));
              }
@@ -239,7 +295,7 @@ index 42ad490..be378ac 100644
              let added = after_count
                  .checked_sub(before_count)
                  .ok_or_else(invalid_import_caret)?;
-@@ -229,10 +282,10 @@ impl NativeEditor {
+@@ -229,10 +286,10 @@ impl NativeEditor {
                      "clipboard paragraph limit exceeded".into(),
                  ));
              }
@@ -252,7 +308,7 @@ index 42ad490..be378ac 100644
                  return Err(invalid_import_caret());
              }
              // Validate every inserted paragraph, not only the final caret: the
-@@ -402,22 +455,26 @@ fn clipboard_selection_size(
+@@ -402,22 +459,26 @@ fn clipboard_selection_size(
      selection: &NativeTextSelection,
  ) -> Result<(usize, bool), NativeHostError> {
      let (start, end) = NativeEditor::ordered(selection);
@@ -285,7 +341,7 @@ index 42ad490..be378ac 100644
              (end.scalar_offset as usize) - from
          } else {
              usize::MAX
-@@ -454,9 +511,10 @@ fn check_imported_paragraphs(
+@@ -454,9 +515,10 @@ fn check_imported_paragraphs(
              focus: end.clone(),
          },
      )?;
@@ -300,7 +356,7 @@ index 42ad490..be378ac 100644
              return Err(NativeHostError::Unsupported(
                  "clipboard paragraph contains unsupported control characters".into(),
 diff --git a/src/native_host/commands.rs b/src/native_host/commands.rs
-index c0e3ac5..f936e9d 100644
+index c0e3ac5..7113228 100644
 --- a/src/native_host/commands.rs
 +++ b/src/native_host/commands.rs
 @@ -1,8 +1,10 @@
@@ -327,7 +383,7 @@ index c0e3ac5..f936e9d 100644
  use super::NativeHostError;
  
  #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-@@ -134,20 +138,16 @@ impl NativeEditor {
+@@ -134,20 +138,17 @@ impl NativeEditor {
                          "joinPreviousParagraph requires a collapsed selection".into(),
                      ));
                  }
@@ -348,15 +404,16 @@ index c0e3ac5..f936e9d 100644
 -                end.scalar_offset = scalar_len(&paragraphs[end.paragraph as usize].text)?;
 +                let focus = self.selection().focus.clone();
 +                let start = at_leaf(&focus, 0, 0);
-+                let last = u32::try_from(self.container_len(&focus).saturating_sub(1)).map_err(
-+                    |_| NativeHostError::LimitExceeded("paragraph address range exhausted".into()),
-+                )?;
++                let last =
++                    u32::try_from(self.container_len(&focus).saturating_sub(1)).map_err(|_| {
++                        NativeHostError::LimitExceeded("paragraph address range exhausted".into())
++                    })?;
 +                let end_length = scalar_len(self.command_text(&at_leaf(&focus, last, 0)))?;
 +                let end = at_leaf(&focus, last, end_length);
                  self.set_selection(
                      expected_revision,
                      NativeTextSelection {
-@@ -178,9 +178,15 @@ impl NativeEditor {
+@@ -178,9 +179,15 @@ impl NativeEditor {
      }
  
      fn command_text(&self, position: &NativeTextPosition) -> &str {
@@ -375,7 +432,7 @@ index c0e3ac5..f936e9d 100644
      }
  
      fn horizontal_target(
-@@ -195,20 +201,19 @@ impl NativeEditor {
+@@ -195,20 +202,19 @@ impl NativeEditor {
          let mut target = self.selection().focus.clone();
          let text = self.command_text(&target);
          let length = scalar_len(text)?;
@@ -404,7 +461,7 @@ index c0e3ac5..f936e9d 100644
              }
          } else {
              let (from, to) = grapheme_span(text, target.scalar_offset, backward);
-@@ -228,17 +233,15 @@ impl NativeEditor {
+@@ -228,17 +234,15 @@ impl NativeEditor {
          let focus = self.selection().focus.clone();
          let text = self.command_text(&focus);
          let length = scalar_len(text)?;
@@ -426,7 +483,7 @@ index c0e3ac5..f936e9d 100644
                  NativeHostError::LimitExceeded("paragraph address range exhausted".into())
              })?;
              return self.join_at(revision, next);
-@@ -256,21 +259,30 @@ impl NativeEditor {
+@@ -256,21 +260,30 @@ impl NativeEditor {
      fn split_selection(&mut self, revision: u64) -> Result<NativeEditOutcome, NativeHostError> {
          let selection = self.selection().clone();
          let (start, end) = Self::ordered(&selection);
@@ -466,7 +523,7 @@ index c0e3ac5..f936e9d 100644
              Ok(NativeTextSelection {
                  anchor: after.clone(),
                  focus: after,
-@@ -278,6 +290,7 @@ impl NativeEditor {
+@@ -278,6 +291,7 @@ impl NativeEditor {
          })
      }
  
@@ -474,7 +531,7 @@ index c0e3ac5..f936e9d 100644
      fn join_at(
          &mut self,
          revision: u64,
-@@ -286,12 +299,10 @@ impl NativeEditor {
+@@ -286,12 +300,10 @@ impl NativeEditor {
          if paragraph == 0 {
              return self.set_selection(revision, self.selection().clone());
          }
@@ -491,7 +548,7 @@ index c0e3ac5..f936e9d 100644
          let span = NativeTextSelection {
              anchor: previous.clone(),
              focus: next.clone(),
-@@ -301,7 +312,15 @@ impl NativeEditor {
+@@ -301,7 +313,15 @@ impl NativeEditor {
          // text and controls this join would move.
          Self::check_body_text_span(self.session().document(), &span)?;
          self.edit_transaction(revision, |core| {
@@ -508,7 +565,7 @@ index c0e3ac5..f936e9d 100644
              Ok(NativeTextSelection {
                  anchor: previous.clone(),
                  focus: previous,
-@@ -354,9 +373,10 @@ impl NativeEditor {
+@@ -354,9 +374,10 @@ impl NativeEditor {
          let selection = self.selection();
          Self::validate_selection(self.session().document(), selection)?;
          let focus = &selection.focus;
@@ -522,7 +579,7 @@ index c0e3ac5..f936e9d 100644
          let length = paragraph.text.chars().count();
          let start = (focus.scalar_offset as usize).saturating_sub(NATIVE_IME_CONTEXT_SCALARS / 2);
          let end = length.min(start.saturating_add(NATIVE_IME_CONTEXT_SCALARS));
-@@ -367,7 +387,7 @@ impl NativeEditor {
+@@ -367,7 +388,7 @@ impl NativeEditor {
              .take(end - start)
              .collect();
          let anchor = &selection.anchor;
@@ -531,7 +588,7 @@ index c0e3ac5..f936e9d 100644
              && (anchor.scalar_offset as usize) >= start
              && (anchor.scalar_offset as usize) <= end)
              .then(|| anchor.scalar_offset - start as u32);
-@@ -375,8 +395,9 @@ impl NativeEditor {
+@@ -375,8 +396,9 @@ impl NativeEditor {
          let mut selected = String::new();
          let mut count = 0usize;
          let mut truncated = false;
@@ -543,7 +600,7 @@ index c0e3ac5..f936e9d 100644
                  if count == NATIVE_IME_CONTEXT_SCALARS {
                      truncated = true;
                      break;
-@@ -384,13 +405,15 @@ impl NativeEditor {
+@@ -384,13 +406,15 @@ impl NativeEditor {
                  selected.push('\n');
                  count += 1;
              }
@@ -564,10 +621,10 @@ index c0e3ac5..f936e9d 100644
                  text.chars().count()
 diff --git a/src/native_host/core_command.rs b/src/native_host/core_command.rs
 new file mode 100644
-index 0000000..61c9f5c
+index 0000000..c4513cd
 --- /dev/null
 +++ b/src/native_host/core_command.rs
-@@ -0,0 +1,595 @@
+@@ -0,0 +1,702 @@
 +//! 네이티브 호스트의 문서 코어 명령.
 +//!
 +//! 글자·문단 모양처럼 문서 코어에 이미 있는 편집 기능을 네이티브 편집기의
@@ -588,6 +645,10 @@ index 0000000..61c9f5c
 +use super::editor::{
 +    container_paragraphs, leaf_index, same_container, NativeEditOutcome, NativeEditor,
 +};
++use super::table_command::{
++    batched, block_cells, cell_texts, table_geometry, table_info, NativeCellBlock,
++    NativeTableAction,
++};
 +use super::NativeHostError;
 +
 +/// 편집 세션에서 실행하는 문서 코어 명령.
@@ -601,9 +662,25 @@ index 0000000..61c9f5c
 +pub enum NativeCoreCommand {
 +    /// 선택한 글자의 모양을 바꾼다. `props` 는 `applyCharFormat` 과 같은 키를 쓴다.
 +    /// `fontName` 을 주면 문서 글꼴 목록에서 찾거나 추가해 `fontId` 로 바꾼다.
-+    ApplyCharFormat { props: Value },
++    /// `block` 을 주면 선택 영역 대신 커서가 든 표에서 그 셀들의 글자 전체에 적용한다.
++    ApplyCharFormat {
++        props: Value,
++        #[serde(default)]
++        block: Option<NativeCellBlock>,
++    },
 +    /// 선택 영역이 걸친 모든 문단의 모양을 바꾼다. `props` 는 `applyParaFormat` 과 같다.
-+    ApplyParaFormat { props: Value },
++    /// `block` 을 주면 그 셀들의 문단 전체에 적용한다.
++    ApplyParaFormat {
++        props: Value,
++        #[serde(default)]
++        block: Option<NativeCellBlock>,
++    },
++    /// 표 만들기·편집. 커서가 든 표에서 `block` 셀들에, 없으면 커서가 든 셀에 실행한다.
++    Table {
++        action: NativeTableAction,
++        #[serde(default)]
++        block: Option<NativeCellBlock>,
++    },
 +    /// 문서 전체에서 `query` 를 `replacement` 로 모두 바꾼다 (`replaceAll` 과 같다).
 +    /// 바뀐 문단 길이에 맞춰 선택 영역은 시작 위치의 커서로 접는다.
 +    ReplaceAll {
@@ -684,6 +761,18 @@ index 0000000..61c9f5c
 +    ControlSummary {},
 +    /// 쪽의 크기·여백·본문 영역·단 위치(px). `getPageInfo` 와 같은 JSON 이다 (눈금자용).
 +    PageInfo { page: u32 },
++    /// 위치가 든 바깥 표의 줄·칸 수, 셀 배치, 칸 너비(HWPUNIT)와 그 셀의 속성.
++    TableInfo { position: NativeTextPosition },
++    /// 위치가 든 표에서 `page` 에 놓인 셀들의 자리 (쪽 안 px).
++    TableGeometry {
++        position: NativeTextPosition,
++        page: u32,
++    },
++    /// 셀 블록의 글 (줄마다 셀 배열, 병합 셀이 덮은 자리는 null).
++    CellTexts {
++        position: NativeTextPosition,
++        block: NativeCellBlock,
++    },
 +}
 +
 +impl NativeEditor {
@@ -695,8 +784,11 @@ index 0000000..61c9f5c
 +    ) -> Result<NativeEditOutcome, NativeHostError> {
 +        let selection = self.selection().clone();
 +        match command {
-+            NativeCoreCommand::ApplyCharFormat { props } => {
-+                if selection.anchor == selection.focus {
++            NativeCoreCommand::Table { action, block } => {
++                self.apply_table_action(expected_revision, action, block)
++            }
++            NativeCoreCommand::ApplyCharFormat { props, block } => {
++                if block.is_none() && selection.anchor == selection.focus {
 +                    return Err(NativeHostError::InvalidArgument(
 +                        "character formatting needs a non-empty selection".into(),
 +                    ));
@@ -705,55 +797,69 @@ index 0000000..61c9f5c
 +                self.edit_transaction(expected_revision, move |core| {
 +                    resolve_font_name(core, &mut props)?;
 +                    let props_json = Value::Object(props).to_string();
-+                    for span in spans(core, &selection)? {
-+                        if span.start >= span.end {
-+                            continue;
-+                        }
-+                        match span.cell {
-+                            None => core.apply_char_format_native(
-+                                span.section,
-+                                span.paragraph,
-+                                span.start,
-+                                span.end,
-+                                &props_json,
-+                            )?,
-+                            Some((control, cell, cell_paragraph)) => core
-+                                .apply_char_format_in_cell_native(
++                    let spans = target_spans(core, &selection, block)?;
++                    let last = spans.len().saturating_sub(1);
++                    batched(core, |core| {
++                        for (index, span) in spans.into_iter().enumerate() {
++                            // 빈 문단은 문단 끝 모양이 곧 다음에 칠 글자의 모양이라 함께 바꾼다. 다만
++                            // 글자를 고른 것이면 마지막 빈 문단은 그 앞 줄바꿈까지만 고른 것이라 뺀다.
++                            let is_empty_paragraph = span.start == 0
++                                && span.end == 0
++                                && (block.is_some() || index < last);
++                            if span.start >= span.end && !is_empty_paragraph {
++                                continue;
++                            }
++                            match span.cell {
++                                None => core.apply_char_format_native(
 +                                    span.section,
 +                                    span.paragraph,
-+                                    control,
-+                                    cell,
-+                                    cell_paragraph,
 +                                    span.start,
 +                                    span.end,
 +                                    &props_json,
 +                                )?,
-+                        };
-+                    }
++                                Some((control, cell, cell_paragraph)) => core
++                                    .apply_char_format_in_cell_native(
++                                        span.section,
++                                        span.paragraph,
++                                        control,
++                                        cell,
++                                        cell_paragraph,
++                                        span.start,
++                                        span.end,
++                                        &props_json,
++                                    )?,
++                            };
++                        }
++                        Ok(())
++                    })?;
 +                    Ok(selection)
 +                })
 +            }
-+            NativeCoreCommand::ApplyParaFormat { props } => {
++            NativeCoreCommand::ApplyParaFormat { props, block } => {
 +                let props_json = Value::Object(props_object(props)?).to_string();
 +                self.edit_transaction(expected_revision, move |core| {
-+                    for span in spans(core, &selection)? {
-+                        match span.cell {
-+                            None => core.apply_para_format_native(
-+                                span.section,
-+                                span.paragraph,
-+                                &props_json,
-+                            )?,
-+                            Some((control, cell, cell_paragraph)) => core
-+                                .apply_para_format_in_cell_native(
++                    let spans = target_spans(core, &selection, block)?;
++                    batched(core, |core| {
++                        for span in spans {
++                            match span.cell {
++                                None => core.apply_para_format_native(
 +                                    span.section,
 +                                    span.paragraph,
-+                                    control,
-+                                    cell,
-+                                    cell_paragraph,
 +                                    &props_json,
 +                                )?,
-+                        };
-+                    }
++                                Some((control, cell, cell_paragraph)) => core
++                                    .apply_para_format_in_cell_native(
++                                        span.section,
++                                        span.paragraph,
++                                        control,
++                                        cell,
++                                        cell_paragraph,
++                                        &props_json,
++                                    )?,
++                            };
++                        }
++                        Ok(())
++                    })?;
 +                    Ok(selection)
 +                })
 +            }
@@ -773,7 +879,10 @@ index 0000000..61c9f5c
 +                })
 +            }
 +            NativeCoreCommand::DeleteControls { kinds } => {
-+                if let Some(unknown) = kinds.iter().find(|kind| !CONTROL_KINDS.contains(&kind.as_str())) {
++                if let Some(unknown) = kinds
++                    .iter()
++                    .find(|kind| !CONTROL_KINDS.contains(&kind.as_str()))
++                {
 +                    return Err(NativeHostError::InvalidArgument(format!(
 +                        "unknown control kind: {unknown}"
 +                    )));
@@ -798,12 +907,7 @@ index 0000000..61c9f5c
 +/// 문단 배치를 한 번 다시 잡은 뒤 구역마다 한 번 조판하고, 쪽 나누기는 마지막에 한 번만 한다.
 +/// 표·그림·도형·수식·책갈피는 엔진의 전용 삭제 함수(정리 작업 포함)를 batch 모드로 부른다.
 +fn delete_controls(core: &mut DocumentCore, kinds: &[String]) -> Result<usize, NativeHostError> {
-+    let was_batch = core.batch_mode;
-+    core.batch_mode = true;
-+    let result = delete_controls_batched(core, kinds);
-+    core.batch_mode = was_batch;
-+    core.paginate_if_needed();
-+    result
++    batched(core, |core| delete_controls_batched(core, kinds))
 +}
 +
 +fn delete_controls_batched(
@@ -811,13 +915,20 @@ index 0000000..61c9f5c
 +    kinds: &[String],
 +) -> Result<usize, NativeHostError> {
 +    let wanted = |kind: &str| kinds.iter().any(|wanted| wanted == kind);
-+    let dedicated = |kind: &str| matches!(kind, "table" | "picture" | "shape" | "equation" | "bookmark");
++    let dedicated = |kind: &str| {
++        matches!(
++            kind,
++            "table" | "picture" | "shape" | "equation" | "bookmark"
++        )
++    };
 +    let mut deleted = 0;
 +    for section in 0..core.document.sections.len() {
 +        let mut recompose = false;
 +        for paragraph in (0..core.document.sections[section].paragraphs.len()).rev() {
 +            // 1) 따로 정리할 것이 없는 갈래: 컨트롤만 뺀다 (뒤에서부터라 앞 번호는 그대로).
-+            let count = core.document.sections[section].paragraphs[paragraph].controls.len();
++            let count = core.document.sections[section].paragraphs[paragraph]
++                .controls
++                .len();
 +            let mut removed = false;
 +            for control in (0..count).rev() {
 +                let kind = core.document.sections[section].paragraphs[paragraph]
@@ -849,7 +960,9 @@ index 0000000..61c9f5c
 +                recompose = true;
 +            }
 +            // 2) 정리할 것이 있는 갈래: 전용 삭제 함수 (batch 모드라 쪽 나누기는 건너뛴다).
-+            let count = core.document.sections[section].paragraphs[paragraph].controls.len();
++            let count = core.document.sections[section].paragraphs[paragraph]
++                .controls
++                .len();
 +            for control in (0..count).rev() {
 +                let Some(kind) = core.document.sections[section].paragraphs[paragraph]
 +                    .controls
@@ -863,7 +976,9 @@ index 0000000..61c9f5c
 +                    "table" => core.delete_table_control_native(section, paragraph, control)?,
 +                    "picture" => core.delete_picture_control_native(section, paragraph, control)?,
 +                    "shape" => core.delete_shape_control_native(section, paragraph, control)?,
-+                    "equation" => core.delete_equation_control_native(section, paragraph, control)?,
++                    "equation" => {
++                        core.delete_equation_control_native(section, paragraph, control)?
++                    }
 +                    _ => core.delete_bookmark_native(section, paragraph, control)?,
 +                };
 +                if result.contains("\"ok\":false") {
@@ -884,7 +999,10 @@ index 0000000..61c9f5c
 +
 +/// 문서 전체를 바꾼 뒤 둘 커서: 원래 선택의 시작이 아직 쓸 수 있으면 그 자리, 아니면
 +/// 같은 구역에서 커서를 둘 수 있는 첫 본문 문단의 처음.
-+fn safe_caret(core: &DocumentCore, selection: &NativeTextSelection) -> NativeTextSelection {
++pub(super) fn safe_caret(
++    core: &DocumentCore,
++    selection: &NativeTextSelection,
++) -> NativeTextSelection {
 +    let collapsed = collapse_into_document(core, selection);
 +    if NativeEditor::validate_selection(core, &collapsed).is_ok() {
 +        return collapsed;
@@ -914,7 +1032,10 @@ index 0000000..61c9f5c
 +}
 +
 +/// 바뀐 문서 안에 있도록 선택 영역을 시작 위치의 커서로 접는다.
-+fn collapse_into_document(core: &DocumentCore, selection: &NativeTextSelection) -> NativeTextSelection {
++fn collapse_into_document(
++    core: &DocumentCore,
++    selection: &NativeTextSelection,
++) -> NativeTextSelection {
 +    let (start, _) = NativeEditor::ordered(selection);
 +    let mut position = start.clone();
 +    let length = container_paragraphs(core, &position)
@@ -974,6 +1095,13 @@ index 0000000..61c9f5c
 +        } => return search_all(core, text, *case_sensitive),
 +        NativeCoreQuery::ControlSummary {} => return Ok(control_summary(core)),
 +        NativeCoreQuery::PageInfo { page } => core.get_page_info_native(*page)?,
++        NativeCoreQuery::TableInfo { position } => return table_info(core, position),
++        NativeCoreQuery::TableGeometry { position, page } => {
++            return table_geometry(core, position, *page)
++        }
++        NativeCoreQuery::CellTexts { position, block } => {
++            return cell_texts(core, position, *block)
++        }
 +    };
 +    serde_json::from_str(&json).map_err(|_| {
 +        NativeHostError::Core(crate::error::HwpError::RenderError(
@@ -1007,7 +1135,11 @@ index 0000000..61c9f5c
 +}
 +
 +/// 문서 코어 검색 결과(`searchAllText`)를 네이티브 위치로 옮긴다.
-+fn search_all(core: &DocumentCore, query: &str, case_sensitive: bool) -> Result<Value, NativeHostError> {
++fn search_all(
++    core: &DocumentCore,
++    query: &str,
++    case_sensitive: bool,
++) -> Result<Value, NativeHostError> {
 +    let raw = core.search_all_text_native(query, case_sensitive, true)?;
 +    let hits: Vec<Value> = serde_json::from_str(&raw).map_err(|_| {
 +        NativeHostError::Core(crate::error::HwpError::RenderError(
@@ -1071,8 +1203,38 @@ index 0000000..61c9f5c
 +    end: usize,
 +}
 +
++/// 모양을 바꿀 구간: 셀 블록이 있으면 그 셀들의 문단 전체, 없으면 선택 영역.
++fn target_spans(
++    core: &DocumentCore,
++    selection: &NativeTextSelection,
++    block: Option<NativeCellBlock>,
++) -> Result<Vec<Span>, NativeHostError> {
++    let Some(block) = block else {
++        return spans(core, selection);
++    };
++    let focus = &selection.focus;
++    let mut result = Vec::new();
++    for cell in block_cells(core, focus, block)? {
++        let mut position = focus.clone();
++        position.cell_path[0].cell = cell as u32;
++        for (index, paragraph) in container_paragraphs(core, &position)?.iter().enumerate() {
++            result.push(Span {
++                section: focus.section as usize,
++                paragraph: focus.paragraph as usize,
++                cell: Some((focus.cell_path[0].control as usize, cell, index)),
++                start: 0,
++                end: paragraph.text.chars().count(),
++            });
++        }
++    }
++    Ok(result)
++}
++
 +/// 선택 영역을 문단별 구간으로 나눈다. 한 구역의 본문이나 바깥 표의 한 셀 안만 지원한다.
-+fn spans(core: &DocumentCore, selection: &NativeTextSelection) -> Result<Vec<Span>, NativeHostError> {
++fn spans(
++    core: &DocumentCore,
++    selection: &NativeTextSelection,
++) -> Result<Vec<Span>, NativeHostError> {
 +    let (start, end) = NativeEditor::ordered(selection);
 +    if !same_container(start, end) {
 +        return Err(NativeHostError::Unsupported(
@@ -1119,7 +1281,9 @@ index 0000000..61c9f5c
 +
 +/// 본문이면 None, 바깥 표(깊이 1) 셀이면 (표 컨트롤, 셀, 셀 문단).
 +/// 문서 코어의 셀 모양 기능이 바깥 표만 받으므로 중첩 표 셀은 거절한다.
-+fn outer_cell(position: &NativeTextPosition) -> Result<Option<(usize, usize, usize)>, NativeHostError> {
++fn outer_cell(
++    position: &NativeTextPosition,
++) -> Result<Option<(usize, usize, usize)>, NativeHostError> {
 +    match position.cell_path.as_slice() {
 +        [] => Ok(None),
 +        [entry] => Ok(Some((
@@ -1164,7 +1328,7 @@ index 0000000..61c9f5c
 +    Ok(())
 +}
 diff --git a/src/native_host/editor.rs b/src/native_host/editor.rs
-index 4da0072..ff8933a 100644
+index 4da0072..4bd5e33 100644
 --- a/src/native_host/editor.rs
 +++ b/src/native_host/editor.rs
 @@ -1,8 +1,10 @@
@@ -1189,7 +1353,37 @@ index 4da0072..ff8933a 100644
  use crate::DocumentCore;
  
  use super::{NativeDocumentSession, NativeHostError};
-@@ -151,6 +154,11 @@ impl NativeEditor {
+@@ -17,7 +20,11 @@ use super::{NativeDocumentSession, NativeHostError};
+ #[path = "ime_edit.rs"]
+ pub mod ime_edit;
+ 
+-const DEFAULT_HISTORY_CAPACITY: usize = 16;
++/// SsGi patch: 48 steps instead of 16. Neighbouring steps share a snapshot, and
++/// long documents keep fewer steps so that history stays near 500 MB.
++const DEFAULT_HISTORY_CAPACITY: usize = 48;
++const MIN_HISTORY_CAPACITY: usize = 16;
++const HISTORY_PARAGRAPH_BUDGET: usize = 200_000;
+ 
+ /// The host must choose what losing input focus does to an active composition.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+@@ -74,6 +81,8 @@ pub struct NativeEditor {
+     undo: VecDeque<HistoryEntry>,
+     redo: Vec<HistoryEntry>,
+     history_capacity: usize,
++    /// SsGi patch: the stored snapshot equal to the document at this revision.
++    current_snapshot: Option<(u64, u32)>,
+     composition: Option<Composition>,
+     next_composition_id: u64,
+ }
+@@ -142,6 +151,7 @@ impl NativeEditor {
+             undo: VecDeque::new(),
+             redo: Vec::new(),
+             history_capacity,
++            current_snapshot: None,
+             composition: None,
+             next_composition_id: 1,
+         })
+@@ -151,6 +161,11 @@ impl NativeEditor {
          &self.session
      }
  
@@ -1201,7 +1395,7 @@ index 4da0072..ff8933a 100644
      /// Keep history and selection while replacing fonts; finish IME first.
      pub fn set_font_sources(
          &mut self,
-@@ -171,6 +179,11 @@ impl NativeEditor {
+@@ -171,6 +186,11 @@ impl NativeEditor {
      ) -> Result<super::save::PreparedSave, NativeHostError> {
          self.require_no_composition()?;
          match format {
@@ -1213,7 +1407,7 @@ index 4da0072..ff8933a 100644
              super::save::NativeSaveFormat::Hwp => self
                  .session
                  .prepare_save_with_caret(format, &self.selection.focus),
-@@ -281,9 +294,30 @@ impl NativeEditor {
+@@ -281,13 +301,34 @@ impl NativeEditor {
          &mut self,
          expected_revision: u64,
          edit: impl FnOnce(&mut DocumentCore) -> Result<NativeTextSelection, NativeHostError>,
@@ -1245,7 +1439,53 @@ index 4da0072..ff8933a 100644
          self.check_mutation_capacity()?;
          self.check_snapshot_slots(2)?;
          let selection_before = self.selection.clone();
-@@ -551,12 +585,7 @@ impl NativeEditor {
+-        let before = self.session.core.save_snapshot_native();
++        let before = self.snapshot_current();
+         let result = edit(&mut self.session.core).and_then(|selection| {
+             Self::validate_selection(&self.session.core, &selection)?;
+             Ok(selection)
+@@ -460,6 +501,7 @@ impl NativeEditor {
+         self.session.core.restore_snapshot_native(entry.before)?;
+         self.session.did_mutate()?;
+         let entry = self.undo.pop_back().expect("checked history entry");
++        self.current_snapshot = Some((self.session.revision(), entry.before));
+         self.selection = entry.selection_before.clone();
+         self.redo.push(entry);
+         Ok(self.outcome(true, true))
+@@ -475,11 +517,32 @@ impl NativeEditor {
+         self.session.core.restore_snapshot_native(entry.after)?;
+         self.session.did_mutate()?;
+         let entry = self.redo.pop().expect("checked history entry");
++        self.current_snapshot = Some((self.session.revision(), entry.after));
+         self.selection = entry.selection_after.clone();
+         self.undo.push_back(entry);
+         Ok(self.outcome(true, true))
+     }
+ 
++    /// SsGi patch: fold the newest undo step into the one before it, so a typed
++    /// word undoes at once. The host calls this right after the second edit.
++    pub fn merge_last_edits(
++        &mut self,
++        expected_revision: u64,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        self.session.check_revision(expected_revision)?;
++        self.require_no_composition()?;
++        if self.undo.len() < 2 || !self.redo.is_empty() {
++            return Ok(self.outcome(false, false));
++        }
++        let last = self.undo.pop_back().expect("checked history entry");
++        let previous = self.undo.back_mut().expect("checked history entry");
++        let middle = std::mem::replace(&mut previous.after, last.after);
++        previous.selection_after = last.selection_after;
++        self.discard_unless_used(middle);
++        self.discard_unless_used(last.before);
++        Ok(self.outcome(false, true))
++    }
++
+     pub fn clear_history(
+         &mut self,
+         expected_revision: u64,
+@@ -551,12 +614,7 @@ impl NativeEditor {
          core: &DocumentCore,
          selection: &NativeTextSelection,
      ) -> Result<(), NativeHostError> {
@@ -1259,7 +1499,7 @@ index 4da0072..ff8933a 100644
          for position in [&selection.anchor, &selection.focus] {
              core.validate_native_text_position(position)
                  .map_err(|error| NativeHostError::InvalidArgument(error.to_string()))?;
-@@ -566,24 +595,25 @@ impl NativeEditor {
+@@ -566,24 +624,27 @@ impl NativeEditor {
                  "cross-section text replacement is not supported".into(),
              ));
          }
@@ -1290,12 +1530,14 @@ index 4da0072..ff8933a 100644
      ) -> (&NativeTextPosition, &NativeTextPosition) {
 -        if (selection.anchor.paragraph, selection.anchor.scalar_offset)
 -            <= (selection.focus.paragraph, selection.focus.scalar_offset)
-+        if (leaf_index(&selection.anchor), selection.anchor.scalar_offset)
-+            <= (leaf_index(&selection.focus), selection.focus.scalar_offset)
++        if (
++            leaf_index(&selection.anchor),
++            selection.anchor.scalar_offset,
++        ) <= (leaf_index(&selection.focus), selection.focus.scalar_offset)
          {
              (&selection.anchor, &selection.focus)
          } else {
-@@ -601,9 +631,10 @@ impl NativeEditor {
+@@ -601,9 +662,10 @@ impl NativeEditor {
          selection: &NativeTextSelection,
      ) -> Result<(), NativeHostError> {
          let (start, end) = Self::ordered(selection);
@@ -1309,7 +1551,7 @@ index 4da0072..ff8933a 100644
              if paragraph.controls.iter().any(|control| {
                  // Blank documents carry these section/column definitions; core
                  // text editing preserves them. Other controls (including fields,
-@@ -639,21 +670,27 @@ impl NativeEditor {
+@@ -639,21 +701,27 @@ impl NativeEditor {
  
      pub(super) fn selected_text(&self, selection: &NativeTextSelection) -> String {
          let (start, end) = Self::ordered(selection);
@@ -1344,7 +1586,7 @@ index 4da0072..ff8933a 100644
              })
              .collect::<Vec<_>>()
              .join("\n")
-@@ -668,6 +705,9 @@ impl NativeEditor {
+@@ -668,6 +736,9 @@ impl NativeEditor {
          // editor's current selection. This check precedes all core mutations.
          Self::check_body_text_span(core, selection)?;
          let (start, end) = Self::ordered(selection);
@@ -1354,7 +1596,7 @@ index 4da0072..ff8933a 100644
          if start.paragraph == end.paragraph
              && end.scalar_offset - start.scalar_offset <= 8
              && text.chars().count() <= 8
-@@ -705,6 +745,52 @@ impl NativeEditor {
+@@ -705,13 +776,64 @@ impl NativeEditor {
          Ok(())
      }
  
@@ -1401,13 +1643,97 @@ index 4da0072..ff8933a 100644
 +                text,
 +            )?;
 +        }
++        // Hancom recalculates a table's formulas after every cell edit. This
++        // returns immediately for tables without formulas.
++        if let [(control, cell, _)] = path[..] {
++            core.recalculate_table_formulas(section, parent, control, Some(cell), true)?;
++        }
 +        Ok(())
 +    }
 +
      fn rollback_and_discard(
          &mut self,
          snapshot: u32,
-@@ -753,3 +839,105 @@ impl NativeEditor {
+         original_error: NativeHostError,
+     ) -> NativeHostError {
+         let restored = self.session.core.restore_snapshot_native(snapshot);
+-        self.session.core.discard_snapshot_native(snapshot);
++        self.discard_unless_used(snapshot);
+         match restored {
+             Ok(_) => original_error,
+             Err(error) => NativeHostError::Core(error),
+@@ -719,19 +841,66 @@ impl NativeEditor {
+     }
+ 
+     fn record(&mut self, entry: HistoryEntry) {
++        self.current_snapshot = Some((self.session.revision(), entry.after));
++        // Publish the entry first: it may share snapshots with discarded ones.
++        self.undo.push_back(entry);
+         while let Some(entry) = self.redo.pop() {
+             self.discard_entry(entry);
+         }
+-        self.undo.push_back(entry);
+-        while self.undo.len() > self.history_capacity {
++        let capacity = self.history_limit();
++        while self.undo.len() > capacity {
+             let entry = self.undo.pop_front().expect("history over capacity");
+             self.discard_entry(entry);
+         }
+     }
+ 
++    /// Steps to keep for a document of this size.
++    fn history_limit(&self) -> usize {
++        fn count(paragraphs: &[Paragraph]) -> usize {
++            paragraphs
++                .iter()
++                .flat_map(|paragraph| &paragraph.controls)
++                .filter_map(|control| match control {
++                    Control::Table(table) => Some(table),
++                    _ => None,
++                })
++                .flat_map(|table| &table.cells)
++                .map(|cell| count(&cell.paragraphs))
++                .sum::<usize>()
++                + paragraphs.len()
++        }
++        let sections = &self.session.core.document().sections;
++        let paragraphs: usize = sections.iter().map(|s| count(&s.paragraphs)).sum();
++        let affordable = HISTORY_PARAGRAPH_BUDGET / paragraphs.max(1);
++        self.history_capacity
++            .min(affordable.max(MIN_HISTORY_CAPACITY))
++    }
++
++    /// A stored copy of the document as it is now. The previous step's result is
++    /// reused, so neighbouring steps hold one copy instead of two.
++    fn snapshot_current(&mut self) -> u32 {
++        match self.current_snapshot {
++            Some((revision, id)) if revision == self.session.revision() && self.uses(id) => id,
++            _ => self.session.core.save_snapshot_native(),
++        }
++    }
++
++    fn uses(&self, snapshot: u32) -> bool {
++        self.undo
++            .iter()
++            .chain(&self.redo)
++            .any(|entry| entry.before == snapshot || entry.after == snapshot)
++    }
++
++    fn discard_unless_used(&mut self, snapshot: u32) {
++        if !self.uses(snapshot) {
++            self.session.core.discard_snapshot_native(snapshot);
++        }
++    }
++
+     fn discard_entry(&mut self, entry: HistoryEntry) {
+-        self.session.core.discard_snapshot_native(entry.before);
+-        self.session.core.discard_snapshot_native(entry.after);
++        self.discard_unless_used(entry.before);
++        self.discard_unless_used(entry.after);
+     }
+ 
+     fn discard_history(&mut self) {
+@@ -753,3 +922,109 @@ impl NativeEditor {
          }
      }
  }
@@ -1470,7 +1796,11 @@ index 4da0072..ff8933a 100644
 +}
 +
 +/// `position` moved to paragraph `index` of the same container at `offset`.
-+pub(super) fn at_leaf(position: &NativeTextPosition, index: u32, offset: u32) -> NativeTextPosition {
++pub(super) fn at_leaf(
++    position: &NativeTextPosition,
++    index: u32,
++    offset: u32,
++) -> NativeTextPosition {
 +    let mut moved = position.clone();
 +    match moved.cell_path.last_mut() {
 +        Some(leaf) => leaf.paragraph = index,
@@ -1514,7 +1844,7 @@ index 4da0072..ff8933a 100644
 +    NativeHostError::InvalidArgument("text position is outside the document".into())
 +}
 diff --git a/src/native_host/mod.rs b/src/native_host/mod.rs
-index 821334f..3b368a7 100644
+index 821334f..09ae057 100644
 --- a/src/native_host/mod.rs
 +++ b/src/native_host/mod.rs
 @@ -6,6 +6,7 @@
@@ -1525,7 +1855,15 @@ index 821334f..3b368a7 100644
  pub mod editor;
  pub mod fonts;
  #[cfg(all(feature = "native-skia-d3d", target_os = "windows"))]
-@@ -116,6 +117,18 @@ pub struct NativeFrame {
+@@ -20,6 +21,7 @@ pub mod region_cache;
+ pub mod render_snapshot;
+ pub mod runtime;
+ pub mod save;
++pub mod table_command;
+ pub mod view;
+ 
+ use std::marker::PhantomData;
+@@ -116,6 +118,18 @@ pub struct NativeFrame {
      pub origin_y: i32,
  }
  
@@ -1544,7 +1882,7 @@ index 821334f..3b368a7 100644
  pub struct NativeDocumentSession {
      pub(super) core: DocumentCore,
      revision: u64,
-@@ -204,6 +217,16 @@ impl NativeDocumentSession {
+@@ -204,6 +218,16 @@ impl NativeDocumentSession {
          self.font_generation
      }
  
@@ -1561,6 +1899,1087 @@ index 821334f..3b368a7 100644
      pub fn is_frame_current(&self, revision: u64, font_generation: u64) -> bool {
          self.revision == revision && self.font_generation == font_generation
      }
+diff --git a/src/native_host/table_command.rs b/src/native_host/table_command.rs
+new file mode 100644
+index 0000000..45e739d
+--- /dev/null
++++ b/src/native_host/table_command.rs
+@@ -0,0 +1,1075 @@
++//! 네이티브 호스트의 표 명령 (SsGi 패치).
++//!
++//! 표 만들기, 줄·칸 넣기와 지우기, 셀 합치기·나누기, 배경·테두리, 계산식을 문서 코어의
++//! 기존 기능으로 실행한다. 명령 하나가 실행 취소 한 단위다. 대상은 커서가 든 **바깥 표**이고,
++//! `block` 을 주면 그 직사각형의 셀 전체, 없으면 커서가 든 셀 하나다. 병합 셀이 걸치면
++//! 블록을 셀 경계까지 넓힌다. 셀 번호는 구조가 바뀌면 달라지므로 호스트에는 (줄, 칸)만 드러낸다.
++
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Map, Value};
++
++use crate::document_core::native_interaction::{
++    NativeCellPathEntry, NativeTextPosition, NativeTextSelection,
++};
++use crate::model::control::{Control, FieldType};
++use crate::model::table::{Cell, CellSizeAxis, Table};
++use crate::DocumentCore;
++
++use super::core_command::safe_caret;
++use super::editor::{NativeEditOutcome, NativeEditor};
++use super::NativeHostError;
++
++/// 한 번에 만들거나 채울 수 있는 셀 수. 셀마다 문단을 만들므로 터무니없는 요청을 막는다.
++const MAX_CELLS: usize = 10_000;
++/// 한 번에 넣을 수 있는 줄·칸 수.
++const MAX_INSERT: u16 = 100;
++/// 문서 코어의 셀 최소 크기 (HWPUNIT).
++const MIN_CELL_SIZE: u32 = 200;
++
++/// 셀 블록. 양 끝을 포함하는 (줄, 칸) 직사각형이고 순서는 상관없다.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct NativeCellBlock {
++    pub start_row: u16,
++    pub start_col: u16,
++    pub end_row: u16,
++    pub end_col: u16,
++}
++
++/// 블록에서 선을 바꿀 자리.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum NativeCellEdge {
++    Top,
++    Bottom,
++    Left,
++    Right,
++    InsideHorizontal,
++    InsideVertical,
++}
++
++/// 테두리 선. `line_type` 과 `width` 는 문서 코어의 테두리 JSON 과 같은 번호다 (0 = 선 없음).
++#[derive(Clone, Debug, PartialEq, Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct NativeBorderLine {
++    pub line_type: u8,
++    pub width: u8,
++    pub color: String,
++}
++
++#[derive(Clone, Debug, PartialEq, Deserialize)]
++#[serde(
++    tag = "kind",
++    rename_all = "camelCase",
++    rename_all_fields = "camelCase",
++    deny_unknown_fields
++)]
++pub enum NativeTableAction {
++    /// 커서 자리에 표를 넣는다. `texts` 를 주면 왼쪽 위부터 채운다.
++    Insert {
++        rows: u16,
++        cols: u16,
++        #[serde(default)]
++        texts: Vec<Vec<String>>,
++    },
++    /// 블록 위나 아래에 줄을 넣는다. `enter` 면 커서를 새 줄 첫 셀로 옮긴다.
++    InsertRows {
++        below: bool,
++        count: u16,
++        #[serde(default)]
++        enter: bool,
++    },
++    /// 블록 왼쪽이나 오른쪽에 칸을 넣는다. 표가 본문 폭을 넘으면 폭을 줄여 맞춘다.
++    InsertColumns {
++        right: bool,
++        count: u16,
++    },
++    /// 블록이 걸친 줄을 지운다. 모든 줄이면 표를 지운다.
++    DeleteRows {},
++    /// 블록이 걸친 칸을 지운다. 모든 칸이면 표를 지운다.
++    DeleteColumns {},
++    DeleteTable {},
++    MergeCells {},
++    /// 블록의 셀마다 `rows` 줄 × `cols` 칸으로 나눈다.
++    SplitCells {
++        rows: u16,
++        cols: u16,
++    },
++    /// 블록이 없으면 표 전체의 칸 너비를 같게 한다.
++    EqualizeWidths {},
++    /// 블록이 없으면 표 전체의 줄 높이를 같게 한다.
++    EqualizeHeights {},
++    /// 셀 속성. `verticalAlign`(0 위·1 가운데·2 아래), `fillType`(none·solid), `fillColor`, `isHeader`.
++    CellProperties {
++        props: Value,
++    },
++    Borders {
++        edges: Vec<NativeCellEdge>,
++        line: NativeBorderLine,
++    },
++    /// 셀의 내용만 비운다. 셀과 서식은 남는다.
++    ClearCells {},
++    /// 블록의 왼쪽 위 셀부터 글을 채운다. 표를 넘는 부분은 줄·칸을 늘려 채운다.
++    FillCells {
++        texts: Vec<Vec<String>>,
++    },
++    /// 커서가 든 셀에 계산식을 넣는다 (예: `=SUM(LEFT)`, 결과 형식 `%g,`).
++    Formula {
++        formula: String,
++        format: String,
++    },
++    /// 칸 너비를 HWPUNIT 절대값으로 정한다. 줄마다 칸 경계가 다른 표는 거절한다.
++    ColumnWidths {
++        widths: Vec<u32>,
++    },
++    /// 줄 높이를 HWPUNIT 으로 정한다. 내용보다 작게는 줄지 않는다.
++    RowHeight {
++        row: u16,
++        height: u32,
++    },
++}
++
++/// 본문 문단에 놓인 표의 주소.
++#[derive(Clone, Copy)]
++struct TableAddress {
++    section: usize,
++    paragraph: usize,
++    control: usize,
++}
++
++/// 명령 전후로 지킬 커서 자리.
++#[derive(Clone, Copy)]
++struct CellCaret {
++    row: u16,
++    col: u16,
++    paragraph: u32,
++    offset: u32,
++}
++
++impl NativeEditor {
++    /// 표 명령을 실행하고 커서를 알맞은 셀에 둔다.
++    pub fn apply_table_action(
++        &mut self,
++        expected_revision: u64,
++        action: NativeTableAction,
++        block: Option<NativeCellBlock>,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        let selection = self.selection().clone();
++        if let NativeTableAction::Insert { rows, cols, texts } = action {
++            let (start, _) = Self::ordered(&selection);
++            let start = start.clone();
++            if !start.cell_path.is_empty() {
++                return Err(NativeHostError::Unsupported(
++                    "a table inside a table cell is not supported yet".into(),
++                ));
++            }
++            check_size(usize::from(rows), usize::from(cols))?;
++            check_texts(&texts)?;
++            // 커서가 든 문단을 나누므로 본문 편집과 같은 검사를 거친다.
++            return self.edit_transaction(expected_revision, move |core| {
++                insert_table(core, &start, rows, cols, &texts)
++            });
++        }
++        self.document_transaction(expected_revision, move |core| {
++            run(core, &selection, action, block)
++        })
++    }
++}
++
++fn run(
++    core: &mut DocumentCore,
++    selection: &NativeTextSelection,
++    action: NativeTableAction,
++    block: Option<NativeCellBlock>,
++) -> Result<NativeTextSelection, NativeHostError> {
++    let (address, cell) = table_of(&selection.focus)?;
++    let table = table_at(core, address)?;
++    let (rows, cols) = (table.row_count, table.col_count);
++    let own = table.cells.get(cell).ok_or_else(outside_table)?;
++    let own_block = block_of(own);
++    let whole = NativeCellBlock {
++        start_row: 0,
++        start_col: 0,
++        end_row: rows.saturating_sub(1),
++        end_col: cols.saturating_sub(1),
++    };
++    let block_given = block.is_some();
++    let block = grow_block(table, block.unwrap_or(own_block));
++    let mut caret = CellCaret {
++        row: own.row,
++        col: own.col,
++        paragraph: selection.focus.cell_path[0].paragraph,
++        offset: selection.focus.scalar_offset,
++    };
++    let TableAddress {
++        section,
++        paragraph,
++        control,
++    } = address;
++
++    match action {
++        NativeTableAction::Insert { .. } => unreachable!("handled by apply_table_action"),
++        NativeTableAction::InsertRows {
++            below,
++            count,
++            enter,
++        } => {
++            check_insert_count(count)?;
++            let at = if below {
++                block.end_row
++            } else {
++                block.start_row
++            };
++            batched(core, |core| {
++                for _ in 0..count {
++                    insert_row(core, address, at, below)?;
++                }
++                Ok(())
++            })?;
++            if enter {
++                caret = CellCaret::start_of(if below { at + 1 } else { at }, 0);
++            } else if !below {
++                caret.row += count;
++            }
++        }
++        NativeTableAction::InsertColumns { right, count } => {
++            check_insert_count(count)?;
++            let at = if right {
++                block.end_col
++            } else {
++                block.start_col
++            };
++            batched(core, |core| {
++                for _ in 0..count {
++                    insert_column(core, address, at, right)?;
++                }
++                core.fit_table_to_page_native(section, paragraph, control)?;
++                Ok(())
++            })?;
++            if !right {
++                caret.col += count;
++            }
++        }
++        NativeTableAction::DeleteRows {} => {
++            if block.start_row == 0 && block.end_row + 1 >= rows {
++                return delete_table(core, address, selection);
++            }
++            batched(core, |core| {
++                for row in (block.start_row..=block.end_row).rev() {
++                    core.delete_table_row_native(section, paragraph, control, row)?;
++                }
++                Ok(())
++            })?;
++            caret = CellCaret::start_of(block.start_row, caret.col);
++        }
++        NativeTableAction::DeleteColumns {} => {
++            if block.start_col == 0 && block.end_col + 1 >= cols {
++                return delete_table(core, address, selection);
++            }
++            batched(core, |core| {
++                for col in (block.start_col..=block.end_col).rev() {
++                    core.delete_table_column_native(section, paragraph, control, col)?;
++                }
++                Ok(())
++            })?;
++            caret = CellCaret::start_of(caret.row, block.start_col);
++        }
++        NativeTableAction::DeleteTable {} => return delete_table(core, address, selection),
++        NativeTableAction::MergeCells {} => {
++            if block == own_block {
++                return Err(NativeHostError::InvalidArgument(
++                    "select two or more cells to merge".into(),
++                ));
++            }
++            core.merge_table_cells_native(
++                section,
++                paragraph,
++                control,
++                block.start_row,
++                block.start_col,
++                block.end_row,
++                block.end_col,
++            )?;
++            caret = CellCaret::start_of(block.start_row, block.start_col);
++        }
++        NativeTableAction::SplitCells { rows, cols } => {
++            if rows == 0 || cols == 0 || (rows, cols) == (1, 1) {
++                return Err(NativeHostError::InvalidArgument(
++                    "split a cell into two or more".into(),
++                ));
++            }
++            check_size(
++                usize::from(block.end_row - block.start_row + 1) * usize::from(rows),
++                usize::from(block.end_col - block.start_col + 1) * usize::from(cols),
++            )?;
++            core.split_table_cells_in_range_native(
++                section,
++                paragraph,
++                control,
++                block.start_row,
++                block.start_col,
++                block.end_row,
++                block.end_col,
++                rows,
++                cols,
++                false,
++            )?;
++            caret = CellCaret::start_of(block.start_row, block.start_col);
++        }
++        NativeTableAction::EqualizeWidths {} | NativeTableAction::EqualizeHeights {} => {
++            let axis = if matches!(action, NativeTableAction::EqualizeWidths {}) {
++                CellSizeAxis::Width
++            } else {
++                CellSizeAxis::Height
++            };
++            let target = if block_given { block } else { whole };
++            core.equalize_table_cell_sizes_native(
++                section,
++                paragraph,
++                control,
++                (
++                    target.start_row,
++                    target.start_col,
++                    target.end_row,
++                    target.end_col,
++                ),
++                axis,
++            )?;
++        }
++        NativeTableAction::CellProperties { props } => {
++            let props = cell_props(props)?;
++            let changes: Vec<_> = cells_in(table, block)
++                .into_iter()
++                .map(|cell| (cell, props.clone()))
++                .collect();
++            set_cell_properties(core, address, &changes)?;
++        }
++        NativeTableAction::Borders { edges, line } => {
++            let changes = border_changes(table, block, &edges, &line)?;
++            set_cell_properties(core, address, &changes)?;
++        }
++        NativeTableAction::ClearCells {} => {
++            let targets = cells_in(table, block);
++            batched(core, |core| {
++                for cell in targets {
++                    clear_cell(core, address, cell)?;
++                }
++                Ok(())
++            })?;
++            caret.paragraph = 0;
++            caret.offset = 0;
++        }
++        NativeTableAction::FillCells { texts } => {
++            check_texts(&texts)?;
++            fill(core, address, block.start_row, block.start_col, &texts)?;
++            caret = CellCaret::start_of(block.start_row, block.start_col);
++        }
++        NativeTableAction::Formula { formula, format } => {
++            core.set_table_cell_formula(section, paragraph, control, cell, &formula, &format)?;
++            return caret_in(core, address, caret, selection);
++        }
++        NativeTableAction::ColumnWidths { widths } => {
++            if table.column_bounds().is_none() {
++                return Err(NativeHostError::Unsupported(
++                    "columns with different borders per row cannot be resized together".into(),
++                ));
++            }
++            if widths.len() != usize::from(cols) || widths.iter().any(|w| *w < MIN_CELL_SIZE) {
++                return Err(NativeHostError::InvalidArgument(
++                    "column widths do not match the table".into(),
++                ));
++            }
++            core.set_table_column_widths_native(section, paragraph, control, widths)?;
++        }
++        NativeTableAction::RowHeight { row, height } => {
++            let updates: Vec<Value> = table
++                .cells
++                .iter()
++                .enumerate()
++                .filter(|(_, cell)| cell.row == row && cell.row_span <= 1)
++                .map(|(index, cell)| {
++                    json!({
++                        "cellIdx": index,
++                        "heightDelta": i64::from(height.max(MIN_CELL_SIZE)) - i64::from(cell.height),
++                    })
++                })
++                .collect();
++            if updates.is_empty() {
++                return Err(NativeHostError::Unsupported(
++                    "a row made only of merged cells cannot be resized".into(),
++                ));
++            }
++            core.resize_table_cells_native(
++                section,
++                paragraph,
++                control,
++                &Value::Array(updates).to_string(),
++            )?;
++        }
++    }
++    // 줄·칸이 바뀌면 계산식이 가리키는 셀도 달라진다. 계산식이 없으면 바로 돌아온다.
++    core.recalculate_table_formulas(section, paragraph, control, None, true)?;
++    caret_in(core, address, caret, selection)
++}
++
++impl CellCaret {
++    fn start_of(row: u16, col: u16) -> Self {
++        Self {
++            row,
++            col,
++            paragraph: 0,
++            offset: 0,
++        }
++    }
++}
++
++fn insert_table(
++    core: &mut DocumentCore,
++    at: &NativeTextPosition,
++    rows: u16,
++    cols: u16,
++    texts: &[Vec<String>],
++) -> Result<NativeTextSelection, NativeHostError> {
++    #[derive(Deserialize)]
++    #[serde(rename_all = "camelCase")]
++    struct Created {
++        para_idx: usize,
++        control_idx: usize,
++    }
++    let section = at.section as usize;
++    let created = core.create_table_native(
++        section,
++        at.paragraph as usize,
++        at.scalar_offset as usize,
++        rows,
++        cols,
++    )?;
++    let created: Created = serde_json::from_str(&created).map_err(|_| {
++        NativeHostError::Core(crate::error::HwpError::RenderError(
++            "table creation returned an invalid address".into(),
++        ))
++    })?;
++    let address = TableAddress {
++        section,
++        paragraph: created.para_idx,
++        control: created.control_idx,
++    };
++    if !texts.is_empty() {
++        fill(core, address, 0, 0, texts)?;
++    }
++    let fallback = NativeTextSelection {
++        anchor: at.clone(),
++        focus: at.clone(),
++    };
++    caret_in(core, address, CellCaret::start_of(0, 0), &fallback)
++}
++
++/// 표를 지우고 표가 있던 문단의 처음에 커서를 둔다.
++fn delete_table(
++    core: &mut DocumentCore,
++    address: TableAddress,
++    selection: &NativeTextSelection,
++) -> Result<NativeTextSelection, NativeHostError> {
++    core.delete_table_control_native(address.section, address.paragraph, address.control)?;
++    let position = NativeTextPosition {
++        section: selection.focus.section,
++        paragraph: selection.focus.paragraph,
++        scalar_offset: 0,
++        cell_path: Vec::new(),
++    };
++    Ok(safe_caret(
++        core,
++        &NativeTextSelection {
++            anchor: position.clone(),
++            focus: position,
++        },
++    ))
++}
++
++/// 줄 하나를 넣고 이웃한 줄의 모양을 따르게 한다.
++fn insert_row(
++    core: &mut DocumentCore,
++    address: TableAddress,
++    at: u16,
++    below: bool,
++) -> Result<(), NativeHostError> {
++    core.insert_table_row_native(
++        address.section,
++        address.paragraph,
++        address.control,
++        at,
++        below,
++    )?;
++    let new = if below { at + 1 } else { at };
++    match_neighbor(
++        core,
++        address,
++        new,
++        |cell| cell.row,
++        |line, cell| (line, cell.col),
++    )
++}
++
++/// 칸 하나를 넣고 이웃한 칸의 모양을 따르게 한다.
++fn insert_column(
++    core: &mut DocumentCore,
++    address: TableAddress,
++    at: u16,
++    right: bool,
++) -> Result<(), NativeHostError> {
++    core.insert_table_column_native(
++        address.section,
++        address.paragraph,
++        address.control,
++        at,
++        right,
++    )?;
++    let new = if right { at + 1 } else { at };
++    match_neighbor(
++        core,
++        address,
++        new,
++        |cell| cell.col,
++        |line, cell| (cell.row, line),
++    )
++}
++
++/// 새로 넣은 줄(칸)의 셀을 모두 이웃한 줄(칸) 하나의 모양으로 맞춘다. 문서 코어는 셀마다 본보기를 따로 골라서,
++/// 옆이 합친 셀이면 같은 칸의 아무 셀, 흔히 제목 줄의 배경을 가져온다.
++///
++/// 앞(위·왼쪽)의 줄을 따르고, 그것이 첫 줄이면 제목일 수 있으니 뒤의 줄을 따른다. 그래서 제목 바로 아래나
++/// 합계 바로 위에 넣어도 가운데 줄 모양이 된다.
++fn match_neighbor(
++    core: &mut DocumentCore,
++    address: TableAddress,
++    new: u16,
++    line_of: impl Fn(&Cell) -> u16,
++    at_line: impl Fn(u16, &Cell) -> (u16, u16),
++) -> Result<(), NativeHostError> {
++    let TableAddress {
++        section,
++        paragraph,
++        control,
++    } = address;
++    let table = core.get_table_mut(section, paragraph, control)?;
++    let (before, after) = (new.checked_sub(1), new + 1);
++    for index in 0..table.cells.len() {
++        let cell = &table.cells[index];
++        if line_of(cell) != new {
++            continue;
++        }
++        let at = |line: u16| {
++            let (row, col) = at_line(line, cell);
++            table
++                .cell_index_at(row, col)
++                .filter(|found| *found != index)
++        };
++        let neighbor = before
++            .filter(|line| *line > 0)
++            .and_then(at)
++            .or_else(|| at(after))
++            .or_else(|| before.and_then(at));
++        if let Some(neighbor) = neighbor {
++            table.cells[index] = Cell::new_from_template(
++                cell.col,
++                cell.row,
++                cell.width,
++                cell.height,
++                &table.cells[neighbor],
++            );
++        }
++    }
++    core.document.sections[section].raw_stream = None;
++    core.mark_cell_control_dirty(section, paragraph, control);
++    core.mark_section_dirty(section);
++    Ok(())
++}
++
++/// 왼쪽 위 셀부터 글을 채운다. 표를 넘으면 아래와 오른쪽에 줄·칸을 늘린다.
++fn fill(
++    core: &mut DocumentCore,
++    address: TableAddress,
++    row: u16,
++    col: u16,
++    texts: &[Vec<String>],
++) -> Result<(), NativeHostError> {
++    let TableAddress {
++        section,
++        paragraph,
++        control,
++    } = address;
++    let needed_rows = usize::from(row) + texts.len();
++    let needed_cols = usize::from(col) + texts.iter().map(Vec::len).max().unwrap_or(0);
++    check_size(needed_rows, needed_cols)?;
++    batched(core, |core| {
++        let table = table_at(core, address)?;
++        let (rows, cols) = (table.row_count, table.col_count);
++        for _ in usize::from(rows)..needed_rows {
++            let last = table_at(core, address)?.row_count - 1;
++            insert_row(core, address, last, true)?;
++        }
++        if needed_cols > usize::from(cols) {
++            for _ in usize::from(cols)..needed_cols {
++                let last = table_at(core, address)?.col_count - 1;
++                insert_column(core, address, last, true)?;
++            }
++            core.fit_table_to_page_native(section, paragraph, control)?;
++        }
++        for (r, line) in texts.iter().enumerate() {
++            for (c, text) in line.iter().enumerate() {
++                let (r, c) = (row + r as u16, col + c as u16);
++                let table = table_at(core, address)?;
++                let Some(cell) = table.cell_index_at(r, c) else {
++                    continue;
++                };
++                // 병합 셀은 왼쪽 위 자리의 글만 받는다.
++                if (table.cells[cell].row, table.cells[cell].col) != (r, c) {
++                    continue;
++                }
++                clear_cell(core, address, cell)?;
++                for (index, part) in text.split('\n').enumerate() {
++                    if index > 0 {
++                        let previous = table_at(core, address)?.cells[cell].paragraphs[index - 1]
++                            .text
++                            .chars()
++                            .count();
++                        core.split_paragraph_in_cell_native(
++                            section,
++                            paragraph,
++                            control,
++                            cell,
++                            index - 1,
++                            previous,
++                            None,
++                        )?;
++                    }
++                    if !part.is_empty() {
++                        core.insert_text_in_cell_native(
++                            section, paragraph, control, cell, index, 0, part,
++                        )?;
++                    }
++                }
++            }
++        }
++        Ok(())
++    })
++}
++
++/// 셀을 빈 문단 하나로 되돌린다. 문단·글자 모양은 문서 코어의 빈 셀 규칙대로 첫 문단을 따른다.
++fn clear_cell(
++    core: &mut DocumentCore,
++    address: TableAddress,
++    cell: usize,
++) -> Result<(), NativeHostError> {
++    let TableAddress {
++        section,
++        paragraph,
++        control,
++    } = address;
++    let table = core.get_table_mut(section, paragraph, control)?;
++    let target = table.cells.get_mut(cell).ok_or_else(outside_table)?;
++    let is_blank = matches!(target.paragraphs.as_slice(), [only] if only.text.is_empty() && only.controls.is_empty());
++    if is_blank {
++        return Ok(());
++    }
++    let blank =
++        Cell::new_from_template(target.col, target.row, target.width, target.height, target);
++    target.paragraphs = blank.paragraphs;
++    core.reflow_cell_paragraph(section, paragraph, control, cell, 0);
++    core.document.sections[section].raw_stream = None;
++    core.mark_cell_control_dirty(section, paragraph, control);
++    core.mark_section_dirty(section);
++    core.paginate_if_needed();
++    Ok(())
++}
++
++/// 여러 곳을 고치는 동안 쪽 나누기를 미루고 끝에 한 번만 한다.
++pub(super) fn batched<T>(
++    core: &mut DocumentCore,
++    edit: impl FnOnce(&mut DocumentCore) -> Result<T, NativeHostError>,
++) -> Result<T, NativeHostError> {
++    core.begin_batch_native()?;
++    let result = edit(core);
++    core.end_batch_native()?;
++    result
++}
++
++/// 셀 속성을 셀마다 바꾼다. 문서 코어의 함수는 셀 하나마다 구역 본문을 모두 다시 짜맞추므로,
++/// 그동안 구역에 이 표의 문단만 남겨 두고 끝난 뒤 본문을 한 번만 짜맞춘다.
++/// 중간에 실패하면 바깥 트랜잭션이 문서를 통째로 되돌린다.
++fn set_cell_properties(
++    core: &mut DocumentCore,
++    address: TableAddress,
++    changes: &[(usize, String)],
++) -> Result<(), NativeHostError> {
++    let section = address.section;
++    batched(core, |core| {
++        let paragraphs = &mut core.document.sections[section].paragraphs;
++        let mut others = std::mem::take(paragraphs);
++        paragraphs.push(std::mem::take(&mut others[address.paragraph]));
++        let result = changes.iter().try_for_each(|(cell, props)| {
++            core.set_cell_properties_native(section, 0, address.control, *cell, props)
++                .map(|_| ())
++        });
++        others[address.paragraph] = core.document.sections[section].paragraphs.remove(0);
++        core.document.sections[section].paragraphs = others;
++        core.recompose_section(section);
++        Ok(result?)
++    })
++}
++
++fn table_of(position: &NativeTextPosition) -> Result<(TableAddress, usize), NativeHostError> {
++    match position.cell_path.as_slice() {
++        [entry] => Ok((
++            TableAddress {
++                section: position.section as usize,
++                paragraph: position.paragraph as usize,
++                control: entry.control as usize,
++            },
++            entry.cell as usize,
++        )),
++        [] => Err(NativeHostError::InvalidArgument(
++            "the caret is not inside a table".into(),
++        )),
++        _ => Err(NativeHostError::Unsupported(
++            "table commands inside nested tables are not supported yet".into(),
++        )),
++    }
++}
++
++fn table_at(core: &DocumentCore, address: TableAddress) -> Result<&Table, NativeHostError> {
++    core.document()
++        .sections
++        .get(address.section)
++        .and_then(|section| section.paragraphs.get(address.paragraph))
++        .and_then(|paragraph| paragraph.controls.get(address.control))
++        .and_then(|control| match control {
++            Control::Table(table) => Some(table.as_ref()),
++            _ => None,
++        })
++        .ok_or_else(outside_table)
++}
++
++fn block_of(cell: &Cell) -> NativeCellBlock {
++    NativeCellBlock {
++        start_row: cell.row,
++        start_col: cell.col,
++        end_row: cell.row + cell.row_span.max(1) - 1,
++        end_col: cell.col + cell.col_span.max(1) - 1,
++    }
++}
++
++/// 순서를 바로잡고 표 안으로 자른 뒤, 걸친 병합 셀을 다 품을 때까지 넓힌다.
++fn grow_block(table: &Table, block: NativeCellBlock) -> NativeCellBlock {
++    let last_row = table.row_count.saturating_sub(1);
++    let last_col = table.col_count.saturating_sub(1);
++    let mut block = NativeCellBlock {
++        start_row: block.start_row.min(block.end_row).min(last_row),
++        start_col: block.start_col.min(block.end_col).min(last_col),
++        end_row: block.start_row.max(block.end_row).min(last_row),
++        end_col: block.start_col.max(block.end_col).min(last_col),
++    };
++    loop {
++        let mut grown = block;
++        for cell in table.cells.iter().map(block_of) {
++            let apart = cell.end_row < block.start_row
++                || cell.start_row > block.end_row
++                || cell.end_col < block.start_col
++                || cell.start_col > block.end_col;
++            if apart {
++                continue;
++            }
++            grown.start_row = grown.start_row.min(cell.start_row);
++            grown.start_col = grown.start_col.min(cell.start_col);
++            grown.end_row = grown.end_row.max(cell.end_row).min(last_row);
++            grown.end_col = grown.end_col.max(cell.end_col).min(last_col);
++        }
++        if grown == block {
++            return block;
++        }
++        block = grown;
++    }
++}
++
++/// 블록 안의 셀 번호들 (줄·칸 순서).
++fn cells_in(table: &Table, block: NativeCellBlock) -> Vec<usize> {
++    table
++        .cells
++        .iter()
++        .enumerate()
++        .filter(|(_, cell)| {
++            (block.start_row..=block.end_row).contains(&cell.row)
++                && (block.start_col..=block.end_col).contains(&cell.col)
++        })
++        .map(|(index, _)| index)
++        .collect()
++}
++
++/// 커서가 든 표에서 `block` 이 덮는 셀 번호. 여러 셀의 글자·문단 모양을 바꿀 때 쓴다.
++pub(super) fn block_cells(
++    core: &DocumentCore,
++    position: &NativeTextPosition,
++    block: NativeCellBlock,
++) -> Result<Vec<usize>, NativeHostError> {
++    let (address, _) = table_of(position)?;
++    let table = table_at(core, address)?;
++    Ok(cells_in(table, grow_block(table, block)))
++}
++
++/// `caret` 이 가리키던 셀 안에 커서를 둔다. 그 자리를 쓸 수 없으면 셀의 처음, 다른 셀 순으로 찾는다.
++fn caret_in(
++    core: &DocumentCore,
++    address: TableAddress,
++    caret: CellCaret,
++    fallback: &NativeTextSelection,
++) -> Result<NativeTextSelection, NativeHostError> {
++    let table = table_at(core, address)?;
++    let at = |cell: usize, paragraph: u32, offset: u32| {
++        let position = NativeTextPosition {
++            section: address.section as u32,
++            paragraph: address.paragraph as u32,
++            scalar_offset: offset,
++            cell_path: vec![NativeCellPathEntry {
++                control: address.control as u32,
++                cell: cell as u32,
++                paragraph,
++            }],
++        };
++        NativeTextSelection {
++            anchor: position.clone(),
++            focus: position,
++        }
++    };
++    let row = caret.row.min(table.row_count.saturating_sub(1));
++    let col = caret.col.min(table.col_count.saturating_sub(1));
++    let own = table.cell_index_at(row, col);
++    let candidates = own
++        .map(|cell| at(cell, caret.paragraph, caret.offset))
++        .into_iter()
++        .chain(own.map(|cell| at(cell, 0, 0)))
++        .chain((0..table.cells.len()).map(|cell| at(cell, 0, 0)));
++    for candidate in candidates {
++        if NativeEditor::validate_selection(core, &candidate).is_ok() {
++            return Ok(candidate);
++        }
++    }
++    Ok(safe_caret(core, fallback))
++}
++
++/// 셀 속성 가운데 여러 셀에 함께 적용해도 되는 것만 받는다.
++fn cell_props(props: Value) -> Result<String, NativeHostError> {
++    const KEYS: [&str; 4] = ["verticalAlign", "fillType", "fillColor", "isHeader"];
++    match props {
++        Value::Object(map)
++            if !map.is_empty() && map.keys().all(|key| KEYS.contains(&key.as_str())) =>
++        {
++            Ok(Value::Object(map).to_string())
++        }
++        _ => Err(NativeHostError::InvalidArgument(
++            "unsupported cell properties".into(),
++        )),
++    }
++}
++
++/// 블록 안 셀마다 바꿀 테두리. 블록 가장자리와 안쪽 선을 가려 셀의 네 변으로 옮긴다.
++fn border_changes(
++    table: &Table,
++    block: NativeCellBlock,
++    edges: &[NativeCellEdge],
++    line: &NativeBorderLine,
++) -> Result<Vec<(usize, String)>, NativeHostError> {
++    if line.line_type > 17 || line.width > 15 {
++        return Err(NativeHostError::InvalidArgument(
++            "unknown border line".into(),
++        ));
++    }
++    let line = json!({"type": line.line_type, "width": line.width, "color": line.color});
++    let wants = |edge: NativeCellEdge| edges.contains(&edge);
++    let side = |at_edge: bool, outer: NativeCellEdge, inner: NativeCellEdge| {
++        wants(if at_edge { outer } else { inner })
++    };
++    let mut changes = Vec::new();
++    for index in cells_in(table, block) {
++        let cell = block_of(&table.cells[index]);
++        use NativeCellEdge::{Bottom, InsideHorizontal, InsideVertical, Left, Right, Top};
++        let sides = [
++            (
++                "borderLeft",
++                side(cell.start_col == block.start_col, Left, InsideVertical),
++            ),
++            (
++                "borderRight",
++                side(cell.end_col == block.end_col, Right, InsideVertical),
++            ),
++            (
++                "borderTop",
++                side(cell.start_row == block.start_row, Top, InsideHorizontal),
++            ),
++            (
++                "borderBottom",
++                side(cell.end_row == block.end_row, Bottom, InsideHorizontal),
++            ),
++        ];
++        let props: Map<String, Value> = sides
++            .into_iter()
++            .filter(|(_, wanted)| *wanted)
++            .map(|(key, _)| (key.to_owned(), line.clone()))
++            .collect();
++        if !props.is_empty() {
++            changes.push((index, Value::Object(props).to_string()));
++        }
++    }
++    if changes.is_empty() {
++        return Err(NativeHostError::InvalidArgument(
++            "no borders to change in the selected cells".into(),
++        ));
++    }
++    Ok(changes)
++}
++
++/// 커서가 든 바깥 표의 구조와 커서가 든 셀의 속성.
++pub(super) fn table_info(
++    core: &DocumentCore,
++    position: &NativeTextPosition,
++) -> Result<Value, NativeHostError> {
++    let (address, index) = table_of(position)?;
++    let table = table_at(core, address)?;
++    let cell = table.cells.get(index).ok_or_else(outside_table)?;
++    let props = core.get_cell_properties_by_cell_path_native(
++        address.section,
++        address.paragraph,
++        &[(address.control, index, 0)],
++        index,
++    )?;
++    let props: Value = serde_json::from_str(&props).unwrap_or(Value::Null);
++    let has_formula = cell
++        .paragraphs
++        .iter()
++        .flat_map(|paragraph| &paragraph.controls)
++        .any(|control| matches!(control, Control::Field(field) if field.field_type == FieldType::Formula));
++    Ok(json!({
++        "section": address.section,
++        "paragraph": address.paragraph,
++        "control": address.control,
++        "rowCount": table.row_count,
++        "colCount": table.col_count,
++        "columnWidths": table.get_column_widths(),
++        "hasRegularColumns": table.column_bounds().is_some(),
++        "cells": table.cells.iter().map(|cell| json!({
++            "row": cell.row,
++            "col": cell.col,
++            "rowSpan": cell.row_span.max(1),
++            "colSpan": cell.col_span.max(1),
++        })).collect::<Vec<_>>(),
++        "cell": index,
++        "verticalAlign": props.get("verticalAlign").cloned().unwrap_or(json!(0)),
++        "fillColor": if props.get("fillType").and_then(Value::as_str) == Some("solid") {
++            props.get("fillColor").cloned().unwrap_or(Value::Null)
++        } else {
++            Value::Null
++        },
++        "isHeader": cell.is_header,
++        "hasFormula": has_formula,
++    }))
++}
++
++/// 한 쪽에 놓인 표 조각의 셀 자리 (쪽 안 px). 엔진의 배치 결과 그대로다.
++pub(super) fn table_geometry(
++    core: &DocumentCore,
++    position: &NativeTextPosition,
++    page: u32,
++) -> Result<Value, NativeHostError> {
++    let (address, _) = table_of(position)?;
++    if page >= core.page_count() {
++        return Err(NativeHostError::InvalidArgument(
++            "page index out of range".into(),
++        ));
++    }
++    let raw = core.get_table_cell_bboxes_at_page_native(
++        address.section,
++        address.paragraph,
++        address.control,
++        page,
++    )?;
++    serde_json::from_str(&raw).map_err(|_| {
++        NativeHostError::Core(crate::error::HwpError::RenderError(
++            "core returned invalid table geometry".into(),
++        ))
++    })
++}
++
++/// 블록의 글을 줄·칸 순서로 돌려준다 (복사용). 병합 셀이 덮은 자리는 null 이다.
++pub(super) fn cell_texts(
++    core: &DocumentCore,
++    position: &NativeTextPosition,
++    block: NativeCellBlock,
++) -> Result<Value, NativeHostError> {
++    let (address, _) = table_of(position)?;
++    let table = table_at(core, address)?;
++    let block = grow_block(table, block);
++    let rows: Vec<Value> = (block.start_row..=block.end_row)
++        .map(|row| {
++            (block.start_col..=block.end_col)
++                .map(|col| {
++                    table
++                        .cell_at(row, col)
++                        .filter(|cell| (cell.row, cell.col) == (row, col))
++                        .map_or(Value::Null, |cell| {
++                            json!({
++                                "text": cell
++                                    .paragraphs
++                                    .iter()
++                                    .map(|paragraph| paragraph.text.as_str())
++                                    .collect::<Vec<_>>()
++                                    .join("\n"),
++                                "rowSpan": cell.row_span.max(1),
++                                "colSpan": cell.col_span.max(1),
++                            })
++                        })
++                })
++                .collect()
++        })
++        .collect();
++    Ok(Value::Array(rows))
++}
++
++fn check_size(rows: usize, cols: usize) -> Result<(), NativeHostError> {
++    if rows == 0 || cols == 0 {
++        return Err(NativeHostError::InvalidArgument(
++            "a table needs at least one row and one column".into(),
++        ));
++    }
++    if cols > 256 || rows > usize::from(u16::MAX) || rows.saturating_mul(cols) > MAX_CELLS {
++        return Err(NativeHostError::LimitExceeded(
++            "too many table cells".into(),
++        ));
++    }
++    Ok(())
++}
++
++fn check_insert_count(count: u16) -> Result<(), NativeHostError> {
++    if (1..=MAX_INSERT).contains(&count) {
++        Ok(())
++    } else {
++        Err(NativeHostError::InvalidArgument(
++            "insert between 1 and 100 rows or columns".into(),
++        ))
++    }
++}
++
++fn check_texts(texts: &[Vec<String>]) -> Result<(), NativeHostError> {
++    let has_control = texts
++        .iter()
++        .flatten()
++        .any(|text| text.chars().any(|ch| ch.is_control() && ch != '\n'));
++    if has_control {
++        return Err(NativeHostError::Unsupported(
++            "cell text cannot contain tabs or control characters".into(),
++        ));
++    }
++    Ok(())
++}
++
++fn outside_table() -> NativeHostError {
++    NativeHostError::InvalidArgument("the caret is not inside a table".into())
++}
 diff --git a/src/renderer/skia/text_replay/marks.rs b/src/renderer/skia/text_replay/marks.rs
 index 5d0dc95..aeceb5c 100644
 --- a/src/renderer/skia/text_replay/marks.rs

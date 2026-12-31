@@ -33,7 +33,11 @@ final class DocumentEditor {
     /// 문서 전체를 고치는 명령이 정말 끝났을 때 보여줄 안내. 실패하면 버린다.
     @ObservationIgnored private var noticeAfterEdit: String?
 
-    var hasSelection: Bool { selection.map { !$0.isCollapsed } ?? false }
+    /// 커서가 든 표: 셀 배치와 자리, 고른 셀 블록. 표 밖이거나 표 안의 표면 nil.
+    private(set) var table: TableState?
+
+    /// 글자나 셀 블록을 골랐는지 (복사·글자 모양을 쓸 수 있는지).
+    var hasSelection: Bool { table?.block != nil || (selection.map { !$0.isCollapsed } ?? false) }
 
     // MARK: 찾기 상태
 
@@ -103,6 +107,8 @@ final class DocumentEditor {
 
     @ObservationIgnored weak var canvas: PagesView?
     @ObservationIgnored weak var undoManager: UndoManager?
+    /// 복사·붙이기에 쓰는 클립보드. 시험에서만 다른 것으로 바꾼다.
+    @ObservationIgnored var pasteboard = NSPasteboard.general
 
     @ObservationIgnored private var editing: EditingSession?
     @ObservationIgnored private var pending: [EditIntent] = []
@@ -223,6 +229,19 @@ final class DocumentEditor {
         enqueue(.click(page: page, x: point.x, y: point.y, extend: extend))
     }
 
+    /// 커서를 옮기고 상태가 반영될 때까지 기다린다 (오른쪽 클릭 메뉴를 만들기 직전).
+    /// 앞선 편집이 아직 처리되는 중이면 순서를 지켜 뒤에 붙인다.
+    func clickAndWait(page: Int, at point: CGPoint) {
+        guard isReady, let editing, !isPumping, pending.isEmpty, !isComposing else {
+            click(page: page, at: point, extend: false)
+            return
+        }
+        let intent = EditIntent.click(page: page, x: point.x, y: point.y, extend: false)
+        if let snapshot = try? EngineThread.shared.sync({ try editing.perform(intent) }) {
+            apply(snapshot, for: intent)
+        }
+    }
+
     func drag(page: Int, to point: CGPoint) {
         enqueue(.drag(page: page, x: point.x, y: point.y))
     }
@@ -236,9 +255,12 @@ final class DocumentEditor {
 
     /// 붙이기: 서식(HTML)이 있으면 서식을 살려서, 없으면 글자만 붙인다.
     func paste() {
-        let pasteboard = NSPasteboard.general
         let plain = pasteboard.string(forType: .string) ?? ""
-        if let html = pasteboard.string(forType: .html), !html.isEmpty {
+        let html = pasteboard.string(forType: .html) ?? ""
+        let isNestedTable = selection?.focus.isInTable == true && table == nil
+        if !isNestedTable, let rows = TabularText.cells(plain: plain, html: html, isInTable: table != nil) {
+            enqueue(.pasteCells(rows))
+        } else if !html.isEmpty {
             enqueue(.pasteHtml(html: html, plain: plain))
         } else if !plain.isEmpty {
             enqueue(.paste(plain))
@@ -247,12 +269,12 @@ final class DocumentEditor {
 
     /// 서식 없이 붙이기 (⌥⇧⌘V): 글자만 붙인다.
     func pastePlain() {
-        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
+        guard let text = pasteboard.string(forType: .string), !text.isEmpty else { return }
         enqueue(.paste(text))
     }
 
     var canPaste: Bool {
-        NSPasteboard.general.availableType(from: [.string, .html]) != nil
+        pasteboard.availableType(from: [.string, .html]) != nil
     }
 
     // MARK: 모양 복사
@@ -331,9 +353,42 @@ final class DocumentEditor {
         enqueue(.deleteLayoutCodes(kinds.sorted()))
     }
 
-    // MARK: 표 칸 이동
+    // MARK: 표
 
-    /// Tab: 표 칸 안이면 다음 칸(⇧Tab 은 앞 칸)의 처음으로 간다. 표 밖에서는 탭 문자를 넣는다.
+    var isTablePickerPresented = false
+    var isSplitCellsPresented = false
+    /// 테두리 창에서 마지막으로 고른 선. 창을 닫았다 열어도 남는다.
+    var borderLine = TableBorderLine()
+    /// 표 안에 커서가 있을 때 옆에 뜨는 도구 막대.
+    var isTableToolbarVisible = ViewDefaults.tableToolbar {
+        didSet {
+            ViewDefaults.tableToolbar = isTableToolbarVisible
+            canvas?.tableToolbarNeedsLayout()
+            if !isTableToolbarVisible { show(notice: "표 메뉴에서 다시 켤 수 있어요", beep: false) }
+        }
+    }
+
+    func insertTable(rows: Int, cols: Int) {
+        enqueue(.table(.insert(rows: rows, cols: cols, texts: [])))
+        canvas?.focusDocument()
+    }
+
+    /// 표 명령을 실행한다. 대상은 고른 셀 블록, 없으면 커서가 든 셀이다.
+    func table(_ action: TableAction) {
+        enqueue(.table(action))
+        canvas?.focusDocument()
+    }
+
+    /// 셀 블록 (F5): 커서가 든 셀을 고르고, 한 번 더 누르면 표 전체를 고른다.
+    func extendCellBlock() { enqueue(.cellBlock(.extend)) }
+    func selectWholeTable() { enqueue(.cellBlock(.whole)) }
+
+    /// Esc: 고른 셀 블록을 푼다.
+    func cancelCellBlock() {
+        if table?.block != nil { enqueue(.cellBlock(.clear)) }
+    }
+
+    /// Tab: 표 안이면 다음 셀(⇧Tab 은 앞 셀)의 처음으로 간다. 표 밖에서는 탭 문자를 넣는다.
     func tabKey(forward: Bool) {
         guard let focus = selection?.focus, let leaf = focus.cellPath.last else {
             if forward { insertText("\t") }
@@ -341,7 +396,7 @@ final class DocumentEditor {
         }
         let cell = Int(leaf.cell) + (forward ? 1 : -1)
         guard cell >= 0 else {
-            show(notice: "첫 칸이에요")
+            show(notice: "첫 셀이에요")
             return
         }
         var target = focus
@@ -368,6 +423,10 @@ final class DocumentEditor {
     private func enqueue(_ intent: EditIntent) {
         guard isReady else { return }
         switch intent {
+        case .insert, .mark, .unmark: break
+        default: canvas?.finishComposition()
+        }
+        switch intent {
         case let .insert(text):
             // 확정된 글자가 오면 그 전의 조합 상태는 보낼 필요가 없다.
             while case .mark? = pending.last { pending.removeLast() }
@@ -384,6 +443,13 @@ final class DocumentEditor {
             }
         case .drag:
             if case .drag? = pending.last {
+                pending[pending.count - 1] = intent
+            } else {
+                pending.append(intent)
+            }
+        case .table(.fill):
+            // 색 고르기 창에서 끄는 동안 연달아 오는 색은 마지막 것만 쓴다.
+            if case .table(.fill)? = pending.last {
                 pending[pending.count - 1] = intent
             } else {
                 pending.append(intent)
@@ -421,6 +487,7 @@ final class DocumentEditor {
                 do {
                     let snapshot = try await EngineThread.shared.run { try editing.perform(intent) }
                     apply(snapshot, for: intent)
+                    if let message = snapshot.notice { show(notice: message, beep: false) }
                     if intent.isDocumentWide, let message = noticeAfterEdit {
                         noticeAfterEdit = nil
                         show(notice: message, beep: false)
@@ -468,6 +535,9 @@ final class DocumentEditor {
         if let format = snapshot.formatState {
             formatState = format
         }
+        if table != snapshot.table {
+            table = snapshot.table
+        }
 
         if let sizes = snapshot.pageSizes {
             pageSizes = sizes
@@ -487,7 +557,6 @@ final class DocumentEditor {
             registerUndo(actionName: intent.undoActionName, steps: snapshot.historyEntries)
         }
         if let content = snapshot.clipboard {
-            let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(content.plain, forType: .string)
             if let html = content.html, !html.isEmpty {
@@ -499,7 +568,7 @@ final class DocumentEditor {
 
     nonisolated private static func scrollsToCaret(_ intent: EditIntent) -> Bool {
         switch intent {
-        case .click, .drag, .copy: false
+        case .click, .drag, .copy, .cellBlock: false
         default: true
         }
     }
@@ -547,7 +616,7 @@ final class DocumentEditor {
     /// 글자 모양은 선택한 글자에만 적용된다. 커서만 있으면 안내를 띄운다.
     private func applyChar(_ change: CharFormatChange) {
         guard hasSelection else {
-            show(notice: "글자를 먼저 선택하세요")
+            show(notice: "글자를 먼저 고르세요")
             return
         }
         enqueue(.charFormat(change))
@@ -699,13 +768,23 @@ final class DocumentEditor {
     // MARK: - 저장·내보내기
 
     /// 저장 직전에 아직 보내지 않은 입력을 모두 반영하고 문서 바이트를 만든다.
+    ///
+    /// 자동 저장은 이 함수를 백그라운드 스레드에서 부르고, 그동안 메인 스레드는 멈춰서 기다린다(편집도 멈춘다).
+    /// 그래서 상태를 읽어도 겹치지 않지만, 여기서 화면을 고치면 앱이 꺼지고 메인 스레드를 기다리면 서로 멈춘다.
+    /// 화면 갱신은 저장이 끝나 메인 스레드가 풀린 뒤로 미룬다.
     func saveSnapshot(as format: DocumentFormat) throws -> Data {
         guard let editing else { throw EngineError.notReady }
         let queued = pending
         pending.removeAll()
+        var results: [(EditSnapshot, EditIntent)] = []
         for intent in queued {
             if let snapshot = try? EngineThread.shared.sync({ try editing.perform(intent) }) {
-                apply(snapshot, for: intent)
+                results.append((snapshot, intent))
+            }
+        }
+        if !results.isEmpty {
+            DispatchQueue.main.async { [self] in
+                for (snapshot, intent) in results { apply(snapshot, for: intent) }
             }
         }
         let prepared = try EngineThread.shared.sync { try editing.prepareSave(as: format) }

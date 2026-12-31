@@ -16,7 +16,7 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(minWidth: 600, minHeight: 500)
+        .frame(minWidth: 640, minHeight: 500)
         .task {
             AppState.shared.openWindow = openWindow
             document.openEditorIfNeeded(
@@ -63,6 +63,9 @@ private struct EditorScreen: View {
             .sheet(isPresented: Bindable(editor).isLayoutCodesPresented) {
                 LayoutCodesSheet(editor: editor)
             }
+            .sheet(isPresented: Bindable(editor).isSplitCellsPresented) {
+                SplitCellsSheet(editor: editor)
+            }
                 .focusedSceneValue(\.documentEditor, editor)
                 .toolbar {
                     ToolbarItem(placement: .status) {
@@ -71,6 +74,9 @@ private struct EditorScreen: View {
                                 .controlSize(.small)
                                 .help(editor.isExporting ? "PDF를 만드는 중" : "편집 내용을 반영하는 중")
                         }
+                    }
+                    ToolbarItem {
+                        InsertTableButton(editor: editor)
                     }
                     ToolbarItemGroup {
                         ZoomControl(editor: editor)

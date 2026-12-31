@@ -179,20 +179,51 @@ nonisolated final class RhwpSession: DocumentSession {
 
     // MARK: - 서식 (SsGi 패치: coreCommand / coreQuery)
 
-    func applyCharFormat(_ change: CharFormatChange, revision: UInt64) throws -> EditOutcome {
-        try edit([
-            "op": "coreCommand",
-            "command": ["command": "applyCharFormat", "props": change.rhwpProps],
-            "expectedRevision": revision,
-        ])
+    func applyCharFormat(_ change: CharFormatChange, block: CellBlock?, revision: UInt64) throws -> EditOutcome {
+        try coreCommand(["command": "applyCharFormat", "props": change.rhwpProps], block: block, revision: revision)
     }
 
-    func applyParaFormat(_ change: ParaFormatChange, revision: UInt64) throws -> EditOutcome {
-        try edit([
-            "op": "coreCommand",
-            "command": ["command": "applyParaFormat", "props": change.rhwpProps],
-            "expectedRevision": revision,
-        ])
+    func applyParaFormat(_ change: ParaFormatChange, block: CellBlock?, revision: UInt64) throws -> EditOutcome {
+        try coreCommand(["command": "applyParaFormat", "props": change.rhwpProps], block: block, revision: revision)
+    }
+
+    private func coreCommand(_ command: [String: Any], block: CellBlock?, revision: UInt64) throws -> EditOutcome {
+        var command = command
+        if let block { command["block"] = try JSON.object(block) }
+        return try edit(["op": "coreCommand", "command": command, "expectedRevision": revision])
+    }
+
+    func mergeLastEdits(revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "mergeLastEdits", "expectedRevision": revision])
+    }
+
+    // MARK: - 표 (SsGi 패치)
+
+    func table(_ action: TableAction, block: CellBlock?, revision: UInt64) throws -> EditOutcome {
+        try coreCommand(["command": "table", "action": action.json], block: block, revision: revision)
+    }
+
+    func tableInfo(at position: TextPosition) throws -> TableInfo {
+        struct Response: Decodable { var result: TableInfo }
+        return try request([
+            "op": "coreQuery", "query": ["query": "tableInfo", "position": try JSON.object(position)],
+        ]).decode(Response.self).result
+    }
+
+    func tableGeometry(at position: TextPosition, page: Int) throws -> [CellRect] {
+        struct Response: Decodable { var result: [CellRect] }
+        return try request([
+            "op": "coreQuery",
+            "query": ["query": "tableGeometry", "position": try JSON.object(position), "page": page],
+        ]).decode(Response.self).result
+    }
+
+    func cellTexts(at position: TextPosition, block: CellBlock) throws -> [[CellText?]] {
+        struct Response: Decodable { var result: [[CellText?]] }
+        return try request([
+            "op": "coreQuery",
+            "query": ["query": "cellTexts", "position": try JSON.object(position), "block": try JSON.object(block)],
+        ]).decode(Response.self).result
     }
 
     func formatState(at position: TextPosition) throws -> FormatState {
@@ -350,8 +381,27 @@ nonisolated enum RhwpError: LocalizedError {
             ("only table-cell paths", "글상자·머리말 안은 아직 고칠 수 없어요"),
             ("semantic-control", "표·그림·누름틀이 든 줄은 아직 고칠 수 없어요"),
             ("inline-object affinity", "그림·개체가 글자처럼 든 줄은 아직 고칠 수 없어요"),
-            ("one table cell", "표 안과 밖, 여러 칸에 걸쳐서는 고를 수 없어요"),
+            ("one table cell", "표 안과 밖에 걸쳐서는 고를 수 없어요"),
             ("nested table cells", "표 안의 표에서는 아직 모양을 바꿀 수 없어요"),
+            ("inside nested tables", "표 안의 표에서는 아직 줄·칸을 바꿀 수 없어요"),
+            ("table inside a table cell", "셀 안에는 아직 표를 넣을 수 없어요"),
+            ("not inside a table", "먼저 표 안을 누르세요"),
+            ("two or more cells", "합칠 셀을 두 개 넘게 끌어서 고르세요"),
+            ("too many table cells", "셀이 너무 많아요 (10,000개까지)"),
+            ("different borders per row", "줄마다 칸 경계가 다른 표는 칸 너비를 끌어서 바꿀 수 없어요"),
+            ("made only of merged cells", "합친 셀만 있는 줄은 높이를 바꿀 수 없어요"),
+            ("원본 테두리를 보존", "이 표는 테두리가 복잡해서 아직 셀을 합치거나 나눌 수 없어요"),
+            ("칸 경계가 달라", "줄마다 칸 경계가 달라서 너비를 같게 할 수 없어요"),
+            ("경계가 줄마다 달라", "합친 셀의 경계가 서로 어긋나서 크기를 같게 할 수 없어요"),
+            ("행 높이를 재지 못해", "이 표는 줄 높이를 잴 수 없어서 같게 할 수 없어요"),
+            ("no borders to change", "안쪽 선은 셀을 두 개 넘게 골라야 바꿀 수 있어요"),
+            ("테두리 조각", "이 표의 테두리는 아직 바꿀 수 없어요"),
+            ("between 1 and 100", "한 번에 100줄·100칸까지 추가할 수 있어요"),
+            ("손상된", "표 구조가 어긋나 있어서 이 명령을 쓸 수 없어요"),
+            ("결과 셀에 개체나 다른 필드", "그림이나 누름틀이 든 셀에는 계산식을 넣을 수 없어요"),
+            ("계산식 오류", "계산할 숫자가 없거나 계산식이 서로 물려 있어요"),
+            ("clipboard paragraph limit", "내용이 너무 길어요. 한 번에 10,000줄까지 붙일 수 있어요"),
+            ("clipboard payload exceeds", "내용이 너무 길어서 한 번에 복사하거나 붙일 수 없어요"),
             ("tabs", "탭 문자는 아직 넣을 수 없어요"),
             ("cross-section", "여러 구역에 걸쳐서는 고칠 수 없어요"),
         ]

@@ -20,6 +20,9 @@ struct AppCommands: Commands {
         CommandMenu("서식") {
             FormatMenuItems()
         }
+        CommandMenu("표") {
+            TableMenuItems()
+        }
         CommandGroup(replacing: .help) {
             Button("SsGi 사용법") {
                 AppState.shared.showOnboarding()
@@ -121,6 +124,50 @@ private struct FormatMenuItems: View {
             Button("양쪽 정렬") { editor?.setAlignment(.justify) }
             Button("배분 정렬") { editor?.setAlignment(.distribute) }
             Button("나눔 정렬") { editor?.setAlignment(.split) }
+        }
+        .disabled(editor?.isReady != true)
+    }
+}
+
+/// 표 메뉴. 커서가 표 안에 있을 때만 켜지는 명령이 많다.
+private struct TableMenuItems: View {
+    @FocusedValue(\.documentEditor) private var editor
+
+    var body: some View {
+        let commands = TableCommands(table: editor?.table)
+        Group {
+            Button("표 넣기…") { editor?.isTablePickerPresented = true }
+                .keyboardShortcut("t", modifiers: [.control, .command])
+            Divider()
+            TableCommandButtons(editor: editor, commands: commands.insertRows, hasShortcuts: true)
+            TableCommandButtons(editor: editor, commands: commands.insertColumns, hasShortcuts: true)
+            Divider()
+            TableCommandButtons(editor: editor, commands: [commands.deleteRows, commands.deleteColumns, commands.deleteTable])
+            Divider()
+            Button("셀 고르기") { editor?.extendCellBlock() }
+                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF5FunctionKey)!)), modifiers: [])
+                .disabled(editor?.table == nil)
+            Button("표 전체 고르기") { editor?.selectWholeTable() }
+                .disabled(editor?.table == nil)
+        }
+        .disabled(editor?.isReady != true)
+        Group {
+            TableCommandButtons(editor: editor, commands: [commands.merge], hasShortcuts: true)
+            Button("셀 나누기…") { editor?.isSplitCellsPresented = true }
+                .disabled(editor?.table == nil)
+            TableCommandButtons(editor: editor, commands: [commands.clear])
+            Divider()
+            TableCommandButtons(editor: editor, commands: [commands.equalizeHeights, commands.equalizeWidths])
+            Divider()
+            Menu("셀 배경") { TableCommandButtons(editor: editor, commands: commands.fills) }
+            Menu("셀 테두리") { TableCommandButtons(editor: editor, commands: commands.borders(editor?.borderLine ?? TableBorderLine())) }
+            Menu("셀 맞춤") { TableCommandButtons(editor: editor, commands: commands.alignments) }
+            Menu("계산식") { TableFormulaMenu(editor: editor) }
+            Divider()
+            Toggle("표 도구 막대", isOn: Binding(
+                get: { editor?.isTableToolbarVisible ?? true },
+                set: { editor?.isTableToolbarVisible = $0 }
+            ))
         }
         .disabled(editor?.isReady != true)
     }

@@ -38,6 +38,7 @@ enum ViewDefaults {
     private static let marksKey = "view.screenMarks"
     private static let rulerKey = "view.ruler"
     private static let gridKey = "view.grid"
+    private static let tableToolbarKey = "view.tableToolbar"
 
     static var marks: ScreenMarks {
         get {
@@ -55,5 +56,11 @@ enum ViewDefaults {
     static var grid: Bool {
         get { UserDefaults.standard.bool(forKey: gridKey) }
         set { UserDefaults.standard.set(newValue, forKey: gridKey) }
+    }
+
+    /// 처음에는 켜져 있다.
+    static var tableToolbar: Bool {
+        get { UserDefaults.standard.object(forKey: tableToolbarKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: tableToolbarKey) }
     }
 }

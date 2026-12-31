@@ -23,9 +23,10 @@ struct StatusBar: View {
                     .monospacedDigit()
             }
 
-            if editor.selection?.focus.isInTable == true {
-                Label("표 칸 안 · Tab 다음 칸, ⇧Tab 앞 칸", systemImage: "tablecells")
-                    .help("표 칸 안에서 글자를 고치고 있어요. Tab 으로 다음 칸, ⇧Tab 으로 앞 칸으로 가요.")
+            if let tableText {
+                Label(tableText, systemImage: "tablecells")
+                    .monospacedDigit()
+                    .help("Tab 으로 다음 셀, ⇧Tab 으로 앞 셀로 가요. 셀을 끌면 여러 셀을 고를 수 있고, 경계선을 끌면 크기가 바뀌어요.")
             }
 
             if editor.isPaintingFormat {
@@ -63,6 +64,17 @@ struct StatusBar: View {
         .padding(.horizontal, 12)
         .frame(height: 24)
         .background(.bar)
+    }
+
+    /// 커서가 든 셀의 자리, 또는 고른 셀 수.
+    private var tableText: String? {
+        guard editor.selection?.focus.isInTable == true else { return nil }
+        guard let table = editor.table else { return "표 안의 표" }
+        if let block = table.block {
+            return "셀 \(table.targetCellCount)개 선택 (\(block.rowCount)줄 × \(block.colCount)칸)"
+        }
+        let cell = table.info.caretCell
+        return "표 \(table.info.rowCount)×\(table.info.colCount) · \(cell.row + 1)줄 \(cell.col + 1)칸 · Tab 다음 셀"
     }
 
     /// 한 문단 안 선택이면 글자 수를 보여준다.

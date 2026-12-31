@@ -1,10 +1,13 @@
 import AppKit
+import SwiftUI
 
-/// 스크롤 영역과 가로·세로 눈금자를 함께 놓는 틀.
+/// 스크롤 영역과 가로·세로 눈금자, 표 옆 도구 막대를 함께 놓는 틀.
 final class CanvasContainerView: NSView {
     private let scrollView: NSScrollView
+    private let pages: PagesView
     private let horizontalRuler: RulerView
     private let verticalRuler: RulerView
+    private let tableToolbar: NSHostingView<TableToolbar>
 
     var showsRulers = false {
         didSet {
@@ -14,14 +17,18 @@ final class CanvasContainerView: NSView {
         }
     }
 
-    init(scrollView: NSScrollView, pages: PagesView) {
+    init(scrollView: NSScrollView, pages: PagesView, editor: DocumentEditor) {
         self.scrollView = scrollView
+        self.pages = pages
+        tableToolbar = NSHostingView(rootView: TableToolbar(editor: editor))
         horizontalRuler = RulerView(axis: .horizontal, pages: pages)
         verticalRuler = RulerView(axis: .vertical, pages: pages)
         super.init(frame: .zero)
         horizontalRuler.isHidden = true
         verticalRuler.isHidden = true
+        tableToolbar.isHidden = true
         addSubview(scrollView)
+        addSubview(tableToolbar)
         addSubview(horizontalRuler)
         addSubview(verticalRuler)
     }
@@ -40,6 +47,35 @@ final class CanvasContainerView: NSView {
         scrollView.frame = CGRect(x: inset, y: inset, width: max(bounds.width - inset, 0),
                                   height: max(bounds.height - inset, 0))
         rulersNeedDisplay()
+        layoutTableToolbar()
+    }
+
+    /// 도구 막대를 표 옆 여백에 붙인다. 오른쪽에 자리가 없으면 왼쪽, 둘 다 없으면 창 오른쪽 끝이다.
+    /// 표가 길면 화면에 보이는 부분을 따라온다.
+    func layoutTableToolbar() {
+        let viewport = scrollView.frame
+        guard let anchor = pages.tableToolbarAnchor() else {
+            tableToolbar.isHidden = true
+            return
+        }
+        let table = convert(anchor, from: pages)
+        guard table.intersects(viewport) else {
+            tableToolbar.isHidden = true
+            return
+        }
+        let size = tableToolbar.fittingSize
+        let right = table.maxX + 4
+        let left = table.minX - size.width - 4
+        let x = if right + size.width <= viewport.maxX {
+            right
+        } else if left >= viewport.minX {
+            left
+        } else {
+            viewport.maxX - size.width - 12
+        }
+        let y = min(max(table.minY - 6, viewport.minY), viewport.maxY - size.height)
+        tableToolbar.frame = CGRect(origin: CGPoint(x: x, y: max(y, viewport.minY)), size: size)
+        tableToolbar.isHidden = false
     }
 
     func rulersNeedDisplay() {

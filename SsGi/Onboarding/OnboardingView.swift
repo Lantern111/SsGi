@@ -163,11 +163,21 @@ private struct OnboardingPage {
             ]
         ),
         OnboardingPage(
-            symbol: "doc.richtext",
-            title: "읽고, HWPX로 저장해요",
-            message: "HWP 3.0·5.0과 HWPX 문서를 그대로 보여 줘요.\n파일 › 별도 저장…에서 HWPX나 HWP를 고를 수 있어요.",
+            symbol: "square.and.pencil",
+            title: "눌러서 바로 고쳐요",
+            message: "글을 누르면 그 자리에 커서가 놓여요.\n글꼴·정렬은 위쪽 도구 모음에서, 저장 형식은 별도 저장…에서 골라요.",
             tips: [
-                Tip(key: "⌘S", text: "저장"),
+                Tip(key: "⌘Z", text: "마음에 안 들면 되돌리기"),
+                Tip(key: "⌘F", text: "찾기 · 바꾸기는 ⌥⌘F"),
+            ]
+        ),
+        OnboardingPage(
+            symbol: "tablecells",
+            title: "표는 옆에 뜨는 도구로",
+            message: "표를 누르면 옆에 줄·칸·배경·테두리 도구가 나와요.\n셀은 끌어서 고르고, 선을 끌면 크기가 바뀌어요.",
+            tips: [
+                Tip(key: "⌃⌘T", text: "표 넣기"),
+                Tip(key: "Tab", text: "다음 셀로 · 마지막 셀에서는 줄이 늘어나요"),
             ]
         ),
         OnboardingPage(

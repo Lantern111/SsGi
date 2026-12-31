@@ -6,8 +6,9 @@ import UniformTypeIdentifiers
 ///
 /// 파일 읽기(`init(configuration:)`)는 백그라운드에서 불릴 수 있어서 원본 바이트만 들고 있고,
 /// 편집기(엔진 세션)는 화면이 뜬 뒤에 연다.
-/// SwiftUI는 `snapshot(contentType:)`를 메인 스레드에서 부르므로 `@preconcurrency`로 준수하고,
-/// 혹시 다른 스레드에서 불리면 런타임 검사에 걸리게 한다.
+/// SwiftUI는 자동 저장할 때 `snapshot(contentType:)`를 백그라운드 스레드에서 부르고, 그동안 메인 스레드는
+/// 편집을 멈춘 채 기다린다. 상태를 읽어도 겹치지 않으므로 `@preconcurrency`로 준수하되,
+/// 그 안에서는 화면을 건드리거나 메인 스레드를 기다리면 안 된다 (`DocumentEditor.saveSnapshot` 참고).
 @MainActor
 final class HWPDocument: @preconcurrency ReferenceFileDocument {
     typealias Snapshot = Data
@@ -21,20 +22,20 @@ final class HWPDocument: @preconcurrency ReferenceFileDocument {
 
     @Published private(set) var editor: DocumentEditor?
 
-    nonisolated init() {
-        sourceFormat = nil
-        sourceData = Data()
+    /// 데이터가 비어 있으면 새 문서다.
+    nonisolated init(data: Data = Data(), format: DocumentFormat? = nil) {
+        sourceFormat = format
+        sourceData = data
     }
 
-    nonisolated init(configuration: ReadConfiguration) throws {
+    nonisolated convenience init(configuration: ReadConfiguration) throws {
         guard let data = configuration.file.regularFileContents else {
             throw CocoaError(.fileReadCorruptFile)
         }
         guard let format = DocumentFormat.sniff(data) ?? DocumentFormat(contentType: configuration.contentType) else {
             throw EngineError.unrecognizedFile
         }
-        sourceFormat = format
-        sourceData = data
+        self.init(data: data, format: format)
     }
 
     /// 엔진 세션은 엔진 스레드에 있으니 그쪽에서 닫도록 맡긴다.

@@ -27,14 +27,29 @@ nonisolated enum EditIntent: Sendable {
     case applyStyle(char: CharFormatChange, para: ParaFormatChange)
     /// 조판 부호 지우기: 고른 갈래를 문서 전체에서 지운다.
     case deleteLayoutCodes([String])
-    /// Tab/⇧Tab: 표의 다음·앞 칸 처음으로 커서를 옮긴다.
+    /// Tab/⇧Tab: 표의 다음·앞 셀 처음으로 커서를 옮긴다. 마지막 셀에서 Tab 이면 줄을 추가한다.
     case moveToCell(TextPosition)
+    /// 표 만들기·편집. 셀 블록이 있으면 그 셀들에, 없으면 커서가 든 셀에 실행한다.
+    case table(TableAction)
+    /// 표 모양의 내용 붙이기: 표 안이면 지금 셀부터 채우고, 표 밖이면 새 표를 만든다.
+    case pasteCells([[String]])
+    /// 셀 블록을 시작하거나(F5) 끝낸다(Esc).
+    case cellBlock(CellBlockChange)
 
     /// 엔진이 기록한 편집이 앱의 실행 취소 목록에 들어가야 하는지.
     var isUndoable: Bool {
         switch self {
-        case .undo, .redo, .copy, .click, .drag, .select, .moveToCell: false
+        case .undo, .redo, .copy, .click, .drag, .select, .cellBlock: false
         default: true
+        }
+    }
+
+    /// 셀 블록을 두고 실행하는 의도인지. 나머지는 실행하기 전에 블록을 푼다.
+    var usesCellBlock: Bool {
+        switch self {
+        case .drag, .cellBlock, .table, .pasteCells, .command, .copy, .cut, .charFormat, .paraFormat, .applyStyle: true
+        case let .click(_, _, _, extend): extend
+        default: false
         }
     }
 
@@ -51,23 +66,36 @@ nonisolated enum EditIntent: Sendable {
         switch self {
         case .charFormat: "글자 모양"
         case .paraFormat: "문단 모양"
-        case .paste, .pasteHtml: "붙이기"
+        case .paste, .pasteHtml, .pasteCells: "붙이기"
         case .applyStyle: "모양 붙이기"
         case .cut: "오려 두기"
         case .replaceAll: "모두 바꾸기"
         case .deleteLayoutCodes: "조판 부호 지우기"
+        case .moveToCell: "줄 추가"
+        case let .table(action): action.name
         default: "입력"
         }
     }
 }
 
+nonisolated enum CellBlockChange: Sendable, Equatable {
+    /// 커서가 든 셀부터. 이미 블록이면 표 전체.
+    case extend
+    case whole
+    case clear
+}
+
 /// 사용자에게 안내만 하면 되는 편집 실패.
 nonisolated enum EditNotice: Error {
-    case lastCell
+    case notInTable
+    case nestedTable
+    case formulaNeedsEmptyCell
 
     var message: String {
         switch self {
-        case .lastCell: "마지막 칸이에요"
+        case .notInTable: "먼저 표 안을 누르세요"
+        case .nestedTable: "표 안의 표에서는 아직 셀을 고를 수 없어요"
+        case .formulaNeedsEmptyCell: "결과가 들어갈 마지막 셀은 비워 두고 함께 고르세요"
         }
     }
 }
@@ -91,6 +119,10 @@ nonisolated struct EditSnapshot: Sendable {
     var clipboard: ClipboardContent?
     /// 선택 시작(또는 커서) 위치의 서식.
     var formatState: FormatState?
+    /// 커서가 바깥 표 안에 있으면 그 표.
+    var table: TableState?
+    /// 끝난 뒤 보여줄 안내 (예: 줄을 추가했어요).
+    var notice: String?
 }
 
 /// 열린 문서 하나의 편집 상태. **엔진 스레드에서만** 만들고 쓴다.
@@ -107,6 +139,27 @@ nonisolated final class EditingSession: @unchecked Sendable {
     private var compositionID: UInt64?
     private var preferredX: Double?
     private var sequence = 0
+    /// 끌거나 F5 로 고른 셀 블록의 두 모서리. 커서는 `anchor` 셀에 있다.
+    private var cellBlock: (anchor: CellBlock, focus: CellBlock)?
+    /// 끄는 동안 표 구조를 매번 다시 읽지 않도록 리비전과 함께 들고 있는다.
+    private var cachedTable: (revision: UInt64, info: TableInfo)?
+    private var notice: String?
+
+    /// 이어서 친(또는 지운) 글자들. 낱말 단위로 실행 취소 한 번에 묶는다.
+    private struct TypingRun {
+        enum Kind { case typing, deleting }
+        var kind: Kind
+        /// 마지막 글자를 친 뒤의 커서. 여기서 이어지면 같은 묶음이다.
+        var end: TextSelection
+        var count: Int
+        /// 빈칸으로 끝났으면 다음 글자부터 새 묶음이다.
+        var isClosed: Bool
+    }
+    private static let longestRun = 40
+    private var typingRun: TypingRun?
+    /// 조합을 시작할 때 커서가 묶음의 끝에 있었는지.
+    private var isContinuingRun = false
+    private var markedText = ""
 
     init(engine: any DocumentEngine, data: Data) throws {
         self.engine = engine
@@ -164,23 +217,133 @@ nonisolated final class EditingSession: @unchecked Sendable {
             }
         }
 
+        /// 같은 표의 다른 셀까지 끌었으면 셀 블록으로 고른다. 글자 선택은 시작한 셀의 커서로 접는다.
+        func selectCells(from anchor: TextPosition, to position: TextPosition) throws -> Bool {
+            guard anchor.cellPath.count == 1, let info = try? tableInfo(at: anchor), info.holds(position),
+                  let from = anchor.cellPath.first.map({ Int($0.cell) }), info.cells.indices.contains(from),
+                  let to = position.cellPath.first.map({ Int($0.cell) }), info.cells.indices.contains(to)
+            else { return false }
+            if from == to, cellBlock == nil { return false }
+            if from == to {
+                // 시작한 셀로 돌아오면 다시 글자 선택.
+                cellBlock = nil
+                return false
+            }
+            cellBlock = (info.cells[from].block, info.cells[to].block)
+            if selection?.isCollapsed != true { try select(.caret(at: anchor)) }
+            return true
+        }
+
+        func continues(_ kind: TypingRun.Kind) -> Bool {
+            typingRun.map { $0.kind == kind && $0.end == selection } ?? false
+        }
+
+        /// 방금 한 입력을 앞 입력과 묶는다. 묶었으면 앱의 실행 취소 목록에는 새로 올리지 않는다.
+        func join(_ kind: TypingRun.Kind, count: Int, closes: Bool = false, isContinuing: Bool) throws {
+            guard historyEntries == 1, let selection else {
+                typingRun = nil
+                return
+            }
+            var total = count
+            if isContinuing, let run = typingRun, !run.isClosed, run.count + count <= Self.longestRun,
+               try session.mergeLastEdits(revision: revision).historyChanged
+            {
+                historyEntries = 0
+                total += run.count
+            }
+            typingRun = TypingRun(kind: kind, end: selection, count: total, isClosed: closes)
+        }
+
+        // 셀 블록은 블록에 쓰는 명령에서만 남는다. 다른 데를 누르거나 글자를 치면 풀린다.
+        if !intent.usesCellBlock { cellBlock = nil }
+        notice = nil
+        switch intent {
+        case .insert, .mark, .unmark, .command(.deleteBackward): break
+        default: typingRun = nil
+        }
+
         switch intent {
         case let .click(page, x, y, extend):
             let hit = try session.hitTest(page: page, x: x, y: y)
             try commitComposition()
             if extend, let current = selection {
-                try select(TextSelection(anchor: current.anchor, focus: hit.position))
+                if try !selectCells(from: current.anchor, to: hit.position) {
+                    try select(TextSelection(anchor: current.anchor, focus: hit.position))
+                }
             } else {
+                cellBlock = nil
                 try select(.caret(at: hit.position))
             }
             preferredX = nil
 
         case let .drag(page, x, y):
-            // 끄는 동안 그림 위나 다른 표 칸을 지나가면 그 자리는 건너뛴다 (선택은 한 칸 안에서만).
+            // 끄는 동안 그림 위나 표 바깥을 지나가면 그 자리는 건너뛴다 (글자 선택은 한 셀 안에서만).
             guard let hit = try? session.hitTest(page: page, x: x, y: y) else { break }
             let anchor = selection?.anchor ?? hit.position
+            if try selectCells(from: anchor, to: hit.position) { break }
             guard anchor.isInSameContainer(as: hit.position) else { break }
             try select(TextSelection(anchor: anchor, focus: hit.position))
+
+        case let .cellBlock(change):
+            try commitComposition()
+            guard let position = selection?.focus, let info = try? tableInfo(at: position) else {
+                if change == .clear { break }
+                throw selection?.focus.isInTable == true ? EditNotice.nestedTable : .notInTable
+            }
+            switch change {
+            case .clear:
+                cellBlock = nil
+            case .extend:
+                cellBlock = cellBlock == nil
+                    ? (info.caretCell.block, info.caretCell.block)
+                    : (info.whole, info.whole)
+            case .whole:
+                cellBlock = (info.whole, info.whole)
+            }
+            // 블록과 글자 선택이 겹쳐 보이지 않게 글자 선택은 커서로 접는다.
+            if cellBlock != nil, selection?.isCollapsed == false { try select(.caret(at: position)) }
+
+        case let .table(.formula(formula)):
+            try ensureEditing()
+            try commitComposition()
+            let targets = try formulaTargets(formula)
+            let committed = historyEntries
+            cellBlock = nil
+            preferredX = nil
+            do {
+                for target in targets {
+                    try select(.caret(at: target.position))
+                    apply(try session.table(.formulaText(target.expression), block: nil, revision: revision))
+                }
+            } catch {
+                // 여러 셀 가운데 하나라도 안 되면 앞서 넣은 것도 되돌린다.
+                for _ in committed..<historyEntries { apply(try session.undo(revision: revision)) }
+                throw error
+            }
+
+        case let .table(action):
+            try ensureEditing()
+            try commitComposition()
+            let block = try currentBlock()
+            apply(try session.table(action, block: block, revision: revision))
+            if !action.keepsBlock { cellBlock = nil }
+            preferredX = nil
+
+        case let .pasteCells(rows):
+            try ensureEditing()
+            try commitComposition()
+            if let selection, selection.focus.isInTable {
+                apply(try session.table(.fillCells(rows), block: try currentBlock(), revision: revision))
+            } else {
+                // 본문에서 글자를 골라 두었으면 그 자리를 대신한다.
+                if selection?.isCollapsed == false {
+                    apply(try session.replaceSelection(with: "", revision: revision))
+                }
+                let insertion = TableAction.insert(rows: rows.count, cols: rows.first?.count ?? 0, texts: rows)
+                apply(try session.table(insertion, block: nil, revision: revision))
+            }
+            cellBlock = nil
+            preferredX = nil
 
         case let .insert(text):
             try ensureEditing()
@@ -188,18 +351,22 @@ nonisolated final class EditingSession: @unchecked Sendable {
                 apply(try session.updateComposition(id: id, text: text, revision: revision))
                 apply(try session.commitComposition(id: id, revision: revision))
             } else {
+                isContinuingRun = continues(.typing)
                 apply(try session.replaceSelection(with: text, revision: revision))
             }
+            try join(.typing, count: text.count, closes: text.last?.isWhitespace ?? true, isContinuing: isContinuingRun)
             preferredX = nil
 
         case let .mark(text):
             try ensureEditing()
+            markedText = text
             if text.isEmpty {
                 if let id = compositionID {
                     apply(try session.cancelComposition(id: id, revision: revision))
                 }
             } else {
                 if compositionID == nil {
+                    isContinuingRun = continues(.typing)
                     apply(try session.beginComposition(revision: revision))
                 }
                 if let id = compositionID {
@@ -208,21 +375,37 @@ nonisolated final class EditingSession: @unchecked Sendable {
             }
 
         case .unmark:
+            guard compositionID != nil else { break }
             try commitComposition()
+            try join(.typing, count: markedText.count, isContinuing: isContinuingRun)
 
         case let .command(command):
             try ensureEditing()
             try commitComposition()
+            if try performOnCellBlock(command, apply: apply) { break }
+            let isContinuing = command == .deleteBackward && continues(.deleting)
+            let before = selection
             let result = try session.execute(
                 command, preferredX: command.isVertical ? preferredX : nil, revision: revision
             )
             apply(result.outcome)
             preferredX = command.isVertical ? result.preferredX : nil
+            if command == .deleteBackward { try join(.deleting, count: 1, isContinuing: isContinuing) }
+            // 셀 글자를 다 고른 채 한 번 더 모두 선택하면 표의 모든 셀을 고른다.
+            if command == .selectAll, before == selection, let focus = selection?.focus,
+               let info = try? tableInfo(at: focus)
+            {
+                try select(.caret(at: focus))
+                cellBlock = (info.whole, info.whole)
+            }
 
         case .undo:
             try ensureEditing()
             try commitComposition()
-            apply(try session.undo(revision: revision))
+            let outcome = try session.undo(revision: revision)
+            apply(outcome)
+            // 엔진은 최근 편집만 기억한다. 앱의 목록에 더 남아 있어도 여기까지다.
+            if !outcome.historyChanged { notice = "더 되돌릴 수 없어요" }
 
         case .redo:
             try ensureEditing()
@@ -235,10 +418,21 @@ nonisolated final class EditingSession: @unchecked Sendable {
             apply(try session.pasteText(Self.pastable(text), revision: revision))
 
         case .copy:
+            if let position = selection?.focus, let block = try currentBlock() {
+                clipboard = TabularText.clipboard(try session.cellTexts(at: position, block: block))
+                break
+            }
             guard isEditing, let selection, !selection.isCollapsed else { break }
             clipboard = try session.copySelection(revision: revision)
 
         case .cut:
+            if let position = selection?.focus, let block = try currentBlock() {
+                try ensureEditing()
+                try commitComposition()
+                clipboard = TabularText.clipboard(try session.cellTexts(at: position, block: block))
+                apply(try session.table(.clearCells, block: block, revision: revision))
+                break
+            }
             guard isEditing, let selection, !selection.isCollapsed else { break }
             try commitComposition()
             let result = try session.cutSelection(revision: revision)
@@ -248,12 +442,12 @@ nonisolated final class EditingSession: @unchecked Sendable {
         case let .charFormat(change):
             try ensureEditing()
             try commitComposition()
-            apply(try session.applyCharFormat(change, revision: revision))
+            apply(try session.applyCharFormat(change, block: try currentBlock(), revision: revision))
 
         case let .paraFormat(change):
             try ensureEditing()
             try commitComposition()
-            apply(try session.applyParaFormat(change, revision: revision))
+            apply(try session.applyParaFormat(change, block: try currentBlock(), revision: revision))
 
         case let .select(newSelection):
             try commitComposition()
@@ -270,7 +464,12 @@ nonisolated final class EditingSession: @unchecked Sendable {
             do {
                 try select(.caret(at: target))
             } catch let RhwpError.failed(_, message) where message.contains("outside the document") {
-                throw EditNotice.lastCell
+                // 마지막 셀 다음: 한글처럼 아래에 줄을 추가하고 그 줄 첫 셀로 간다.
+                guard target.cellPath.count == 1 else { break }
+                apply(try session.table(
+                    .insertRows(below: true, count: 1, enter: true), block: nil, revision: revision
+                ))
+                notice = "아래에 줄을 추가했어요"
             }
             preferredX = nil
 
@@ -291,19 +490,100 @@ nonisolated final class EditingSession: @unchecked Sendable {
         case let .applyStyle(char, para):
             try ensureEditing()
             try commitComposition()
-            if let selection, !selection.isCollapsed {
-                apply(try session.applyCharFormat(char, revision: revision))
+            let block = try currentBlock()
+            if let selection, block != nil || !selection.isCollapsed {
+                apply(try session.applyCharFormat(char, block: block, revision: revision))
             }
             if para != ParaFormatChange() {
-                apply(try session.applyParaFormat(para, revision: revision))
+                apply(try session.applyParaFormat(para, block: block, revision: revision))
             }
         }
 
         return try snapshot(documentChanged: documentChanged, historyEntries: historyEntries, clipboard: clipboard)
     }
 
+    // MARK: - 셀 블록
+
+    /// 지금 고른 셀 블록 (병합 셀까지 넓힌 것). 없으면 nil.
+    private func currentBlock() throws -> CellBlock? {
+        guard let cellBlock, let position = selection?.focus else { return nil }
+        return try tableInfo(at: position).block(from: cellBlock.anchor, to: cellBlock.focus)
+    }
+
+    /// 셀 블록이 있을 때의 키: ⇧화살표는 블록을 늘리고, 지우기는 셀을 비운다. 처리했으면 true.
+    private func performOnCellBlock(_ command: EditCommand, apply: (EditOutcome) -> Void) throws -> Bool {
+        guard let current = cellBlock, let position = selection?.focus else { return false }
+        let info = try tableInfo(at: position)
+        var focus = current.focus
+        switch command {
+        case .deleteBackward, .deleteForward:
+            apply(try session.table(.clearCells, block: try currentBlock(), revision: revision))
+            return true
+        case .moveLeft(extend: true): focus.startCol -= 1
+        case .moveRight(extend: true): focus.startCol = focus.endCol + 1
+        case .moveUp(extend: true): focus.startRow -= 1
+        case .moveDown(extend: true): focus.startRow = focus.endRow + 1
+        default:
+            cellBlock = nil
+            return false
+        }
+        // 옮긴 자리를 덮는 셀을 새 모서리로 삼는다. 표 끝이면 그대로 둔다.
+        if let cell = info.cells.first(where: { $0.block.contains(row: focus.startRow, col: focus.startCol) }) {
+            cellBlock = (current.anchor, cell.block)
+        }
+        return true
+    }
+
+    /// 계산식을 넣을 셀들. 여러 셀을 골랐으면 마지막 줄(칸)이고, 거기에 다른 내용이 있으면 덮어쓰지 않는다.
+    private func formulaTargets(_ formula: TableFormula) throws -> [(position: TextPosition, expression: String)] {
+        guard let position = selection?.focus else { throw EditNotice.notInTable }
+        let info = try tableInfo(at: position)
+        guard let block = try currentBlock(), block != info.caretCell.block else {
+            return [(position, formula.expression)]
+        }
+        var seen: Set<Int> = []
+        return try formula.placements(in: block).compactMap { place in
+            guard let index = info.cells.firstIndex(where: { $0.block.contains(row: place.row, col: place.col) }),
+                  seen.insert(index).inserted
+            else { return nil }
+            var target = position
+            target.cellPath[0] = CellPathEntry(control: info.control, cell: UInt32(index), paragraph: 0)
+            target.scalarOffset = 0
+            let text = try session.cellTexts(at: target, block: info.cells[index].block).first?.first??.text ?? ""
+            let canReplace = try text.allSatisfy(\.isWhitespace) || session.tableInfo(at: target).hasFormula
+            guard canReplace else {
+                throw EditNotice.formulaNeedsEmptyCell
+            }
+            return (target, place.expression)
+        }
+    }
+
+    private func tableInfo(at position: TextPosition) throws -> TableInfo {
+        if let cachedTable, cachedTable.revision == revision, cachedTable.info.holds(position) {
+            return cachedTable.info
+        }
+        let info = try session.tableInfo(at: position)
+        cachedTable = (revision, info)
+        return info
+    }
+
+    /// 화면에 보일 표 상태. 커서가 든 쪽의 셀 자리를 함께 읽고, 블록이 있으면 앞뒤 쪽까지 읽는다.
+    private func tableState(caretPage: Int?) -> TableState? {
+        guard let position = selection?.focus, position.cellPath.count == 1, let caretPage,
+              let info = try? session.tableInfo(at: position)
+        else {
+            cellBlock = nil
+            return nil
+        }
+        cachedTable = (revision, info)
+        let reach = cellBlock == nil ? 0 : 1
+        let pages = max(caretPage - reach, 0)...max(min(caretPage + reach, pageCount - 1), caretPage)
+        let rects = pages.flatMap { (try? session.tableGeometry(at: position, page: $0)) ?? [] }
+        return TableState(info: info, rects: rects, block: try? currentBlock())
+    }
+
     /// 아무 데도 누르지 않고 편집을 시작할 때(모두 바꾸기·조판 부호 지우기 등) 커서를 둘 수 있는 첫 자리에서 시작한다.
-    /// 첫 줄에 표나 그림이 글자처럼 들어 있으면 엔진이 그 줄을 거절하므로 다음 문단이나 표 첫 칸을 찾는다.
+    /// 첫 줄에 표나 그림이 글자처럼 들어 있으면 엔진이 그 줄을 거절하므로 다음 문단이나 표 첫 셀을 찾는다.
     private func beginAtFirstCaret() throws -> EditOutcome {
         var firstError: Error?
         for section in UInt32(0)... {
@@ -331,7 +611,8 @@ nonisolated final class EditingSession: @unchecked Sendable {
 
     /// 지금 상태를 다시 읽는다. 리비전이 어긋나는 오류가 난 뒤에 쓴다.
     func resync() throws -> EditSnapshot {
-        try snapshot(documentChanged: true, historyEntries: 0, clipboard: nil)
+        typingRun = nil
+        return try snapshot(documentChanged: true, historyEntries: 0, clipboard: nil)
     }
 
     private func snapshot(documentChanged: Bool, historyEntries: Int, clipboard: ClipboardContent?) throws
@@ -353,7 +634,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
             selection: selection, caret: caret, selectionRects: rects,
             isComposing: compositionID != nil, canUndo: info.canUndo, canRedo: info.canRedo,
             documentChanged: documentChanged, historyEntries: historyEntries, clipboard: clipboard,
-            formatState: format
+            formatState: format, table: tableState(caretPage: caret?.page), notice: notice
         )
     }
 
@@ -414,6 +695,8 @@ nonisolated final class EditingSession: @unchecked Sendable {
     // MARK: - 저장·내보내기
 
     func prepareSave(as format: DocumentFormat) throws -> PreparedSave {
+        // 저장한 뒤 친 글자는 새 묶음으로 올려야 문서가 다시 '수정됨'이 된다.
+        typingRun = nil
         if let id = compositionID {
             let outcome = try session.commitComposition(id: id, revision: revision)
             revision = outcome.revision

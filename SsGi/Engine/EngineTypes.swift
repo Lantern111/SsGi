@@ -19,12 +19,12 @@ nonisolated struct TextPosition: Codable, Hashable, Sendable {
 
     static let documentStart = TextPosition(section: 0, paragraph: 0, scalarOffset: 0, cellPath: [])
 
-    /// 이 위치가 든 문단의 번호: 본문이면 본문 문단, 표 칸 안이면 그 칸의 문단.
+    /// 이 위치가 든 문단의 번호: 본문이면 본문 문단, 표 셀 안이면 그 셀의 문단.
     var leafParagraph: UInt32 { cellPath.last?.paragraph ?? paragraph }
 
     var isInTable: Bool { !cellPath.isEmpty }
 
-    /// 같은 구역의 본문끼리, 또는 같은 표 칸 안끼리인지 (엔진은 이 안에서만 선택을 받는다).
+    /// 같은 구역의 본문끼리, 또는 같은 표 셀 안끼리인지 (엔진은 이 안에서만 선택을 받는다).
     func isInSameContainer(as other: TextPosition) -> Bool {
         guard section == other.section else { return false }
         switch (cellPath.last, other.cellPath.last) {
@@ -140,7 +140,7 @@ nonisolated struct ClipboardContent: Sendable {
     var html: String?
 }
 
-/// 찾기 결과 하나. 표 칸 안 결과는 `position.cellPath` 가 있다.
+/// 찾기 결과 하나. 표 셀 안 결과는 `position.cellPath` 가 있다.
 /// `inCell` 이면 커서를 둘 수 없는 곳(글상자·수식 등)이라 위치가 본문 기준이 아니다.
 nonisolated struct SearchMatch: Decodable, Sendable, Equatable {
     var position: TextPosition

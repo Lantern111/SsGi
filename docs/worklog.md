@@ -36,6 +36,32 @@
 
 눈금자·격자·부호 설정은 `UserDefaults` 에 저장되어 다음에 여는 문서에도 이어진다. 쪽 모양·배율은 창마다 따로다.
 
+## 표 만들기·편집 (브랜치 `feature/table`)
+
+용어는 한컴 한글을 따른다: 가로 한 줄은 **줄**, 세로 한 줄은 **칸**, 하나하나는 **셀**.
+
+| 기능 | 상태 | 메모 |
+|---|---|---|
+| 표 넣기 (⌃⌘T) | 완료 | 창 도구 막대의 표 단추 → 격자(`TableSizePicker`)에서 고르거나 줄·칸 수 입력. 본문에만 |
+| 셀 블록 | 완료 | `EditingSession.cellBlock`. 끌기·⇧클릭·⇧화살표·F5(셀→표 전체)·Esc. 합친 셀이 걸치면 넓어짐(엔진과 같은 규칙: `TableInfo.block`) |
+| 줄·칸 추가·지우기, 합치기·나누기, 같게 | 완료 | 표 메뉴·오른쪽 클릭·표 도구 막대가 `TableCommands` 목록 하나를 같이 쓴다 |
+| 배경·테두리·세로 맞춤 | 완료 | 바깥/안쪽/한쪽 선을 가려 셀마다 네 변으로 옮긴다 (`border_changes`) |
+| 크기 | 완료 | `TableBorderDrag`: 경계선 4pt 안을 잡아 끌기. 커서가 든 표에서만 |
+| 계산식 | 완료 | 블록이면 마지막 빈 셀에 범위 식(`=SUM(A1:A3)`), 셀 하나면 `=SUM(LEFT)`·`=SUM(ABOVE)`. 숫자가 있는 셀은 덮어쓰지 않음 |
+| 복사·붙이기 | 완료 | 블록은 탭 구분 글 + HTML 표로. HTML 표의 줄 수와 글의 줄 수가 같으면 표로 붙임 |
+| 표 도구 막대 | 완료 | `TableToolbar`. 표 오른쪽 여백(자리가 없으면 왼쪽)에 붙음. 표 메뉴에서 끌 수 있음 |
+| 표/셀 속성, 대각선·그러데이션, 셀 안의 표 | 할 일 | 엔진 함수는 있음 (`set_table_properties`, `set_cell_properties_native`, `create_table_in_cell_by_path_native`) |
+
+엔진 쪽은 `src/native_host/table_command.rs`(명령 `Table`, 조회 `TableInfo`·`TableGeometry`·`CellTexts`)에 모았다.
+
+같이 고친 것:
+- 실행 취소가 16번까지였고 한글은 한 글자가 한 번이었다 → 이어서 친 글자는 낱말 단위로 묶고(`mergeLastEdits`), 이웃한 단계가
+  스냅샷을 나눠 쓰게 해서 48번으로 늘림(아주 긴 문서는 메모리 때문에 16번까지 줄어듦). 더 없으면 안내.
+- 여러 문단·셀의 모양을 바꿀 때 문단마다 쪽 나누기를 하던 것 → 한 번만. 셀 691개 표의 배경 4.5초 → 1.2초.
+- 붙이기가 256문단까지였다 → 10,000문단. 1,500줄 0.2초.
+- 한글 조합 중에 다른 곳을 누르거나 메뉴를 쓰면 입력기의 조합이 남던 것 → 확정하고 입력기에도 알림(`PagesView.finishComposition`).
+- 창이 좁으면 서식 도구 모음 양쪽이 잘리던 것 → 정렬을 메뉴로 접음.
+
 ## 개발 메모
 
 - 엔진 호출은 모두 `EngineThread` → `EditingSession.perform(EditIntent)` 를 거친다. 새 편집은 `EditIntent` 케이스 + `DocumentSession` 메서드 + `RhwpSession` 구현 순서로 추가한다.
@@ -50,8 +76,13 @@
 - 시험 문서: `https://raw.githubusercontent.com/edwardkim/rhwp/v0.9.0/samples/` 의 `exam_kor.hwp`(편집 빠름), `form-01.hwp`, `SO-SUEOP.hwpx`(편집 느림).
 - 편집이 되는 범위: 의미 컨트롤이 없는 본문 문단과 표 칸 안 문단. 글상자·머리말·누름틀·인라인 개체가 든 문단은 엔진이 거부한다(앱은 이유를 안내).
 - rhwp 패치는 `patches/rhwp/0001-native-core-command.patch` 하나에 누적한다(엔진 명령 통로 + 찾기/바꾸기 + 표 칸 편집 + 조판 부호).
-  다시 만들 때: `git -C ThirdParty/rhwp add -N src/native_host/core_command.rs && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch && git -C ThirdParty/rhwp reset -q src/native_host/core_command.rs`
-- 엔진 시험 프로그램: `tools/engine-probes/run.sh cellprobe <문서> [찾을 글자]` (표 칸 편집), `clipprobe`(서식 유지 붙이기), `layoutprobe <문서> [갈래,…]`(조판 부호).
+  새 파일(`core_command.rs`, `table_command.rs`)은 `git add -N` 한 뒤에 뽑는다:
+  `git -C ThirdParty/rhwp add -N src/native_host/{core_command,table_command}.rs && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch && git -C ThirdParty/rhwp reset -q src/native_host/{core_command,table_command}.rs`
+- 엔진 시험 프로그램: `tools/engine-probes/run.sh cellprobe <문서> [찾을 글자]` (표 셀 안 편집), `clipprobe`(서식 유지 붙이기), `layoutprobe <문서> [갈래,…]`(조판 부호),
+  `tableprobe`(새 문서에서 표 기능 전부) · `tableprobe <문서> - 1 <n>`(문서의 n 번째 표에 명령마다 실행하고 되돌리기), `undoprobe [단계] [시드]`(무작위로 섞은 실행 취소).
+  큰 문서는 표마다 나눠 동시에 돌린다. 다른 라이브러리로 시험할 때는 `RHWP_NATIVE=<폴더>`.
+- 화면 시험 프로그램: `tools/ui-probe/run.sh <그림 폴더> [edit|clipboard|panels|문서…]`. 문서 창을 화면 밖에 띄워 실제 마우스·키 이벤트를 보내고
+  그림을 남긴다. 화면이 잠겨 있어도 되고 사용자의 클립보드·설정을 건드리지 않는다. `UIPROBE_DARK=1` 이면 어두운 모드.
   시험 문서는 `exam_kor.hwp`(표 칸 84개), `SO-SUEOP.hwpx` — rhwp v0.9.0 samples 에서 받는다.
 - 앱을 백그라운드로 자동 조작할 때: 문서 창이 여러 개면 메뉴 명령이 다른 창으로 간다. 시험 문서 창 하나만 남기고 한다.
 

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// 문서에서 오른쪽 클릭할 때 뜨는 메뉴. 자주 쓰는 편집·서식만 모았다.
 @MainActor
@@ -17,6 +18,7 @@ struct ContextMenuBuilder {
         menu.addItem(.separator())
         menu.addItem(action("모두 선택", key: "a") { editor.perform(.selectAll) })
         menu.addItem(.separator())
+        addTableItems(to: menu)
 
         let state = editor.formatState ?? FormatState()
         menu.addItem(toggle("진하게", key: "b", isOn: state.bold, enabled: hasSelection) { editor.toggleBold() })
@@ -52,6 +54,51 @@ struct ContextMenuBuilder {
         menu.addItem(.separator())
         menu.addItem(action("찾기…", key: "f") { editor.showFind() })
         return menu
+    }
+
+    /// 표 안에서 눌렀으면 줄·칸·셀 명령을 함께 보인다.
+    private func addTableItems(to menu: NSMenu) {
+        guard let table = editor.table else {
+            if editor.selection?.focus.isInTable != true {
+                menu.addItem(action("표 넣기…") { editor.isTablePickerPresented = true })
+                menu.addItem(.separator())
+            }
+            return
+        }
+        let commands = TableCommands(table: table)
+        for command in commands.insertRows + commands.insertColumns { menu.addItem(item(command)) }
+        menu.addItem(submenu("지우기", [[commands.deleteRows, commands.deleteColumns], [commands.deleteTable]]))
+        menu.addItem(.separator())
+        menu.addItem(item(commands.merge))
+        menu.addItem(action("셀 나누기…") { editor.isSplitCellsPresented = true })
+        menu.addItem(item(commands.clear))
+        menu.addItem(submenu("크기를 같게", [[commands.equalizeHeights, commands.equalizeWidths]]))
+        menu.addItem(submenu("셀 배경", [commands.fills]))
+        menu.addItem(submenu("셀 테두리", [commands.borders(editor.borderLine)]))
+        menu.addItem(submenu("셀 맞춤", [commands.alignments]))
+        menu.addItem(submenu("계산식", [commands.formulas]))
+        menu.addItem(.separator())
+    }
+
+    private func item(_ command: TableCommand) -> NSMenuItem {
+        let item = toggle(command.title, isOn: command.isOn, enabled: command.isEnabled) { editor.table(command.action) }
+        var image = NSImage(systemSymbolName: command.symbol, accessibilityDescription: nil)
+        if case let .fill(hex?) = command.action, let color = Color(hex: hex) {
+            image = image?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [NSColor(color)]))
+        }
+        item.image = image
+        return item
+    }
+
+    private func submenu(_ title: String, _ groups: [[TableCommand]]) -> NSMenuItem {
+        let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let menu = NSMenu()
+        for (index, group) in groups.enumerated() {
+            if index > 0 { menu.addItem(.separator()) }
+            for command in group { menu.addItem(item(command)) }
+        }
+        parent.submenu = menu
+        return parent
     }
 
     private func action(

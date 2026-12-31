@@ -8,6 +8,19 @@ struct FormatBar: View {
     private var state: FormatState { editor.formatState ?? FormatState() }
 
     var body: some View {
+        // 창이 좁으면 양쪽이 잘리므로 정렬을 메뉴 하나로 접고 글꼴 칸을 줄인다.
+        ViewThatFits(in: .horizontal) {
+            bar(isCompact: false)
+            bar(isCompact: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .controlSize(.small)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.bar)
+    }
+
+    private func bar(isCompact: Bool) -> some View {
         HStack(spacing: 8) {
             Toggle(isOn: Binding(get: { editor.isPaintingFormat }, set: { _ in editor.toggleFormatPainter() })) {
                 Label("서식 붓", systemImage: "paintbrush.pointed")
@@ -16,7 +29,7 @@ struct FormatBar: View {
             .toggleStyle(.button)
             .help("서식 붓: 지금 모양을 복사해서 다음에 드래그한 글자에 입혀요 (모양 복사 ⌥⌘C · 붙이기 ⌥⌘V)")
 
-            FontNameMenu(editor: editor, current: state.fontName)
+            FontNameMenu(editor: editor, current: state.fontName, width: isCompact ? 84 : 128)
             FontSizeField(editor: editor, current: state.fontSize)
 
             Divider().frame(height: 18)
@@ -36,24 +49,22 @@ struct FormatBar: View {
 
             Divider().frame(height: 18)
 
-            ControlGroup {
-                ForEach(ParagraphAlignment.allCases) { alignment in
-                    formatToggle(alignment.label, symbol: alignment.symbol,
-                                 isOn: state.alignment == alignment) {
-                        editor.setAlignment(alignment)
+            if isCompact {
+                AlignmentMenu(editor: editor, current: state.alignment)
+            } else {
+                ControlGroup {
+                    ForEach(ParagraphAlignment.allCases) { alignment in
+                        formatToggle(alignment.label, symbol: alignment.symbol,
+                                     isOn: state.alignment == alignment) {
+                            editor.setAlignment(alignment)
+                        }
                     }
                 }
+                .fixedSize()
             }
-            .fixedSize()
 
             LineSpacingMenu(editor: editor, current: state.lineSpacingPercent)
-
-            Spacer(minLength: 0)
         }
-        .controlSize(.small)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.bar)
     }
 
     private func formatToggle(
@@ -73,6 +84,7 @@ struct FormatBar: View {
 private struct FontNameMenu: View {
     let editor: DocumentEditor
     let current: String?
+    let width: CGFloat
 
     var body: some View {
         Menu {
@@ -89,7 +101,7 @@ private struct FontNameMenu: View {
         } label: {
             Text(current ?? "글꼴")
                 .lineLimit(1)
-                .frame(width: 128, alignment: .leading)
+                .frame(width: width, alignment: .leading)
         }
         .fixedSize()
         .help("글꼴")
@@ -204,7 +216,26 @@ private struct HighlightMenu: View {
     }
 }
 
-// MARK: - 줄 간격
+// MARK: - 문단
+
+/// 창이 좁을 때 정렬 단추 여섯 개를 대신하는 메뉴.
+private struct AlignmentMenu: View {
+    let editor: DocumentEditor
+    let current: ParagraphAlignment?
+
+    var body: some View {
+        Menu {
+            ForEach(ParagraphAlignment.allCases) { alignment in
+                Button { editor.setAlignment(alignment) } label: { Label(alignment.label, systemImage: alignment.symbol) }
+            }
+        } label: {
+            Label(current?.label ?? "문단 정렬", systemImage: current?.symbol ?? ParagraphAlignment.justify.symbol)
+                .labelStyle(.iconOnly)
+        }
+        .fixedSize()
+        .help("문단 정렬")
+    }
+}
 
 private struct LineSpacingMenu: View {
     let editor: DocumentEditor
