@@ -59,7 +59,12 @@ final class PagesView: NSView, NSTextInputClient {
 
     private var caretVisible = true
     private var blinkTimer: Timer?
+    /// 입력기가 보는 커서 둘레의 글. 편집이 끝날 때마다 편집기가 새로 넣어 준다.
+    var inputText = InputText()
+    /// 조합 중인 글자와 그 안의 커서. `markedStart` 는 `inputText` 안에서 조합을 시작한 자리다.
     private var markedText = ""
+    private var markedStart = 0
+    private var markedSelection = NSRange(location: 0, length: 0)
 
     init(editor: DocumentEditor) {
         self.editor = editor
@@ -557,7 +562,11 @@ final class PagesView: NSView, NSTextInputClient {
         guard pageFrames.contains(where: { $0.minY <= point.y && point.y <= $0.maxY }),
               let location = pageLocation(for: point)
         else { return }
-        editor.click(page: location.page, at: location.point, extend: event.modifierFlags.contains(.shift))
+        switch event.clickCount {
+        case 2: editor.select(.word, page: location.page, at: location.point)
+        case 3...: editor.select(.paragraph, page: location.page, at: location.point)
+        default: editor.click(page: location.page, at: location.point, extend: event.modifierFlags.contains(.shift))
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -623,44 +632,142 @@ final class PagesView: NSView, NSTextInputClient {
 
     // MARK: - 키보드
 
+    /// 지금 처리하는 키. 같은 명령이라도 ⇧ 를 눌렀는지에 따라 달라지는 키가 있다.
+    private var keyEvent: NSEvent?
+
     override func keyDown(with event: NSEvent) {
-        if event.specialKey == .f5 {
-            editor.extendCellBlock()
-            return
-        }
+        if performFunctionKey(event) { return }
+        keyEvent = event
+        defer { keyEvent = nil }
         if inputContext?.handleEvent(event) != true {
             interpretKeyEvents([event])
         }
     }
 
+    /// macOS 의 기본 동작이 화면만 옮기는 키들. 한글처럼 커서를 옮긴다.
+    private func performFunctionKey(_ event: NSEvent) -> Bool {
+        let extend = event.modifierFlags.contains(.shift)
+        let isWide = !event.modifierFlags.isDisjoint(with: [.command, .control])
+        switch event.specialKey {
+        case .f5: editor.extendCellBlock()
+        case .home: editor.perform(isWide ? .documentStart(extend: extend) : .lineStart(extend: extend))
+        case .end: editor.perform(isWide ? .documentEnd(extend: extend) : .lineEnd(extend: extend))
+        case .pageUp: moveByScreen(down: false, extend: extend)
+        case .pageDown: moveByScreen(down: true, extend: extend)
+        default: return false
+        }
+        return true
+    }
+
     override func doCommand(by selector: Selector) {
+        if let command = Self.commands[selector] {
+            editor.perform(command)
+            return
+        }
         switch selector {
-        case #selector(moveLeft(_:)), #selector(moveBackward(_:)): editor.perform(.moveLeft(extend: false))
-        case #selector(moveRight(_:)), #selector(moveForward(_:)): editor.perform(.moveRight(extend: false))
-        case #selector(moveUp(_:)): editor.perform(.moveUp(extend: false))
-        case #selector(moveDown(_:)): editor.perform(.moveDown(extend: false))
-        case #selector(moveLeftAndModifySelection(_:)): editor.perform(.moveLeft(extend: true))
-        case #selector(moveRightAndModifySelection(_:)): editor.perform(.moveRight(extend: true))
-        case #selector(moveUpAndModifySelection(_:)): editor.perform(.moveUp(extend: true))
-        case #selector(moveDownAndModifySelection(_:)): editor.perform(.moveDown(extend: true))
-        case #selector(moveToBeginningOfLine(_:)), #selector(moveToLeftEndOfLine(_:)):
-            editor.perform(.lineStart(extend: false))
-        case #selector(moveToEndOfLine(_:)), #selector(moveToRightEndOfLine(_:)):
-            editor.perform(.lineEnd(extend: false))
-        case #selector(moveToBeginningOfLineAndModifySelection(_:)),
-             #selector(moveToLeftEndOfLineAndModifySelection(_:)):
-            editor.perform(.lineStart(extend: true))
-        case #selector(moveToEndOfLineAndModifySelection(_:)),
-             #selector(moveToRightEndOfLineAndModifySelection(_:)):
-            editor.perform(.lineEnd(extend: true))
-        case #selector(deleteBackward(_:)): editor.perform(.deleteBackward)
-        case #selector(deleteForward(_:)): editor.perform(.deleteForward)
-        case #selector(insertNewline(_:)), #selector(insertLineBreak(_:)): editor.perform(.splitParagraph)
+        case #selector(moveParagraphBackwardAndModifySelection(_:)):
+            editor.perform(.moveLeft(extend: true))
+            editor.perform(.paragraphStart(extend: true))
+        case #selector(moveParagraphForwardAndModifySelection(_:)):
+            editor.perform(.moveRight(extend: true))
+            editor.perform(.paragraphEnd(extend: true))
+        case #selector(pageUp(_:)), #selector(scrollPageUp(_:)): moveByScreen(down: false, extend: false)
+        case #selector(pageDown(_:)), #selector(scrollPageDown(_:)): moveByScreen(down: true, extend: false)
+        case #selector(pageUpAndModifySelection(_:)): moveByScreen(down: false, extend: true)
+        case #selector(pageDownAndModifySelection(_:)): moveByScreen(down: true, extend: true)
+        case #selector(insertNewline(_:)):
+            // ⇧Return 은 문단을 나누지 않고 줄만 바꾼다.
+            if keyEvent?.modifierFlags.contains(.shift) == true {
+                editor.insertText("\n")
+            } else {
+                editor.perform(.splitParagraph)
+            }
+        case #selector(insertLineBreak(_:)): editor.insertText("\n")
         case #selector(insertTab(_:)): editor.tabKey(forward: true)
         case #selector(insertBacktab(_:)): editor.tabKey(forward: false)
+        // ⌥Tab: 표 안에서도 탭 문자를 넣는다.
+        case #selector(insertTabIgnoringFieldEditor(_:)): editor.insertText("\t")
         case #selector(cancelOperation(_:)): editor.cancelCellBlock()
+        case #selector(centerSelectionInVisibleArea(_:)): centerCaret()
         default: break
         }
+    }
+
+    /// 편집 명령 하나로 옮겨지는 macOS 의 표준 키 동작.
+    private static let commands: [Selector: EditCommand] = [
+        #selector(moveLeft(_:)): .moveLeft(extend: false),
+        #selector(moveBackward(_:)): .moveLeft(extend: false),
+        #selector(moveRight(_:)): .moveRight(extend: false),
+        #selector(moveForward(_:)): .moveRight(extend: false),
+        #selector(moveUp(_:)): .moveUp(extend: false),
+        #selector(moveDown(_:)): .moveDown(extend: false),
+        #selector(moveLeftAndModifySelection(_:)): .moveLeft(extend: true),
+        #selector(moveBackwardAndModifySelection(_:)): .moveLeft(extend: true),
+        #selector(moveRightAndModifySelection(_:)): .moveRight(extend: true),
+        #selector(moveForwardAndModifySelection(_:)): .moveRight(extend: true),
+        #selector(moveUpAndModifySelection(_:)): .moveUp(extend: true),
+        #selector(moveDownAndModifySelection(_:)): .moveDown(extend: true),
+        #selector(moveWordLeft(_:)): .wordLeft(extend: false),
+        #selector(moveWordBackward(_:)): .wordLeft(extend: false),
+        #selector(moveWordRight(_:)): .wordRight(extend: false),
+        #selector(moveWordForward(_:)): .wordRight(extend: false),
+        #selector(moveWordLeftAndModifySelection(_:)): .wordLeft(extend: true),
+        #selector(moveWordBackwardAndModifySelection(_:)): .wordLeft(extend: true),
+        #selector(moveWordRightAndModifySelection(_:)): .wordRight(extend: true),
+        #selector(moveWordForwardAndModifySelection(_:)): .wordRight(extend: true),
+        #selector(moveToBeginningOfLine(_:)): .lineStart(extend: false),
+        #selector(moveToLeftEndOfLine(_:)): .lineStart(extend: false),
+        #selector(moveToEndOfLine(_:)): .lineEnd(extend: false),
+        #selector(moveToRightEndOfLine(_:)): .lineEnd(extend: false),
+        #selector(moveToBeginningOfLineAndModifySelection(_:)): .lineStart(extend: true),
+        #selector(moveToLeftEndOfLineAndModifySelection(_:)): .lineStart(extend: true),
+        #selector(moveToEndOfLineAndModifySelection(_:)): .lineEnd(extend: true),
+        #selector(moveToRightEndOfLineAndModifySelection(_:)): .lineEnd(extend: true),
+        #selector(moveToBeginningOfParagraph(_:)): .paragraphStart(extend: false),
+        #selector(moveToEndOfParagraph(_:)): .paragraphEnd(extend: false),
+        #selector(moveToBeginningOfParagraphAndModifySelection(_:)): .paragraphStart(extend: true),
+        #selector(moveToEndOfParagraphAndModifySelection(_:)): .paragraphEnd(extend: true),
+        #selector(moveToBeginningOfDocument(_:)): .documentStart(extend: false),
+        #selector(scrollToBeginningOfDocument(_:)): .documentStart(extend: false),
+        #selector(moveToEndOfDocument(_:)): .documentEnd(extend: false),
+        #selector(scrollToEndOfDocument(_:)): .documentEnd(extend: false),
+        #selector(moveToBeginningOfDocumentAndModifySelection(_:)): .documentStart(extend: true),
+        #selector(moveToEndOfDocumentAndModifySelection(_:)): .documentEnd(extend: true),
+        #selector(deleteBackward(_:)): .deleteBackward,
+        #selector(deleteBackwardByDecomposingPreviousCharacter(_:)): .deleteBackward,
+        #selector(deleteForward(_:)): .deleteForward,
+        #selector(deleteWordBackward(_:)): .deleteWordBackward,
+        #selector(deleteWordForward(_:)): .deleteWordForward,
+        #selector(deleteToBeginningOfLine(_:)): .deleteToLineStart,
+        #selector(deleteToBeginningOfParagraph(_:)): .deleteToLineStart,
+        #selector(deleteToEndOfLine(_:)): .deleteToLineEnd,
+        #selector(deleteToEndOfParagraph(_:)): .deleteToParagraphEnd,
+        #selector(insertNewlineIgnoringFieldEditor(_:)): .splitParagraph,
+        #selector(insertParagraphSeparator(_:)): .splitParagraph,
+    ]
+
+    /// 커서를 화면 하나만큼 위아래로 옮기고 화면도 함께 넘긴다.
+    private func moveByScreen(down: Bool, extend: Bool) {
+        let visible = visibleRect
+        let distance = visible.height * (down ? 0.9 : -0.9)
+        let caret = caretRectInView() ?? CGRect(x: visible.midX, y: visible.midY, width: 1, height: 0)
+        scroll(NSPoint(x: visible.minX, y: min(max(visible.minY + distance, 0), max(bounds.height - visible.height, 0))))
+        guard let location = pageLocation(for: CGPoint(x: caret.midX, y: caret.midY + distance)) else { return }
+        // 여백이나 쪽 사이에 걸리면 가장 가까운 본문 줄로 간다. 머리말·꼬리말은 아직 커서를 둘 수 없다.
+        var point = location.point
+        let height = pageFrames[location.page].height
+        let metrics = editor.pageMetrics(location.page)
+        let top = (metrics?.bodyTop ?? height * 0.12) + 4
+        let bottom = (metrics?.bodyBottom ?? height * 0.88) - 4
+        point.y = min(max(point.y, top), max(bottom, top))
+        editor.click(page: location.page, at: point, extend: extend)
+    }
+
+    private func centerCaret() {
+        guard let caret = caretRectInView() else { return }
+        let visible = visibleRect
+        let y = min(max(caret.midY - visible.height / 2, 0), max(bounds.height - visible.height, 0))
+        scroll(NSPoint(x: visible.minX, y: y))
     }
 
     @objc func copy(_ sender: Any?) { editor.copy() }
@@ -673,14 +780,26 @@ final class PagesView: NSView, NSTextInputClient {
 
     func insertText(_ string: Any, replacementRange: NSRange) {
         let text = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        let isComposing = hasMarkedText()
         markedText = ""
         guard !text.isEmpty else { return }
+        // 조합한 글자나 지금 선택이 아닌 곳을 바꾸라면(한자 변환, 악센트 고르기) 그 글자를 바꾼다.
+        if !isComposing, replacementRange != inputText.selection,
+           let target = inputText.documentSelection(replacementRange)
+        {
+            inputText.replace(replacementRange, with: text)
+            editor.replaceText(in: target, with: text)
+            return
+        }
+        inputText.replace(inputText.selection, with: text)
         editor.insertText(text)
     }
 
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         let text = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        if !hasMarkedText() { markedStart = inputText.selection.location }
         markedText = text
+        markedSelection = selectedRange
         editor.setMarkedText(text)
     }
 
@@ -698,12 +817,13 @@ final class PagesView: NSView, NSTextInputClient {
     }
 
     func selectedRange() -> NSRange {
-        NSRange(location: (markedText as NSString).length, length: 0)
+        guard hasMarkedText() else { return inputText.selection }
+        return NSRange(location: markedStart + markedSelection.location, length: markedSelection.length)
     }
 
     func markedRange() -> NSRange {
-        markedText.isEmpty ? NSRange(location: NSNotFound, length: 0)
-            : NSRange(location: 0, length: (markedText as NSString).length)
+        hasMarkedText() ? NSRange(location: markedStart, length: (markedText as NSString).length)
+            : NSRange(location: NSNotFound, length: 0)
     }
 
     func hasMarkedText() -> Bool {
@@ -711,7 +831,9 @@ final class PagesView: NSView, NSTextInputClient {
     }
 
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
-        nil
+        guard let (text, range) = inputText.substring(range) else { return nil }
+        actualRange?.pointee = range
+        return NSAttributedString(string: text)
     }
 
     func validAttributesForMarkedText() -> [NSAttributedString.Key] {

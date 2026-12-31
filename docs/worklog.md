@@ -62,11 +62,25 @@
 - 한글 조합 중에 다른 곳을 누르거나 메뉴를 쓰면 입력기의 조합이 남던 것 → 확정하고 입력기에도 알림(`PagesView.finishComposition`).
 - 창이 좁으면 서식 도구 모음 양쪽이 잘리던 것 → 정렬을 메뉴로 접음.
 
+## 편집 버그 고치기 (브랜치 `fix/editing-bugs`)
+
+- [x] 탭 문자 넣기·붙이기, ⇧Return 강제 줄바꿈
+- [x] 그림·수식·각주·누름틀이 든 문단 편집. 커서 오프셋을 "칸"(글자 하나 + 글자처럼 흐르는 개체 하나)으로 통일했다 (`slots.rs`)
+- [x] 개체가 든 자리를 지우면 먼저 고르고, 한 번 더 눌러야 지움. 떠 있는 표·그림은 글만 지울 때 남김
+- [x] 누름틀: 끝에서 이어 치면 안쪽, → 로 나오면 바깥, 빈 누름틀은 ⌫ 로 지움
+- [x] 앱 안에서 복사하면 개체와 서식까지 그대로 붙음 (다른 창에도). 엔진이 복사본을 들고 클립보드에는 번호만 적는다
+- [x] Home·End 는 보이는 줄 기준, 낱말·문단·문서·화면 단위 이동, ⌥⌫·⌘⌫·⌃K, 두 번·세 번 누르기
+- [x] 표 첫 줄·마지막 줄에서 ↑↓ 로 표 밖으로 나가기, → 로 다음 구역으로 넘어가기
+- [x] 입력기에 커서 둘레의 글 알려 주기 (한자 변환, 길게 눌러 악센트 고르기)
+- 문서 26개에 무작위 편집을 돌려(`editprobe`) 글·저장본·되돌리기를 견줬고 모두 맞았다. 한자 변환과 실제 한글 입력기는 직접 못 해 봤다.
+- 남은 것 (`moveprobe`): 좁은 칸에서 엔진이 줄을 다시 나눈 셀은 End 가 다른 줄로 감, 수식 오른쪽 끝을 누르면 가끔 수식 앞으로 감,
+  큰 표(셀 691개)의 글자 모양 바꾸기 3초.
+
 ## 다음 후보
 
 1. 글자 모양·문단 모양 창 (자간·장평, 들여쓰기·문단 간격, 밑줄 종류 등), 커서 위치 서식
 2. 표/셀 속성 (안 여백, 제목 줄 반복, 글자처럼 취급), 셀 안의 표
-3. 두 번 눌러 낱말 고르기, 세 번 눌러 문단 고르기 (`PagesView.mouseDown` 이 `clickCount` 를 아직 안 봄)
+3. 글상자·머리말·각주 안의 글 편집, 그림 붙이기
 
 ## 개발 메모
 
@@ -80,14 +94,15 @@
   `find ThirdParty SsGi -type f -flags +dataless -print0 | xargs -0 -P 24 -n 4 cat > /dev/null`
 - 따로 받지 않아도 되는 시험 문서: `ThirdParty/rhwp/samples/hwpx/aift.hwpx`(74쪽, 표 많음), `ThirdParty/rhwp/template/111111.hwp`.
 - 시험 문서: `https://raw.githubusercontent.com/edwardkim/rhwp/v0.9.0/samples/` 의 `exam_kor.hwp`(편집 빠름), `form-01.hwp`, `SO-SUEOP.hwpx`(편집 느림).
-- 편집이 되는 범위: 의미 컨트롤이 없는 본문 문단과 표 칸 안 문단. 글상자·머리말·누름틀·인라인 개체가 든 문단은 엔진이 거부한다(앱은 이유를 안내).
+- 편집이 되는 범위: 본문 문단과 표 칸 안 문단. 글상자·머리말·각주 안은 아직 커서를 둘 수 없다.
+- 지금 `ThirdParty/RhwpNative` 는 시험용(release-test) 엔진이다. 배포하기 전에 `./scripts/build-rhwp.sh` 로 다시 만든다.
 - rhwp 패치는 `patches/rhwp/0001-native-core-command.patch` 하나에 누적한다(엔진 명령 통로 + 찾기/바꾸기 + 표 칸 편집 + 조판 부호).
-  새 파일(`core_command.rs`, `table_command.rs`)은 `git add -N` 한 뒤에 뽑는다:
-  `git -C ThirdParty/rhwp add -N src/native_host/{core_command,table_command}.rs && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch && git -C ThirdParty/rhwp reset -q src/native_host/{core_command,table_command}.rs`
+  새 파일(`core_command.rs`, `table_command.rs`, `slots.rs`)은 `git add -N` 한 뒤에 뽑는다:
+  `git -C ThirdParty/rhwp add -N src/native_host/{core_command,table_command,slots}.rs && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch && git -C ThirdParty/rhwp reset -q src/native_host/{core_command,table_command,slots}.rs`
 - 엔진 시험 프로그램: `tools/engine-probes/run.sh cellprobe <문서> [찾을 글자]` (표 셀 안 편집), `clipprobe`(서식 유지 붙이기), `layoutprobe <문서> [갈래,…]`(조판 부호),
   `tableprobe`(새 문서에서 표 기능 전부) · `tableprobe <문서> - 1 <n>`(문서의 n 번째 표에 명령마다 실행하고 되돌리기), `undoprobe [단계] [시드]`(무작위로 섞은 실행 취소).
   큰 문서는 표마다 나눠 동시에 돌린다. 다른 라이브러리로 시험할 때는 `RHWP_NATIVE=<폴더>`.
-- 화면 시험 프로그램: `tools/ui-probe/run.sh <그림 폴더> [edit|clipboard|panels|문서…]`. 문서 창을 화면 밖에 띄워 실제 마우스·키 이벤트를 보내고
+- 화면 시험 프로그램: `tools/ui-probe/run.sh <그림 폴더> [edit|keys|clipboard|saving|panels|문서…]`. 문서 창을 화면 밖에 띄워 실제 마우스·키 이벤트를 보내고
   그림을 남긴다. 화면이 잠겨 있어도 되고 사용자의 클립보드·설정을 건드리지 않는다. `UIPROBE_DARK=1` 이면 어두운 모드.
   시험 문서는 `exam_kor.hwp`(표 칸 84개), `SO-SUEOP.hwpx` — rhwp v0.9.0 samples 에서 받는다.
 - 앱을 백그라운드로 자동 조작할 때: 문서 창이 여러 개면 메뉴 명령이 다른 창으로 간다. 시험 문서 창 하나만 남기고 한다.

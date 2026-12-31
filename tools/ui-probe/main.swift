@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-// 앱의 문서 창을 화면 밖에 띄우고 실제 마우스·키 이벤트를 보내 표 편집을 확인한다.
-// 사용법: uiprobe <그림 폴더> <edit | clipboard | saving | panels | 문서 경로> (run.sh 가 갈래마다 따로 띄워 동시에 돌린다)
+// 앱의 문서 창을 화면 밖에 띄우고 실제 마우스·키 이벤트를 보내 편집을 확인한다.
+// 사용법: uiprobe <그림 폴더> <edit | keys | clipboard | saving | panels | 문서 경로> (run.sh 가 갈래마다 따로 띄워 동시에 돌린다)
 
 setvbuf(stdout, nil, _IONBF, 0)
 let pictures = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -92,10 +92,12 @@ final class Stage {
 
     // MARK: 입력
 
-    private func event(_ type: NSEvent.EventType, _ location: CGPoint, _ modifiers: NSEvent.ModifierFlags) -> NSEvent {
+    private func event(_ type: NSEvent.EventType, _ location: CGPoint, _ modifiers: NSEvent.ModifierFlags,
+                       count: Int = 1) -> NSEvent
+    {
         NSEvent.mouseEvent(with: type, location: location, modifierFlags: modifiers,
                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                           context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+                           context: nil, eventNumber: 0, clickCount: count, pressure: 1)!
     }
 
     /// 입력 하나를 보내고 반영을 기다린다. 그동안의 편집은 실행 취소 한 번에 묶인다.
@@ -125,6 +127,42 @@ final class Stage {
 
     func click(_ point: CGPoint, modifiers: NSEvent.ModifierFlags = []) async {
         await drag([point], modifiers: modifiers)
+    }
+
+    /// 연달아 `count` 번 누른다. `end` 를 주면 마지막에 누른 채로 거기까지 끈다.
+    func click(_ point: CGPoint, count: Int, draggingTo end: CGPoint? = nil) async {
+        let location = pages.convert(point, to: nil)
+        await step {
+            for number in 1...count {
+                window.sendEvent(event(.leftMouseDown, location, [], count: number))
+                if number == count, let end {
+                    await settle()
+                    window.sendEvent(event(.leftMouseDragged, pages.convert(end, to: nil), [], count: number))
+                }
+                window.sendEvent(event(.leftMouseUp, pages.convert(end ?? point, to: nil), [], count: number))
+            }
+        }
+    }
+
+    /// 입력기를 거치지 않는 키 (Home, End, Page Up·Down).
+    func press(_ key: NSEvent.SpecialKey, _ modifiers: NSEvent.ModifierFlags = []) async {
+        let characters = String(Character(key.unicodeScalar))
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers.union(.function), timestamp: 0,
+                                     windowNumber: window.windowNumber, context: nil, characters: characters,
+                                     charactersIgnoringModifiers: characters, isARepeat: false, keyCode: 0)!
+        await step { pages.keyDown(with: event) }
+    }
+
+    /// 지금 고른 글 (시험용 클립보드로 복사해서 읽는다).
+    func selectedText() async -> String {
+        editor.pasteboard.clearContents()
+        await run { editor.copy() }
+        return editor.pasteboard.string(forType: .string) ?? ""
+    }
+
+    func wholeText() async -> String {
+        await run { editor.perform(.selectAll) }
+        return await selectedText()
     }
 
     func type(_ text: String) async {
@@ -323,6 +361,160 @@ func tableEditing() async {
     stage.window.setContentSize(CGSize(width: 640, height: 560))
     await stage.settle()
     await stage.picture("06-좁은 창")
+    stage.close()
+}
+
+/// 키보드로 옮기고 지우기, 두 번·세 번 누르기, 입력기가 이미 넣은 글자를 바꾸기.
+func keys() async {
+    func offset(_ stage: Stage) -> Int { Int(stage.editor.selection!.focus.scalarOffset) }
+    func paragraph(_ stage: Stage) -> Int { Int(stage.editor.selection!.focus.leafParagraph) }
+
+    print("— 줄과 낱말")
+    let stage = await Stage()
+    let editor = stage.editor
+    await stage.click(stage.point(200, 160, page: 0))
+    let sentence = "가나다 라마바 사아자, 차카타 파하. "
+    await stage.type(String(repeating: sentence, count: 6))
+    let top = editor.caret!
+    await stage.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    let first = editor.caret!
+    check("⌘↑ 문서 처음으로", offset(stage) == 0 && first.y < top.y)
+    await stage.press(.end)
+    let end = editor.caret!
+    let wrap = offset(stage)
+    check("End: 같은 줄의 끝", end.y == first.y && end.x > 600 && wrap > 20 && wrap < sentence.count * 6, "\(end) 칸\(wrap)")
+    await stage.type("◇")
+    check("  그 자리에 글자가 들어감", offset(stage) == wrap + 1)
+    await stage.undoEdit()
+    await stage.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    await stage.press(.end)
+    await stage.key(#selector(NSResponder.moveDown(_:)))
+    check("  ↓ 는 바로 아랫줄로", editor.caret!.y > first.y && editor.caret!.y - first.y < 40, "\(first.y) → \(editor.caret!.y)")
+    await stage.press(.home)
+    check("Home: 둘째 줄의 처음", offset(stage) == wrap && editor.caret!.x == first.x, "칸\(offset(stage)) \(editor.caret!.x)")
+    await stage.press(.end, .shift)
+    let selected = await stage.selectedText()
+    check("⇧End: 줄 끝까지 고르기", selected.count > 20 && selected.count < wrap * 2, selected)
+    await stage.key(#selector(NSResponder.moveToEndOfDocument(_:)))
+    check("⌘↓ 문서 끝으로", offset(stage) == sentence.count * 6)
+    await stage.key(#selector(NSResponder.moveWordLeft(_:)))
+    check("⌥← 낱말 앞으로", offset(stage) == sentence.count * 6 - 4, "\(offset(stage))")
+    await stage.key(#selector(NSResponder.moveWordRight(_:)))
+    check("⌥→ 낱말 끝으로", offset(stage) == sentence.count * 6 - 2, "\(offset(stage))")
+    await stage.key(#selector(NSResponder.deleteWordBackward(_:)))
+    check("⌥⌫ 낱말 지우기", offset(stage) == sentence.count * 6 - 4, "\(offset(stage))")
+    await stage.key(#selector(NSResponder.deleteToBeginningOfLine(_:)))
+    check("⌘⌫ 줄 처음까지 지우기", editor.caret!.y > first.y && offset(stage) <= sentence.count * 6 - 20, "\(offset(stage))")
+    await stage.undoEdit()
+    await stage.undoEdit()
+
+    print("— 줄바꿈과 탭")
+    await stage.key(#selector(NSResponder.moveToEndOfDocument(_:)))
+    let before = editor.caret!
+    await stage.key(#selector(NSResponder.insertLineBreak(_:)))
+    check("강제 줄바꿈: 같은 문단에서 다음 줄", paragraph(stage) == 0 && editor.caret!.y > before.y, "\(String(describing: editor.selection))")
+    await stage.type("다음 줄")
+    await stage.key(#selector(NSResponder.insertNewline(_:)))
+    check("Return: 새 문단", paragraph(stage) == 1 && offset(stage) == 0)
+    let left = editor.caret!.x
+    await stage.key(#selector(NSResponder.insertTab(_:)))
+    check("Tab: 탭 문자", offset(stage) == 1 && editor.caret!.x > left + 20, "\(left) → \(editor.caret!.x) \(editor.notice ?? "")")
+    await stage.type("탭 뒤 english word")
+
+    print("— 두 번·세 번 누르기")
+    let y = editor.caret!.y + editor.caret!.height / 2
+    let word = stage.point(editor.caret!.x - 8, y, page: 0)
+    let start = stage.point(left + 45, y, page: 0)
+    await stage.click(word, count: 2)
+    var text = await stage.selectedText()
+    check("두 번 누르면 낱말", text == "word", text)
+    await stage.click(word, count: 2, draggingTo: start)
+    text = await stage.selectedText()
+    check("  이어서 끌면 낱말 단위로 늘어남", text.hasSuffix("english word") && text.hasPrefix("탭"), text)
+    await stage.click(word, count: 3)
+    text = await stage.selectedText()
+    check("세 번 누르면 문단", text == "\t탭 뒤 english word", text)
+
+    print("— 입력기가 넣은 글자 바꾸기")
+    await stage.key(#selector(NSResponder.moveToEndOfDocument(_:)))
+    await stage.type(" cafe")
+    let caret = stage.pages.selectedRange()
+    check("입력기에 커서 둘레의 글을 알려 줌", stage.pages.attributedSubstring(
+        forProposedRange: NSRange(location: caret.location - 4, length: 4), actualRange: nil)?.string == "cafe", "\(caret)")
+    await stage.run { stage.pages.insertText("é", replacementRange: NSRange(location: caret.location - 1, length: 1)) }
+    text = await stage.wholeText()
+    check("길게 눌러 악센트 고르기", text.hasSuffix(" café"), String(text.suffix(10)))
+    stage.close()
+
+    print("— 표가 든 줄")
+    let table = await Stage()
+    await table.click(table.point(200, 160, page: 0))
+    await table.type("앞")
+    await table.run { table.editor.insertTable(rows: 2, cols: 2) }
+    await table.key(#selector(NSResponder.insertTabIgnoringFieldEditor(_:)))
+    check("셀 안에서 ⌥Tab: 탭 문자", offset(table) == 1 && table.editor.table?.info.cell == 0)
+    await table.type("셀")
+    let copied = await table.wholeText()
+    check("셀 안에서 모두 선택", copied == "\t셀", copied.debugDescription)
+    await table.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    await table.key(#selector(NSResponder.moveDown(_:)))
+    await table.key(#selector(NSResponder.moveToEndOfDocument(_:)))
+    let tables = { table.editor.layoutCodeCounts.first { $0.kind == "table" }?.count ?? 0 }
+    await table.run { table.editor.perform(.selectAll) }
+    await table.run { table.editor.copy() }
+    await table.key(#selector(NSResponder.moveToEndOfDocument(_:)))
+    await table.run { table.editor.paste() }
+    await table.run { table.editor.showLayoutCodes() }
+    check("표가 든 내용을 복사해서 붙이면 표도 함께", tables() == 2, "\(tables())개")
+    table.editor.isLayoutCodesPresented = false
+    table.close()
+    // 글자처럼 흐르는 개체(수식·그림)가 든 문서를 주면 두 번에 나눠 지우는지 본다.
+    if let path = ProcessInfo.processInfo.environment["UIPROBE_OBJECTS"], let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+        await deletingObject(data)
+    }
+
+    print("— 화면 단위로 옮기기")
+    let long = await Stage()
+    await long.click(long.point(200, 160, page: 0))
+    long.editor.pasteboard.clearContents()
+    long.editor.pasteboard.setString((1...150).map { "\($0)번째 줄" }.joined(separator: "\n"), forType: .string)
+    await long.run { long.editor.paste() }
+    await long.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    await long.press(.pageDown)
+    let one = paragraph(long)
+    await long.press(.pageDown)
+    let two = paragraph(long)
+    check("Page Down 두 번", one > 10 && two > one + 10 && long.pages.visibleRect.minY > 100, "문단 \(one), \(two)")
+    await long.press(.pageUp)
+    check("Page Up", paragraph(long) < two, "문단 \(paragraph(long))")
+    long.close()
+}
+
+func deletingObject(_ data: Data) async {
+    print("— 개체 지우기")
+    let stage = await Stage(data: data)
+    let editor = stage.editor
+    await stage.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    // 개체 바로 뒤로 간다.
+    for _ in 0..<400 {
+        let text = stage.pages.inputText
+        if text.selection.location > 0, (text.text as NSString).character(at: text.selection.location - 1) == 0xFFFC { break }
+        await stage.key(#selector(NSResponder.moveRight(_:)))
+    }
+    await stage.run { editor.showLayoutCodes() }
+    let before = editor.layoutCodeCounts.reduce(0) { $0 + $1.count }
+    await stage.key(#selector(NSResponder.deleteBackward(_:)))
+    check("⌫: 먼저 개체를 고르고 알려 줌", editor.selection?.isCollapsed == false && editor.notice != nil
+          && !editor.selectionRects.isEmpty, "\(editor.notice ?? "안내 없음") \(editor.selectionRects)")
+    await stage.picture("13-고른 개체")
+    await stage.run { editor.copy() }
+    await stage.key(#selector(NSResponder.deleteBackward(_:)))
+    await stage.run { editor.showLayoutCodes() }
+    check("  한 번 더 누르면 지움", editor.layoutCodeCounts.reduce(0) { $0 + $1.count } == before - 1)
+    await stage.run { editor.paste() }
+    await stage.run { editor.showLayoutCodes() }
+    check("  복사해 둔 개체를 붙이면 돌아옴", editor.layoutCodeCounts.reduce(0) { $0 + $1.count } == before)
+    editor.isLayoutCodesPresented = false
     stage.close()
 }
 
@@ -530,6 +722,7 @@ app.setActivationPolicy(.prohibited)
 Task {
     switch section {
     case "edit": await tableEditing()
+    case "keys": await keys()
     case "clipboard": await clipboard()
     case "saving": await saving()
     case "panels":

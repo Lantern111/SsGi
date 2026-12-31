@@ -29,11 +29,14 @@ nonisolated protocol DocumentSession: AnyObject {
     func setScreenMarks(_ marks: ScreenMarks) throws
 
     func hitTest(page: Int, x: Double, y: Double) throws -> HitTestResult
-    func caretRect(for position: TextPosition) throws -> CaretRect?
+    /// `atLineEnd` 면 다음 줄의 처음이 아니라 저절로 넘어간 앞줄의 끝에 그린다.
+    func caretRect(for position: TextPosition, atLineEnd: Bool) throws -> CaretRect?
     func selectionRects(for selection: TextSelection) throws -> [SelectionRect]
 
     func beginEdit(selection: TextSelection, revision: UInt64) throws -> EditOutcome
-    func setSelection(_ selection: TextSelection, revision: UInt64) throws -> EditOutcome
+    func setSelection(_ selection: TextSelection, atLineEnd: Bool, revision: UInt64) throws -> EditOutcome
+    /// 위치가 든 낱말이나 문단.
+    func selection(of unit: SelectionUnit, at position: TextPosition) throws -> TextSelection
     func replaceSelection(with text: String, revision: UInt64) throws -> EditOutcome
     func pasteText(_ text: String, revision: UInt64) throws -> EditOutcome
     func beginComposition(revision: UInt64) throws -> EditOutcome
@@ -41,7 +44,7 @@ nonisolated protocol DocumentSession: AnyObject {
     func commitComposition(id: UInt64, revision: UInt64) throws -> EditOutcome
     func cancelComposition(id: UInt64, revision: UInt64) throws -> EditOutcome
     func execute(_ command: EditCommand, preferredX: Double?, revision: UInt64) throws
-        -> (outcome: EditOutcome, preferredX: Double?)
+        -> (outcome: EditOutcome, preferredX: Double?, effect: DeleteEffect?)
     func undo(revision: UInt64) throws -> EditOutcome
     func redo(revision: UInt64) throws -> EditOutcome
     /// 선택한 내용을 돌려준다 (일반 텍스트 + 서식을 담은 HTML).
@@ -50,6 +53,8 @@ nonisolated protocol DocumentSession: AnyObject {
     func cutSelection(revision: UInt64) throws -> (content: ClipboardContent, outcome: EditOutcome?)
     /// HTML 을 서식을 살려 붙인다.
     func pasteHtml(_ html: String, revision: UInt64) throws -> EditOutcome
+    /// 이 앱에서 마지막으로 복사한 문단들을 개체와 서식째 붙인다. 그 뒤에 다른 것을 복사했으면 오류다.
+    func pasteFragment(_ id: UInt64, revision: UInt64) throws -> EditOutcome
 
     /// 선택한 글자의 모양을 바꾼다 (실행 취소 한 단위). `block` 을 주면 그 셀들의 글자 전체에 적용한다.
     func applyCharFormat(_ change: CharFormatChange, block: CellBlock?, revision: UInt64) throws -> EditOutcome
@@ -69,6 +74,8 @@ nonisolated protocol DocumentSession: AnyObject {
     func cellTexts(at position: TextPosition, block: CellBlock) throws -> [[CellText?]]
     /// 위치의 글자·문단 모양.
     func formatState(at position: TextPosition) throws -> FormatState
+    /// 커서 둘레의 글 (입력기용). 선택이 여러 문단에 걸치면 커서만 알려 준다.
+    func inputText(revision: UInt64) throws -> InputText
 
     /// 문서 전체에서 글자를 찾는다 (문서 순서).
     func searchAll(_ text: String, caseSensitive: Bool) throws -> [SearchMatch]
@@ -88,6 +95,14 @@ nonisolated protocol DocumentSession: AnyObject {
 }
 
 nonisolated extension DocumentSession {
+    func caretRect(for position: TextPosition) throws -> CaretRect? {
+        try caretRect(for: position, atLineEnd: false)
+    }
+
+    func setSelection(_ selection: TextSelection, revision: UInt64) throws -> EditOutcome {
+        try setSelection(selection, atLineEnd: false, revision: revision)
+    }
+
     func applyCharFormat(_ change: CharFormatChange, revision: UInt64) throws -> EditOutcome {
         try applyCharFormat(change, block: nil, revision: revision)
     }

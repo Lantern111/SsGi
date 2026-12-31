@@ -229,6 +229,11 @@ final class DocumentEditor {
         enqueue(.click(page: page, x: point.x, y: point.y, extend: extend))
     }
 
+    /// 두 번 누르면 낱말, 세 번 누르면 문단을 고른다.
+    func select(_ unit: SelectionUnit, page: Int, at point: CGPoint) {
+        enqueue(.clickUnit(page: page, x: point.x, y: point.y, unit: unit))
+    }
+
     /// 커서를 옮기고 상태가 반영될 때까지 기다린다 (오른쪽 클릭 메뉴를 만들기 직전).
     /// 앞선 편집이 아직 처리되는 중이면 순서를 지켜 뒤에 붙인다.
     func clickAndWait(page: Int, at point: CGPoint) {
@@ -247,16 +252,27 @@ final class DocumentEditor {
     }
 
     func insertText(_ text: String) { enqueue(.insert(text)) }
+
+    /// 이미 넣은 글자를 바꾼다 (입력기의 한자 변환, 길게 눌러 악센트 고르기).
+    func replaceText(in range: TextSelection, with text: String) {
+        enqueue(.select(range))
+        enqueue(.insert(text))
+    }
+
     func setMarkedText(_ text: String) { enqueue(.mark(text)) }
     func unmarkText() { enqueue(.unmark) }
     func perform(_ command: EditCommand) { enqueue(.command(command)) }
     func copy() { enqueue(.copy) }
     func cut() { enqueue(.cut) }
 
-    /// 붙이기: 서식(HTML)이 있으면 서식을 살려서, 없으면 글자만 붙인다.
+    /// 붙이기: 이 앱에서 복사한 것이면 개체까지 그대로, 서식(HTML)이 있으면 서식을 살려서, 없으면 글자만 붙인다.
     func paste() {
         let plain = pasteboard.string(forType: .string) ?? ""
         let html = pasteboard.string(forType: .html) ?? ""
+        if let fragment = CopiedFragment(pasteboard) {
+            enqueue(.pasteFragment(id: fragment.id, html: html, plain: plain))
+            return
+        }
         let isNestedTable = selection?.focus.isInTable == true && table == nil
         if !isNestedTable, let rows = TabularText.cells(plain: plain, html: html, isInTable: table != nil) {
             enqueue(.pasteCells(rows))
@@ -264,6 +280,8 @@ final class DocumentEditor {
             enqueue(.pasteHtml(html: html, plain: plain))
         } else if !plain.isEmpty {
             enqueue(.paste(plain))
+        } else if pasteboard.canReadObject(forClasses: [NSImage.self]) {
+            show(notice: "그림은 아직 붙일 수 없어요")
         }
     }
 
@@ -274,7 +292,7 @@ final class DocumentEditor {
     }
 
     var canPaste: Bool {
-        pasteboard.availableType(from: [.string, .html]) != nil
+        CopiedFragment(pasteboard) != nil || pasteboard.availableType(from: [.string, .html]) != nil
     }
 
     // MARK: 모양 복사
@@ -538,6 +556,8 @@ final class DocumentEditor {
         if table != snapshot.table {
             table = snapshot.table
         }
+        // 아직 처리하지 않은 입력이 있으면 입력기는 그것까지 넣은 글로 알고 있다.
+        if pending.isEmpty { canvas?.inputText = snapshot.inputText }
 
         if let sizes = snapshot.pageSizes {
             pageSizes = sizes
@@ -562,13 +582,14 @@ final class DocumentEditor {
             if let html = content.html, !html.isEmpty {
                 pasteboard.setString(html, forType: .html)
             }
+            if let id = content.fragment { CopiedFragment(id: id).write(to: pasteboard) }
         }
         canvas?.selectionDidChange(scrollToCaret: intent.map(Self.scrollsToCaret) ?? false)
     }
 
     nonisolated private static func scrollsToCaret(_ intent: EditIntent) -> Bool {
         switch intent {
-        case .click, .drag, .copy, .cellBlock: false
+        case .click, .clickUnit, .drag, .copy, .cellBlock: false
         default: true
         }
     }

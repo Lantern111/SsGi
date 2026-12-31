@@ -10,7 +10,8 @@ nonisolated struct CellPathEntry: Codable, Hashable, Sendable {
     var paragraph: UInt32
 }
 
-/// 문서 안의 글자 위치. 오프셋은 UTF-16 이 아니라 유니코드 스칼라 단위다.
+/// 문서 안의 커서 위치. 오프셋은 UTF-16 이 아니라 커서가 서는 칸 단위다: 유니코드 스칼라 하나와
+/// 글자처럼 흐르는 개체 하나(수식, 글자처럼 취급하는 그림·표, 각주 번호…)가 각각 한 칸이다.
 nonisolated struct TextPosition: Codable, Hashable, Sendable {
     var section: UInt32
     var paragraph: UInt32
@@ -80,6 +81,22 @@ nonisolated struct EditOutcome: Decodable, Sendable {
     var documentChanged: Bool
     var historyChanged: Bool
     var compositionId: UInt64?
+    /// 커서가 저절로 넘어간 줄의 끝에 있다. 같은 오프셋이 다음 줄의 처음이기도 해서 따로 알려 준다.
+    var atLineEnd: Bool
+}
+
+/// 지우기 키가 글자 대신 한 일.
+nonisolated enum DeleteEffect: String, Decodable, Sendable {
+    /// 지울 자리에 표·그림 같은 개체가 있어서 먼저 골라만 두었다. 한 번 더 누르면 지운다.
+    case objectSelected
+    /// 빈 누름틀을 지웠다.
+    case fieldRemoved
+}
+
+/// 두 번 누르면 낱말, 세 번 누르면 문단을 고른다.
+nonisolated enum SelectionUnit: String, Sendable {
+    case word
+    case paragraph
 }
 
 /// 엔진 편집 명령 (NativeEditCommand).
@@ -88,10 +105,23 @@ nonisolated enum EditCommand: Sendable, Equatable {
     case moveRight(extend: Bool)
     case moveUp(extend: Bool)
     case moveDown(extend: Bool)
+    case wordLeft(extend: Bool)
+    case wordRight(extend: Bool)
+    /// 화면에 보이는 줄의 처음·끝.
     case lineStart(extend: Bool)
     case lineEnd(extend: Bool)
+    case paragraphStart(extend: Bool)
+    case paragraphEnd(extend: Bool)
+    /// 문서의 처음·끝. 선택을 늘릴 때는 지금 셀이나 구역 안에서 멈춘다.
+    case documentStart(extend: Bool)
+    case documentEnd(extend: Bool)
     case deleteBackward
     case deleteForward
+    case deleteWordBackward
+    case deleteWordForward
+    case deleteToLineStart
+    case deleteToLineEnd
+    case deleteToParagraphEnd
     case splitParagraph
     case selectAll
 
@@ -116,10 +146,21 @@ nonisolated enum EditCommand: Sendable, Equatable {
         case let .moveRight(extend): return move("moveRight", extend)
         case let .moveUp(extend): return vertical("moveUp", extend)
         case let .moveDown(extend): return vertical("moveDown", extend)
+        case let .wordLeft(extend): return move("moveWordLeft", extend)
+        case let .wordRight(extend): return move("moveWordRight", extend)
         case let .lineStart(extend): return move("home", extend)
         case let .lineEnd(extend): return move("end", extend)
+        case let .paragraphStart(extend): return move("paragraphStart", extend)
+        case let .paragraphEnd(extend): return move("paragraphEnd", extend)
+        case let .documentStart(extend): return move("documentStart", extend)
+        case let .documentEnd(extend): return move("documentEnd", extend)
         case .deleteBackward: return ["command": "deleteBackward"]
         case .deleteForward: return ["command": "deleteForward"]
+        case .deleteWordBackward: return ["command": "deleteWordBackward"]
+        case .deleteWordForward: return ["command": "deleteWordForward"]
+        case .deleteToLineStart: return ["command": "deleteToLineStart"]
+        case .deleteToLineEnd: return ["command": "deleteToLineEnd"]
+        case .deleteToParagraphEnd: return ["command": "deleteToParagraphEnd"]
         case .splitParagraph: return ["command": "splitParagraph"]
         case .selectAll: return ["command": "selectAll"]
         }
@@ -138,6 +179,8 @@ nonisolated struct DocumentInfo: Decodable, Sendable {
 nonisolated struct ClipboardContent: Sendable {
     var plain: String
     var html: String?
+    /// 엔진이 들고 있는 복사본의 번호. 이 앱 안에서 붙이면 그림·수식·표와 서식까지 그대로 온다.
+    var fragment: UInt64?
 }
 
 /// 찾기 결과 하나. 표 셀 안 결과는 `position.cellPath` 가 있다.
@@ -265,4 +308,6 @@ nonisolated struct PageMetrics: Decodable, Sendable, Equatable {
 nonisolated struct HitTestResult: Decodable, Sendable {
     var position: TextPosition
     var caret: CaretRect?
+    /// 저절로 넘어간 줄의 끝을 눌렀다 (`EditOutcome.atLineEnd` 와 같은 뜻).
+    var atLineEnd: Bool
 }

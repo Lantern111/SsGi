@@ -92,9 +92,10 @@ nonisolated final class RhwpSession: DocumentSession {
         return try request(["op": "hitTest", "page": page, "x": x, "y": y]).decode(Response.self).hit
     }
 
-    func caretRect(for position: TextPosition) throws -> CaretRect? {
+    func caretRect(for position: TextPosition, atLineEnd: Bool) throws -> CaretRect? {
         struct Response: Decodable { var caret: CaretRect? }
-        return try request(["op": "caret", "position": try JSON.object(position)]).decode(Response.self).caret
+        return try request(["op": "caret", "position": try JSON.object(position), "lineEnd": atLineEnd])
+            .decode(Response.self).caret
     }
 
     func selectionRects(for selection: TextSelection) throws -> [SelectionRect] {
@@ -109,8 +110,17 @@ nonisolated final class RhwpSession: DocumentSession {
         try edit(["op": "beginEdit", "selection": try JSON.object(selection), "expectedRevision": revision])
     }
 
-    func setSelection(_ selection: TextSelection, revision: UInt64) throws -> EditOutcome {
-        try edit(["op": "setSelection", "selection": try JSON.object(selection), "expectedRevision": revision])
+    func setSelection(_ selection: TextSelection, atLineEnd: Bool, revision: UInt64) throws -> EditOutcome {
+        try edit([
+            "op": "setSelection", "selection": try JSON.object(selection), "lineEnd": atLineEnd,
+            "expectedRevision": revision,
+        ])
+    }
+
+    func selection(of unit: SelectionUnit, at position: TextPosition) throws -> TextSelection {
+        struct Response: Decodable { var selection: TextSelection }
+        return try request(["op": "selectionUnit", "position": try JSON.object(position), "unit": unit.rawValue])
+            .decode(Response.self).selection
     }
 
     func replaceSelection(with text: String, revision: UInt64) throws -> EditOutcome {
@@ -138,13 +148,13 @@ nonisolated final class RhwpSession: DocumentSession {
     }
 
     func execute(_ command: EditCommand, preferredX: Double?, revision: UInt64) throws
-        -> (outcome: EditOutcome, preferredX: Double?)
+        -> (outcome: EditOutcome, preferredX: Double?, effect: DeleteEffect?)
     {
-        struct Response: Decodable { var outcome: EditOutcome; var preferredX: Double? }
+        struct Response: Decodable { var outcome: EditOutcome; var preferredX: Double?; var effect: DeleteEffect? }
         let response = try request([
             "op": "executeCommand", "command": command.json(preferredX: preferredX), "expectedRevision": revision,
         ]).decode(Response.self)
-        return (response.outcome, response.preferredX)
+        return (response.outcome, response.preferredX, response.effect)
     }
 
     func undo(revision: UInt64) throws -> EditOutcome {
@@ -156,25 +166,32 @@ nonisolated final class RhwpSession: DocumentSession {
     }
 
     func copySelection(revision: UInt64) throws -> ClipboardContent {
-        let payload = try request(["op": "copySelection", "expectedRevision": revision])
-            .decode(ClipboardResponse.self).payload
-        return ClipboardContent(plain: payload.plainText, html: payload.html)
+        try request(["op": "copySelection", "expectedRevision": revision])
+            .decode(ClipboardResponse.self).content
     }
 
     func cutSelection(revision: UInt64) throws -> (content: ClipboardContent, outcome: EditOutcome?) {
         let response = try request(["op": "cutSelection", "expectedRevision": revision])
             .decode(ClipboardResponse.self)
-        return (ClipboardContent(plain: response.payload.plainText, html: response.payload.html), response.outcome)
+        return (response.content, response.outcome)
     }
 
     func pasteHtml(_ html: String, revision: UInt64) throws -> EditOutcome {
         try edit(["op": "pasteHtml", "html": html, "expectedRevision": revision])
     }
 
+    func pasteFragment(_ id: UInt64, revision: UInt64) throws -> EditOutcome {
+        try edit(["op": "pasteFragment", "fragment": id, "expectedRevision": revision])
+    }
+
     private struct ClipboardResponse: Decodable {
-        struct Payload: Decodable { var plainText: String; var html: String? }
+        struct Payload: Decodable { var plainText: String; var html: String?; var fragment: UInt64? }
         var payload: Payload
         var outcome: EditOutcome?
+
+        var content: ClipboardContent {
+            ClipboardContent(plain: payload.plainText, html: payload.html, fragment: payload.fragment)
+        }
     }
 
     // MARK: - 서식 (SsGi 패치: coreCommand / coreQuery)
@@ -235,6 +252,31 @@ nonisolated final class RhwpSession: DocumentSession {
             "op": "coreQuery", "query": ["query": "paraProperties", "position": positionJSON],
         ]).object["result"] as? [String: Any]
         return FormatState(rhwpChar: char ?? [:], para: para ?? [:])
+    }
+
+    func inputText(revision: UInt64) throws -> InputText {
+        struct Context: Decodable {
+            var text: String
+            var cursorScalar: Int
+            var anchorScalar: Int?
+            var absoluteStartScalar: UInt32
+            var position: TextPosition
+        }
+        struct Response: Decodable { var context: Context }
+        let context = try request(["op": "imeContext", "expectedRevision": revision]).decode(Response.self).context
+        let scalars = context.text.unicodeScalars
+        func utf16Offset(_ scalar: Int) -> Int {
+            scalars.prefix(scalar).reduce(0) { $0 + UTF16.width($1) }
+        }
+        let cursor = utf16Offset(context.cursorScalar)
+        let anchor = context.anchorScalar.map(utf16Offset) ?? cursor
+        var start = context.position
+        start.scalarOffset = context.absoluteStartScalar
+        return InputText(
+            text: context.text,
+            selection: NSRange(location: min(cursor, anchor), length: abs(cursor - anchor)),
+            start: start
+        )
     }
 
     func searchAll(_ text: String, caseSensitive: Bool) throws -> [SearchMatch] {
@@ -379,8 +421,7 @@ nonisolated enum RhwpError: LocalizedError {
         let notices: [(String, String)] = [
             ("text-box", "그림·글상자는 아직 고칠 수 없어요"),
             ("only table-cell paths", "글상자·머리말 안은 아직 고칠 수 없어요"),
-            ("semantic-control", "표·그림·누름틀이 든 줄은 아직 고칠 수 없어요"),
-            ("inline-object affinity", "그림·개체가 글자처럼 든 줄은 아직 고칠 수 없어요"),
+            ("number inside a field", "누름틀 안의 자동 번호는 아직 지울 수 없어요"),
             ("one table cell", "표 안과 밖에 걸쳐서는 고를 수 없어요"),
             ("nested table cells", "표 안의 표에서는 아직 모양을 바꿀 수 없어요"),
             ("inside nested tables", "표 안의 표에서는 아직 줄·칸을 바꿀 수 없어요"),
@@ -401,8 +442,7 @@ nonisolated enum RhwpError: LocalizedError {
             ("결과 셀에 개체나 다른 필드", "그림이나 누름틀이 든 셀에는 계산식을 넣을 수 없어요"),
             ("계산식 오류", "계산할 숫자가 없거나 계산식이 서로 물려 있어요"),
             ("clipboard paragraph limit", "내용이 너무 길어요. 한 번에 10,000줄까지 붙일 수 있어요"),
-            ("clipboard payload exceeds", "내용이 너무 길어서 한 번에 복사하거나 붙일 수 없어요"),
-            ("tabs", "탭 문자는 아직 넣을 수 없어요"),
+            ("clipboard payload is too large", "내용이 너무 길어서 한 번에 복사하거나 붙일 수 없어요"),
             ("cross-section", "여러 구역에 걸쳐서는 고칠 수 없어요"),
         ]
         return notices.first { message.contains($0.0) }?.1
