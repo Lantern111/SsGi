@@ -148,6 +148,8 @@
   앱에서 찾아 고친 것:
   - 자동 저장 때 앱이 꺼짐 → SwiftUI 가 `snapshot(contentType:)` 를 백그라운드에서 부르고 메인 스레드는 그동안 막혀 있다.
     그 안에서 화면을 고치지 않고 저장 뒤로 미룸 (`DocumentEditor.saveSnapshot`). `ui-probe saving` 이 회귀 시험.
+  - 한글을 조합하는 중에 자동 저장되면 글자가 두 번 들어감("하"에서 저장 → "하한") → 저장하느라 먼저 확정한 글자를 기억해 두고
+    입력기가 이어서 보내는 글자가 그 자리를 대신하게 함(`EditingSession.savedComposition`). `ui-probe saving` 이 다섯 경우를 확인.
   - 줄을 추가하면 합친 셀 자리에 제목 줄 배경이 들어감 → 이웃한 줄 하나의 모양을 따르게 함(첫 줄이면 그다음 줄, `insert_line`).
   - 표 끝에 줄·칸을 추가하면 굵은 바깥 선이 가운데에 남음 → 본뜬 줄과 새 줄 사이의 선을 안쪽 선으로 바꿈(`shared_edges`).
   - 셀을 합치면 바깥 선이 끊김 → 합치기 전 바깥 선을 다시 입힘(`outline_borders`).

@@ -160,6 +160,12 @@ nonisolated final class EditingSession: @unchecked Sendable {
     /// 조합을 시작할 때 커서가 묶음의 끝에 있었는지.
     private var isContinuingRun = false
     private var markedText = ""
+    /// 조합을 시작한 자리.
+    private var compositionStart: TextPosition?
+    /// 조합 중에 저장하느라 먼저 확정한 글자의 범위. 입력기는 아직 조합 중이라, 이어서 오는 글자가 이것을 대신한다.
+    private var savedComposition: TextSelection?
+    /// 저장하면서 엔진에만 남은 기록 수. 다음 편집과 함께 앱의 실행 취소 목록에 올린다.
+    private var unreportedEntries = 0
 
     init(engine: any DocumentEngine, data: Data) throws {
         self.engine = engine
@@ -185,7 +191,8 @@ nonisolated final class EditingSession: @unchecked Sendable {
 
     func perform(_ intent: EditIntent) throws -> EditSnapshot {
         var documentChanged = false
-        var historyEntries = 0
+        var historyEntries = intent.isUndoable ? unreportedEntries : 0
+        if intent.isUndoable { unreportedEntries = 0 }
         var clipboard: ClipboardContent?
 
         func apply(_ outcome: EditOutcome) {
@@ -234,6 +241,13 @@ nonisolated final class EditingSession: @unchecked Sendable {
             return true
         }
 
+        /// 저장 때문에 끊긴 조합을 잇는다: 먼저 확정해 둔 글자를 골라 놓아 다음 글자가 대신하게 한다.
+        func resumeSavedComposition() throws {
+            guard let range = savedComposition else { return }
+            savedComposition = nil
+            if compositionID == nil { try select(range) }
+        }
+
         func continues(_ kind: TypingRun.Kind) -> Bool {
             typingRun.map { $0.kind == kind && $0.end == selection } ?? false
         }
@@ -258,8 +272,11 @@ nonisolated final class EditingSession: @unchecked Sendable {
         if !intent.usesCellBlock { cellBlock = nil }
         notice = nil
         switch intent {
-        case .insert, .mark, .unmark, .command(.deleteBackward): break
-        default: typingRun = nil
+        case .insert, .mark: break
+        case .unmark, .command(.deleteBackward): savedComposition = nil
+        default:
+            typingRun = nil
+            savedComposition = nil
         }
 
         switch intent {
@@ -347,6 +364,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
 
         case let .insert(text):
             try ensureEditing()
+            try resumeSavedComposition()
             if let id = compositionID {
                 apply(try session.updateComposition(id: id, text: text, revision: revision))
                 apply(try session.commitComposition(id: id, revision: revision))
@@ -360,13 +378,18 @@ nonisolated final class EditingSession: @unchecked Sendable {
         case let .mark(text):
             try ensureEditing()
             markedText = text
+            let resumes = savedComposition != nil
+            try resumeSavedComposition()
             if text.isEmpty {
                 if let id = compositionID {
                     apply(try session.cancelComposition(id: id, revision: revision))
+                } else if resumes {
+                    apply(try session.replaceSelection(with: "", revision: revision))
                 }
             } else {
                 if compositionID == nil {
                     isContinuingRun = continues(.typing)
+                    compositionStart = selection.map { Self.ordered($0)[0] }
                     apply(try session.beginComposition(revision: revision))
                 }
                 if let id = compositionID {
@@ -654,14 +677,18 @@ nonisolated final class EditingSession: @unchecked Sendable {
 
     /// 서식 표시는 선택 영역의 첫 글자 기준이다. 커서만 있으면 커서 앞 글자를 본다.
     private static func formatProbe(for selection: TextSelection) -> TextPosition {
-        let ordered = [selection.anchor, selection.focus].sorted {
-            ($0.section, $0.paragraph, $0.leafParagraph, $0.scalarOffset)
-                < ($1.section, $1.paragraph, $1.leafParagraph, $1.scalarOffset)
-        }
-        guard selection.isCollapsed else { return ordered[0] }
+        guard selection.isCollapsed else { return ordered(selection)[0] }
         var position = selection.focus
         if position.scalarOffset > 0 { position.scalarOffset -= 1 }
         return position
+    }
+
+    /// 선택 영역의 두 끝을 문서 순서로.
+    private static func ordered(_ selection: TextSelection) -> [TextPosition] {
+        [selection.anchor, selection.focus].sorted {
+            ($0.section, $0.paragraph, $0.leafParagraph, $0.scalarOffset)
+                < ($1.section, $1.paragraph, $1.leafParagraph, $1.scalarOffset)
+        }
     }
 
     // MARK: - 보기
@@ -697,10 +724,15 @@ nonisolated final class EditingSession: @unchecked Sendable {
     func prepareSave(as format: DocumentFormat) throws -> PreparedSave {
         // 저장한 뒤 친 글자는 새 묶음으로 올려야 문서가 다시 '수정됨'이 된다.
         typingRun = nil
+        // 엔진은 조합 중에 저장하지 못한다. 지금까지 조합한 글자를 확정하고, 입력기가 이어서 보내는 글자가
+        // 그 자리를 대신하도록 기억해 둔다. 잊으면 "하"를 조합하다 저장된 뒤 "하한"이 된다.
         if let id = compositionID {
             let outcome = try session.commitComposition(id: id, revision: revision)
             revision = outcome.revision
             compositionID = outcome.compositionId
+            selection = outcome.selection
+            if outcome.historyChanged { unreportedEntries += 1 }
+            savedComposition = compositionStart.map { TextSelection(anchor: $0, focus: outcome.selection.focus) }
         }
         return try session.prepareSave(as: format)
     }

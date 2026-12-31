@@ -407,6 +407,34 @@ func saving() async {
     check("저장본에 밀려 있던 입력이 모두 들어 있음", reopened.editor.findTotal == 1, "\(reopened.editor.findTotal)")
     reopened.close()
     stage.close()
+
+    print("— 조합 중에 자동 저장")
+    // (저장 전 조합, 저장 뒤 입력기가 보내는 것, 남아야 할 글)
+    let cases: [(String, [String], (Stage) async -> Void, String)] = [
+        ("이어서 받침을 붙임", ["ㅎ", "하"], { await $0.mark("한"); await $0.type("한") }, "가한"),
+        ("그대로 확정", ["ㅎ", "하"], { await $0.type("하") }, "가하"),
+        ("다른 곳을 누름", ["ㅎ", "하"], { await $0.click($0.point(400, 300, page: 0)) }, "가하"),
+        ("조합하던 글자를 지움", ["ㅎ"], { await $0.mark(""); await $0.type("나") }, "가나"),
+        ("다음 글자로 넘어감", ["ㅎ", "하"], { await $0.type("하"); await $0.mark("ㄴ"); await $0.mark("나"); await $0.type("나") }, "가하나"),
+    ]
+    for (label, before, after, expected) in cases {
+        let stage = await Stage()
+        await stage.click(stage.point(200, 160, page: 0))
+        await stage.type("가")
+        for piece in before { await stage.mark(piece) }
+        let saved = snapshotInBackground(stage.document)
+        await stage.settle()
+        await after(stage)
+        await stage.run { stage.editor.perform(.selectAll) }
+        await stage.run { stage.editor.copy() }
+        let text = stage.editor.pasteboard.string(forType: .string) ?? "없음"
+        check("\(label) → \(expected)", text == expected && saved != nil, text)
+        var count = 0
+        while stage.undo.canUndo, count < 20 { await stage.undoOnce(); count += 1 }
+        await stage.run { stage.editor.perform(.selectAll) }
+        check("  모두 되돌리면 빈 문서", stage.editor.selection?.isCollapsed == true, "\(String(describing: stage.editor.selection))")
+        stage.close()
+    }
 }
 
 /// 표 넣기 격자를 실제 마우스로 누르기.
