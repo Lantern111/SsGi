@@ -35,7 +35,7 @@ struct TableBorderDrag {
 
         if table.info.hasRegularColumns,
            let rect = rects.first(where: {
-               abs($0.x + $0.w - point.x) <= tolerance && ($0.y...$0.y + $0.h).contains(point.y)
+               abs($0.x + $0.w - point.x) <= tolerance && $0.y <= point.y && point.y <= $0.y + $0.h
            })
         {
             let column = rect.col + rect.colSpan - 1
@@ -51,7 +51,7 @@ struct TableBorderDrag {
         }
 
         if let rect = rects.first(where: {
-            $0.rowSpan == 1 && abs($0.y + $0.h - point.y) <= tolerance && ($0.x...$0.x + $0.w).contains(point.x)
+            $0.rowSpan == 1 && abs($0.y + $0.h - point.y) <= tolerance && $0.x <= point.x && point.x <= $0.x + $0.w
         }) {
             let bottom = rect.y + rect.h
             return TableBorderDrag(line: .row(rect.row), page: page, start: bottom, current: bottom,

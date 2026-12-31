@@ -1901,10 +1901,10 @@ index 821334f..09ae057 100644
      }
 diff --git a/src/native_host/table_command.rs b/src/native_host/table_command.rs
 new file mode 100644
-index 0000000..45e739d
+index 0000000..08d38de
 --- /dev/null
 +++ b/src/native_host/table_command.rs
-@@ -0,0 +1,1075 @@
+@@ -0,0 +1,1151 @@
 +//! 네이티브 호스트의 표 명령 (SsGi 패치).
 +//!
 +//! 표 만들기, 줄·칸 넣기와 지우기, 셀 합치기·나누기, 배경·테두리, 계산식을 문서 코어의
@@ -2129,7 +2129,7 @@ index 0000000..45e739d
 +            };
 +            batched(core, |core| {
 +                for _ in 0..count {
-+                    insert_row(core, address, at, below)?;
++                    insert_line(core, address, Axis::Row, at, below)?;
 +                }
 +                Ok(())
 +            })?;
@@ -2148,7 +2148,7 @@ index 0000000..45e739d
 +            };
 +            batched(core, |core| {
 +                for _ in 0..count {
-+                    insert_column(core, address, at, right)?;
++                    insert_line(core, address, Axis::Column, at, right)?;
 +                }
 +                core.fit_table_to_page_native(section, paragraph, control)?;
 +                Ok(())
@@ -2188,6 +2188,7 @@ index 0000000..45e739d
 +                    "select two or more cells to merge".into(),
 +                ));
 +            }
++            let outline = outline_borders(core, address, block)?;
 +            core.merge_table_cells_native(
 +                section,
 +                paragraph,
@@ -2197,6 +2198,10 @@ index 0000000..45e739d
 +                block.end_row,
 +                block.end_col,
 +            )?;
++            let merged = table_at(core, address)?.cell_index_at(block.start_row, block.start_col);
++            if let Some(merged) = merged {
++                set_cell_properties(core, address, &[(merged, outline)])?;
++            }
 +            caret = CellCaret::start_of(block.start_row, block.start_col);
 +        }
 +        NativeTableAction::SplitCells { rows, cols } => {
@@ -2393,103 +2398,166 @@ index 0000000..45e739d
 +    ))
 +}
 +
-+/// 줄 하나를 넣고 이웃한 줄의 모양을 따르게 한다.
-+fn insert_row(
-+    core: &mut DocumentCore,
++/// 블록 바깥의 네 변. 셀을 합치면 문서 코어는 첫 셀의 선만 남기므로, 합친 셀에 다시 입혀서
++/// 표의 바깥 선이 합친 자리에서 끊기지 않게 한다.
++fn outline_borders(
++    core: &DocumentCore,
 +    address: TableAddress,
-+    at: u16,
-+    below: bool,
-+) -> Result<(), NativeHostError> {
-+    core.insert_table_row_native(
-+        address.section,
-+        address.paragraph,
-+        address.control,
-+        at,
-+        below,
-+    )?;
-+    let new = if below { at + 1 } else { at };
-+    match_neighbor(
-+        core,
-+        address,
-+        new,
-+        |cell| cell.row,
-+        |line, cell| (line, cell.col),
-+    )
++    block: NativeCellBlock,
++) -> Result<String, NativeHostError> {
++    let table = table_at(core, address)?;
++    let mut sides = Map::new();
++    for (key, row, col) in [
++        ("borderTop", block.start_row, block.start_col),
++        ("borderLeft", block.start_row, block.start_col),
++        ("borderRight", block.start_row, block.end_col),
++        ("borderBottom", block.end_row, block.start_col),
++    ] {
++        let Some(cell) = table.cell_index_at(row, col) else {
++            continue;
++        };
++        let properties = core.get_cell_properties_by_cell_path_native(
++            address.section,
++            address.paragraph,
++            &[(address.control, cell, 0)],
++            cell,
++        )?;
++        let properties: Value = serde_json::from_str(&properties).unwrap_or(Value::Null);
++        if let Some(line) = properties.get(key) {
++            sides.insert(key.to_owned(), line.clone());
++        }
++    }
++    Ok(Value::Object(sides).to_string())
 +}
 +
-+/// 칸 하나를 넣고 이웃한 칸의 모양을 따르게 한다.
-+fn insert_column(
-+    core: &mut DocumentCore,
-+    address: TableAddress,
-+    at: u16,
-+    right: bool,
-+) -> Result<(), NativeHostError> {
-+    core.insert_table_column_native(
-+        address.section,
-+        address.paragraph,
-+        address.control,
-+        at,
-+        right,
-+    )?;
-+    let new = if right { at + 1 } else { at };
-+    match_neighbor(
-+        core,
-+        address,
-+        new,
-+        |cell| cell.col,
-+        |line, cell| (cell.row, line),
-+    )
++/// 표의 방향. 줄이면 위아래, 칸이면 왼쪽 오른쪽으로 이어진다.
++#[derive(Clone, Copy)]
++enum Axis {
++    Row,
++    Column,
 +}
 +
-+/// 새로 넣은 줄(칸)의 셀을 모두 이웃한 줄(칸) 하나의 모양으로 맞춘다. 문서 코어는 셀마다 본보기를 따로 골라서,
-+/// 옆이 합친 셀이면 같은 칸의 아무 셀, 흔히 제목 줄의 배경을 가져온다.
++impl Axis {
++    /// 셀이 차지한 첫 줄(칸)과 마지막 줄(칸).
++    fn span(self, cell: &Cell) -> (u16, u16) {
++        let block = block_of(cell);
++        match self {
++            Axis::Row => (block.start_row, block.end_row),
++            Axis::Column => (block.start_col, block.end_col),
++        }
++    }
++
++    /// 앞쪽 변과 뒤쪽 변의 속성 이름.
++    fn edges(self) -> (&'static str, &'static str) {
++        match self {
++            Axis::Row => ("borderTop", "borderBottom"),
++            Axis::Column => ("borderLeft", "borderRight"),
++        }
++    }
++}
++
++/// 줄(칸) 하나를 넣고 이웃한 줄 하나의 모양을 따르게 한다.
 +///
-+/// 앞(위·왼쪽)의 줄을 따르고, 그것이 첫 줄이면 제목일 수 있으니 뒤의 줄을 따른다. 그래서 제목 바로 아래나
-+/// 합계 바로 위에 넣어도 가운데 줄 모양이 된다.
-+fn match_neighbor(
++/// 문서 코어는 셀마다 본보기를 따로 골라서, 옆이 합친 셀이면 같은 칸의 아무 셀, 흔히 제목 줄의 배경을
++/// 가져온다. 여기서는 앞줄을 따르고, 앞줄이 첫 줄이면 제목일 수 있으니 뒷줄을 따른다. 그래서 제목 바로
++/// 아래나 합계 바로 위에 넣어도 가운데 줄 모양이 된다.
++fn insert_line(
 +    core: &mut DocumentCore,
 +    address: TableAddress,
-+    new: u16,
-+    line_of: impl Fn(&Cell) -> u16,
-+    at_line: impl Fn(u16, &Cell) -> (u16, u16),
++    axis: Axis,
++    at: u16,
++    after: bool,
 +) -> Result<(), NativeHostError> {
 +    let TableAddress {
 +        section,
 +        paragraph,
 +        control,
 +    } = address;
++    match axis {
++        Axis::Row => core.insert_table_row_native(section, paragraph, control, at, after)?,
++        Axis::Column => core.insert_table_column_native(section, paragraph, control, at, after)?,
++    };
++    let new = if after { at + 1 } else { at };
 +    let table = core.get_table_mut(section, paragraph, control)?;
-+    let (before, after) = (new.checked_sub(1), new + 1);
++    let last = match axis {
++        Axis::Row => table.row_count,
++        Axis::Column => table.col_count,
++    } - 1;
++    let model = if new >= 2 || new == last {
++        new - 1
++    } else {
++        new + 1
++    };
++
++    let mut models = Vec::new();
 +    for index in 0..table.cells.len() {
 +        let cell = &table.cells[index];
-+        if line_of(cell) != new {
++        if axis.span(cell).0 != new {
 +            continue;
 +        }
-+        let at = |line: u16| {
-+            let (row, col) = at_line(line, cell);
-+            table
-+                .cell_index_at(row, col)
-+                .filter(|found| *found != index)
++        let beside = match axis {
++            Axis::Row => table.cell_index_at(model, cell.col),
++            Axis::Column => table.cell_index_at(cell.row, model),
 +        };
-+        let neighbor = before
-+            .filter(|line| *line > 0)
-+            .and_then(at)
-+            .or_else(|| at(after))
-+            .or_else(|| before.and_then(at));
-+        if let Some(neighbor) = neighbor {
++        if let Some(beside) = beside.filter(|beside| *beside != index) {
 +            table.cells[index] = Cell::new_from_template(
 +                cell.col,
 +                cell.row,
 +                cell.width,
 +                cell.height,
-+                &table.cells[neighbor],
++                &table.cells[beside],
 +            );
++            if !models.contains(&beside) {
++                models.push(beside);
++            }
 +        }
 +    }
-+    core.document.sections[section].raw_stream = None;
-+    core.mark_cell_control_dirty(section, paragraph, control);
-+    core.mark_section_dirty(section);
-+    Ok(())
++    let edges = shared_edges(core, address, axis, &models, new, last)?;
++    apply_cell_properties(core, address, &edges)
++}
++
++/// 본뜬 줄과 새 줄 사이의 선. 본뜬 줄이 표의 끝이거나 제목·합계와 맞닿아 있었으면 그 선이 굵은 바깥 선이나
++/// 구분선일 수 있다. 그대로 두면 새 줄과의 사이, 곧 표 가운데에 남으므로 본뜬 줄의 반대쪽 선으로 바꾼다.
++fn shared_edges(
++    core: &DocumentCore,
++    address: TableAddress,
++    axis: Axis,
++    models: &[usize],
++    new: u16,
++    last: u16,
++) -> Result<Vec<(usize, String)>, NativeHostError> {
++    let table = table_at(core, address)?;
++    let (front, back) = axis.edges();
++    let mut changes = Vec::new();
++    for &model in models {
++        let (start, end) = axis.span(&table.cells[model]);
++        let (shared, opposite) = if end < new {
++            // 앞줄을 본떴다: 표의 끝이거나, 마지막 줄(합계) 바로 앞에 넣었을 때.
++            if start == 0 || !(new == last || (new + 1 == last && start >= 2)) {
++                continue;
++            }
++            (back, front)
++        } else {
++            // 뒷줄을 본떴다: 표의 처음이거나, 첫 줄(제목) 바로 뒤에 넣었을 때.
++            if end == last || new > 1 {
++                continue;
++            }
++            (front, back)
++        };
++        let properties = core.get_cell_properties_by_cell_path_native(
++            address.section,
++            address.paragraph,
++            &[(address.control, model, 0)],
++            model,
++        )?;
++        let properties: Value = serde_json::from_str(&properties).unwrap_or(Value::Null);
++        if let Some(line) = properties.get(opposite) {
++            if properties.get(shared) != Some(line) {
++                changes.push((model, json!({ shared: line }).to_string()));
++            }
++        }
++    }
++    Ok(changes)
 +}
 +
 +/// 왼쪽 위 셀부터 글을 채운다. 표를 넘으면 아래와 오른쪽에 줄·칸을 늘린다.
@@ -2513,12 +2581,12 @@ index 0000000..45e739d
 +        let (rows, cols) = (table.row_count, table.col_count);
 +        for _ in usize::from(rows)..needed_rows {
 +            let last = table_at(core, address)?.row_count - 1;
-+            insert_row(core, address, last, true)?;
++            insert_line(core, address, Axis::Row, last, true)?;
 +        }
 +        if needed_cols > usize::from(cols) {
 +            for _ in usize::from(cols)..needed_cols {
 +                let last = table_at(core, address)?.col_count - 1;
-+                insert_column(core, address, last, true)?;
++                insert_line(core, address, Axis::Column, last, true)?;
 +            }
 +            core.fit_table_to_page_native(section, paragraph, control)?;
 +        }
@@ -2601,28 +2669,36 @@ index 0000000..45e739d
 +    result
 +}
 +
-+/// 셀 속성을 셀마다 바꾼다. 문서 코어의 함수는 셀 하나마다 구역 본문을 모두 다시 짜맞추므로,
-+/// 그동안 구역에 이 표의 문단만 남겨 두고 끝난 뒤 본문을 한 번만 짜맞춘다.
-+/// 중간에 실패하면 바깥 트랜잭션이 문서를 통째로 되돌린다.
++/// 셀 속성을 셀마다 바꾸고 쪽을 한 번 나눈다.
 +fn set_cell_properties(
 +    core: &mut DocumentCore,
 +    address: TableAddress,
 +    changes: &[(usize, String)],
 +) -> Result<(), NativeHostError> {
++    batched(core, |core| apply_cell_properties(core, address, changes))
++}
++
++/// 셀 속성을 셀마다 바꾼다. 문서 코어의 함수는 셀 하나마다 구역 본문을 모두 다시 짜맞추므로,
++/// 그동안 구역에 이 표의 문단만 남겨 두고 끝난 뒤 본문을 한 번만 짜맞춘다.
++/// 쪽 나누기를 미룬 상태에서 부른다. 중간에 실패하면 바깥 트랜잭션이 문서를 통째로 되돌린다.
++fn apply_cell_properties(
++    core: &mut DocumentCore,
++    address: TableAddress,
++    changes: &[(usize, String)],
++) -> Result<(), NativeHostError> {
 +    let section = address.section;
-+    batched(core, |core| {
-+        let paragraphs = &mut core.document.sections[section].paragraphs;
-+        let mut others = std::mem::take(paragraphs);
-+        paragraphs.push(std::mem::take(&mut others[address.paragraph]));
-+        let result = changes.iter().try_for_each(|(cell, props)| {
-+            core.set_cell_properties_native(section, 0, address.control, *cell, props)
-+                .map(|_| ())
-+        });
-+        others[address.paragraph] = core.document.sections[section].paragraphs.remove(0);
-+        core.document.sections[section].paragraphs = others;
-+        core.recompose_section(section);
-+        Ok(result?)
-+    })
++    let paragraphs = &mut core.document.sections[section].paragraphs;
++    let mut others = std::mem::take(paragraphs);
++    paragraphs.push(std::mem::take(&mut others[address.paragraph]));
++    let result = changes.iter().try_for_each(|(cell, props)| {
++        core.set_cell_properties_native(section, 0, address.control, *cell, props)
++            .map(|_| ())
++    });
++    others[address.paragraph] = core.document.sections[section].paragraphs.remove(0);
++    core.document.sections[section].paragraphs = others;
++    core.document.sections[section].raw_stream = None;
++    core.recompose_section(section);
++    result.map_err(NativeHostError::from)
 +}
 +
 +fn table_of(position: &NativeTextPosition) -> Result<(TableAddress, usize), NativeHostError> {

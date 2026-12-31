@@ -93,6 +93,39 @@ final class Desk {
         CGImageDestinationFinalize(destination)
     }
 
+    /// 그림에서 빨간 선이 어디 있는지 본다. 셀마다 네 변의 가운데를 살펴, 표의 바깥 변에만 있으면 "바깥 전부".
+    func redLines() throws -> String {
+        let scale = 3.0
+        let image = try session.render(page: 0, scale: scale).image
+        let width = image.width, height = image.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let context = CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        func isRed(_ x: Double, _ y: Double) -> Bool {
+            for dx in -4...4 {
+                for dy in -4...4 {
+                    let px = Int(x * scale) + dx, py = Int(y * scale) + dy
+                    guard (0..<width).contains(px), (0..<height).contains(py) else { continue }
+                    let at = (py * width + px) * 4
+                    if pixels[at] > 150, pixels[at + 1] < 90, pixels[at + 2] < 90 { return true }
+                }
+            }
+            return false
+        }
+        var wrong: [String] = []
+        for cell in table.rects {
+            let r = cell.cgRect
+            for (name, x, y, isOuter) in [
+                ("위", r.midX, r.minY, cell.row == 0), ("아래", r.midX, r.maxY, cell.row + cell.rowSpan == info.rowCount),
+                ("왼쪽", r.minX, r.midY, cell.col == 0), ("오른쪽", r.maxX, r.midY, cell.col + cell.colSpan == info.colCount),
+            ] where isRed(x, y) != isOuter {
+                wrong.append("\(cell.row + 1)줄 \(cell.col + 1)칸 \(name) \(isOuter ? "없음" : "있음")")
+            }
+        }
+        return wrong.isEmpty ? "바깥 전부" : wrong.joined(separator: ", ")
+    }
+
     func saved(as format: DocumentFormat) throws -> Data {
         let prepared = try session.prepareSave(as: format)
         try session.acknowledgeSave(prepared)
@@ -275,6 +308,48 @@ func newDocument() throws {
     check("합친 셀 아래에 추가해도 제목 줄 배경을 가져오지 않음", looks == ["YYY", "...", "...", "...", "...", "..."], "\(looks)")
     style.session.close()
 
+    // 바깥 선이 굵은 표의 모서리마다 셀을 합쳐도 바깥 선이 끊기지 않아야 한다 (그림으로 확인).
+    let outline = try Desk(data: Data())
+    try outline.run(.table(.insert(rows: 5, cols: 5, texts: [])))
+    try outline.run(.cellBlock(.whole))
+    try outline.run(.table(.borders([.insideHorizontal, .insideVertical], TableBorderLine(kind: .dot, width: 1, color: "#808080"))))
+    try outline.run(.table(.borders([.top, .bottom, .left, .right], TableBorderLine(kind: .solid, width: 7, color: "#C00000"))))
+    for (from, to) in [((0, 3), (1, 4)), ((3, 0), (4, 1)), ((3, 3), (4, 4)), ((2, 1), (2, 3))] {
+        try outline.block(from, to)
+        try outline.run(.table(.mergeCells))
+        try outline.type(from.0, from.1, "합침")
+    }
+    check("모서리 셀 합치기", outline.info.cells.count == 25 - 3 * 3 - 2)
+    try outline.picture("7-합쳐도 바깥 선")
+    let corners = try outline.redLines()
+    check("합쳐도 바깥 선이 끊기지 않고 안쪽에는 없음", corners == "바깥 전부", corners)
+    outline.session.close()
+
+    // 줄·칸을 어디에 추가해도 굵은 바깥 선은 바깥에만 있어야 한다.
+    let framed = try Desk(data: Data())
+    try framed.run(.table(.insert(rows: 3, cols: 3, texts: [])))
+    try framed.run(.cellBlock(.whole))
+    try framed.run(.table(.borders([.top, .bottom, .left, .right], TableBorderLine(kind: .solid, width: 7, color: "#C00000"))))
+    try framed.put(2, 2)
+    var next = framed.last.selection!.focus
+    next.cellPath[0].cell += 1
+    try framed.run(.moveToCell(next))
+    for (label, row, col, action) in [
+        ("마지막 셀 Tab", 0, 0, nil), ("맨 아래 두 줄", 3, 0, TableAction.insertRows(below: true, count: 2, enter: false)),
+        ("맨 위", 0, 0, .insertRows(below: false, count: 1, enter: false)), ("맨 오른쪽", 0, 2, .insertColumns(right: true, count: 1)),
+        ("맨 왼쪽", 0, 0, .insertColumns(right: false, count: 1)), ("가운데", 2, 2, .insertRows(below: true, count: 1, enter: false)),
+        ("마지막 줄 위", 6, 1, .insertRows(below: false, count: 1, enter: false)),
+    ] {
+        if let action {
+            try framed.put(row, col)
+            try framed.run(.table(action))
+        }
+        let lines = try framed.redLines()
+        check("\(label)에 추가해도 바깥 선은 바깥에만 (\(framed.info.rowCount)×\(framed.info.colCount))", lines == "바깥 전부", lines)
+    }
+    try framed.picture("8-추가해도 바깥 선")
+    framed.session.close()
+
     print("— 크기")
     try desk.run(.cellBlock(.clear))
     let old = desk.info.columnWidths
@@ -362,7 +437,10 @@ func newDocument() throws {
     let expectedCells = desk.info.cells
     let expectedFill = desk.info.fillColor
     for format in [DocumentFormat.hwp, .hwpx] {
-        let again = try Desk(data: try desk.saved(as: format))
+        let data = try desk.saved(as: format)
+        // 한컴 뷰어 같은 다른 프로그램으로도 열어 볼 수 있게 저장본을 남긴다.
+        if let pictures { try data.write(to: pictures.appendingPathComponent("표.\(format)")) }
+        let again = try Desk(data: data)
         try again.run(.select(.caret(at: TextPosition(section: 0, paragraph: 1, scalarOffset: 0,
                                                       cellPath: [CellPathEntry(control: 0, cell: 0, paragraph: 0)]))))
         let texts = try again.texts()
