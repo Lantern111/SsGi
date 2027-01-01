@@ -247,16 +247,16 @@ func newDocument() throws {
     check("셀 배경", desk.info.fillColor?.uppercased() == "#DCE6F2", desk.info.fillColor ?? "없음")
     try desk.run(.table(.verticalAlign(1)))
     check("세로 가운데", desk.info.verticalAlign == 1)
-    try desk.run(.charFormat(CharFormatChange(bold: true, textColor: "#1F4E79")))
-    try desk.run(.paraFormat(ParaFormatChange(alignment: .center)))
+    try desk.run(.charFormat(CharFormat(bold: true, textColor: "#1F4E79")))
+    try desk.run(.paraFormat(ParaFormat(alignment: .center)))
     try desk.run(.cellBlock(.clear))
     var bold: [Bool] = []
     for col in 0..<4 {
         try desk.put(0, col)
-        bold.append(desk.last.formatState?.bold == true && desk.last.formatState?.alignment == .center)
+        bold.append(desk.last.formatState?.char.bold == true && desk.last.formatState?.para.alignment == .center)
     }
     try desk.put(1, 0)
-    check("블록의 셀 모두(빈 셀도) 진하게·가운데, 아래 줄은 그대로", bold == [true, true, true, true] && desk.last.formatState?.bold == false, "\(bold)")
+    check("블록의 셀 모두(빈 셀도) 진하게·가운데, 아래 줄은 그대로", bold == [true, true, true, true] && desk.last.formatState?.char.bold == false, "\(bold)")
     check("아래 줄은 배경 없음", desk.info.fillColor == nil, desk.info.fillColor ?? "")
     try desk.run(.cellBlock(.extend))
     try desk.run(.cellBlock(.extend))
@@ -500,8 +500,8 @@ func newDocument() throws {
     let count = try long.session.find("번째 줄", caseSensitive: true).total
     check("1,500줄 붙이기 \(time)ms, \(long.last.pageCount)쪽", count == 1500 && time < 5000, "\(count)줄")
     try long.run(.command(.selectAll))
-    let formatting = try milliseconds { try long.run(.charFormat(CharFormatChange(bold: true, fontSize: 12))) }
-    check("모두 골라 글자 모양 바꾸기 \(formatting)ms", formatting < 5000 && long.last.formatState?.bold == true)
+    let formatting = try milliseconds { try long.run(.charFormat(CharFormat(bold: true, fontSize: 12))) }
+    check("모두 골라 글자 모양 바꾸기 \(formatting)ms", formatting < 5000 && long.last.formatState?.char.bold == true)
     let everything = try long.run(.copy).clipboard
     check("모두 복사", everything?.plain == lines.joined(separator: "\n"))
     long.session.close()
@@ -589,8 +589,8 @@ func existingTables(_ url: URL) throws {
             (.fill("#FFF2CC"), true), (.verticalAlign(2), true), (.clearCells, true),
             (.borders(CellEdge.allCases, TableBorderLine(kind: .solid, width: 4, color: "#0070C0")), true),
         ] as [(TableAction, Bool)] + (whole ? [(.mergeCells, true)] : [])).map { (EditIntent.table($0.0), $0.1) } + [
-            (.charFormat(CharFormatChange(bold: true, fontSize: 9)), true),
-            (.paraFormat(ParaFormatChange(alignment: .center)), true),
+            (.charFormat(CharFormat(bold: true, fontSize: 9)), true),
+            (.paraFormat(ParaFormat(alignment: .center)), true),
         ]
         for (intent, needsBlock) in actions {
             let name = intent.undoActionName

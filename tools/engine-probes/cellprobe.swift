@@ -55,13 +55,11 @@ try EngineThread.shared.sync {
     var markerEnd = start
     markerEnd.scalarOffset += UInt32(marker.count)
     apply(try session.setSelection(TextSelection(anchor: start, focus: markerEnd), revision: rev))
-    apply(try session.applyCharFormat(CharFormatChange(bold: true), revision: rev))
-    var inside = start
-    inside.scalarOffset += 1
-    check("칸 안 글자 진하게 (bold=\(try session.formatState(at: inside).bold))",
-          try session.formatState(at: inside).bold)
-    apply(try session.applyParaFormat(ParaFormatChange(alignment: .center), revision: rev))
-    let alignment = try session.formatState(at: inside).alignment
+    apply(try session.applyCharFormat(CharFormat(bold: true), revision: rev))
+    let bold = try session.formatState(block: nil, revision: rev).char.bold
+    check("칸 안 글자 진하게 (bold=\(bold.map(String.init) ?? "섞임"))", bold == true)
+    apply(try session.applyParaFormat(ParaFormat(alignment: .center), revision: rev))
+    let alignment = try session.formatState(block: nil, revision: rev).para.alignment
     check("칸 안 문단 가운데 정렬 (\(String(describing: alignment)))", alignment == .center)
 
     // 3) 복사: 글자 + HTML

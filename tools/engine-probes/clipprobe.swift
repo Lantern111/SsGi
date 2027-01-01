@@ -16,7 +16,7 @@ try EngineThread.shared.sync {
 
     var outcome = try session.beginEdit(selection: first.selection, revision: rev)
     rev = outcome.revision
-    outcome = try session.applyCharFormat(CharFormatChange(bold: true, textColor: "#FF0000"), revision: rev)
+    outcome = try session.applyCharFormat(CharFormat(bold: true, textColor: "#FF0000"), revision: rev)
     rev = outcome.revision
     print("원래 위치: 문단", first.position.paragraph, "오프셋", first.position.scalarOffset); print("서식 뒤 선택:", outcome.selection.anchor.scalarOffset, "→", outcome.selection.focus.scalarOffset)
 
@@ -31,17 +31,23 @@ try EngineThread.shared.sync {
     target.scalarOffset += UInt32(first.length + 10)
     outcome = try session.setSelection(.caret(at: target), revision: rev)
     rev = outcome.revision
-    let before = try session.formatState(at: target)
-    print("붙일 자리 원래 서식: bold=\(before.bold) color=\(before.textColor ?? "nil")")
+    /// 붙인 글자들의 공통 모양.
+    func shape(from start: TextPosition, length: Int) throws -> CharFormat {
+        var end = start
+        end.scalarOffset += UInt32(length)
+        rev = try session.setSelection(TextSelection(anchor: start, focus: end), revision: rev).revision
+        defer { rev = (try? session.setSelection(.caret(at: end), revision: rev).revision) ?? rev }
+        return try session.formatState(block: nil, revision: rev).char
+    }
+    let before = try session.formatState(block: nil, revision: rev).char
+    print("붙일 자리 원래 서식: bold=\(before.bold.map(String.init) ?? "섞임") color=\(before.textColor ?? "섞임")")
     if let html = clip.html {
         outcome = try session.pasteHtml(html, revision: rev)
         rev = outcome.revision
         print("붙인 뒤 커서:", outcome.selection.focus.paragraph, outcome.selection.focus.scalarOffset)
-        var inside = target
-        inside.scalarOffset += 2
-        let state = try session.formatState(at: inside)
-        check("붙인 글자 진하게 (bold=\(state.bold))", state.bold)
-        check("붙인 글자 빨강 (color=\(state.textColor ?? "nil"))", state.textColor?.uppercased() == "#FF0000")
+        let state = try shape(from: target, length: word.unicodeScalars.count)
+        check("붙인 글자 진하게 (bold=\(state.bold.map(String.init) ?? "섞임"))", state.bold == true)
+        check("붙인 글자 빨강 (color=\(state.textColor ?? "섞임"))", state.textColor?.uppercased() == "#FF0000")
         let after = try session.searchAll(word, caseSensitive: false)
         check("찾기 결과 \(matches.count) → \(after.count) (하나 늘어야 함)", after.count == matches.count + 1)
     } else {
@@ -55,10 +61,8 @@ try EngineThread.shared.sync {
     rev = outcome.revision
     outcome = try session.pasteText(clip.plain, revision: rev)
     rev = outcome.revision
-    var plainInside = plainTarget
-    plainInside.scalarOffset += 2
-    let plainState = try session.formatState(at: plainInside)
-    check("서식 없이 붙인 글자는 진하지 않음 (bold=\(plainState.bold))", !plainState.bold)
+    let plainState = try shape(from: plainTarget, length: clip.plain.unicodeScalars.count)
+    check("서식 없이 붙인 글자는 진하지 않음 (bold=\(plainState.bold.map(String.init) ?? "섞임"))", plainState.bold == false)
 
     // 3) 실행 취소 두 번이면 붙이기 둘 다 사라진다
     outcome = try session.undo(revision: rev); rev = outcome.revision

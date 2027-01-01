@@ -1,5 +1,5 @@
 diff --git a/bindings/Native/src/session.rs b/bindings/Native/src/session.rs
-index 6aacb5f..057d8e1 100644
+index 6aacb5f..6fb62aa 100644
 --- a/bindings/Native/src/session.rs
 +++ b/bindings/Native/src/session.rs
 @@ -10,6 +10,7 @@ use rhwp_core::document_core::native_interaction::{
@@ -95,12 +95,18 @@ index 6aacb5f..057d8e1 100644
      HitTest {
          page: u32,
          x: f64,
-@@ -277,6 +310,13 @@ enum Request {
+@@ -277,6 +310,19 @@ enum Request {
      },
      Caret {
          position: NativeTextPosition,
 +        #[serde(default)]
 +        line_end: bool,
++    },
++    /// 고른 곳(또는 커서에서 칠 글자)의 글자·문단 모양. 값이 섞인 속성은 빠진다.
++    FormatSummary {
++        #[serde(default)]
++        block: Option<rhwp_core::native_host::table_command::NativeCellBlock>,
++        expected_revision: u64,
 +    },
 +    /// `position` 이 든 낱말이나 문단의 선택 영역.
 +    SelectionUnit {
@@ -109,7 +115,7 @@ index 6aacb5f..057d8e1 100644
      },
      SelectionRects {
          selection: NativeTextSelection,
-@@ -880,7 +920,18 @@ pub unsafe extern "C" fn rhwp_session_request(
+@@ -880,7 +926,18 @@ pub unsafe extern "C" fn rhwp_session_request(
                      });
                      Ok(json!({"ok":true,"snapshot":session.accessibility_snapshot(&request, selection)?}))
                  }
@@ -129,7 +135,7 @@ index 6aacb5f..057d8e1 100644
                  Request::ImeContext {expected_revision}=>Ok(json!({"ok":true,"context":record.editor_mut()?.ime_context(expected_revision)?})),
                  Request::ImeEditContext {expected_revision}=>Ok(json!({"ok":true,"context":record.editor_mut()?.ime_edit_context(expected_revision)?})),
                  Request::ApplyImeEdit {expected_revision, expected, edit}=>Ok(edit_result(record.editor_mut()?.apply_ime_edit(expected_revision,&expected,edit)?)),
-@@ -891,6 +942,7 @@ pub unsafe extern "C" fn rhwp_session_request(
+@@ -891,6 +948,7 @@ pub unsafe extern "C" fn rhwp_session_request(
                  },
                  Request::PasteText {text,expected_revision}=>Ok(edit_result(record.editor_mut()?.paste_text(expected_revision,&text)?)),
                  Request::PasteHtml {html,expected_revision}=>Ok(edit_result(record.editor_mut()?.paste_html(expected_revision,&html)?)),
@@ -137,7 +143,7 @@ index 6aacb5f..057d8e1 100644
                  Request::PrepareSave { format } => {
                      let prepared = record.prepare_save(format)?;
                      let caret_saved = prepared.caret_saved();
-@@ -917,7 +969,7 @@ pub unsafe extern "C" fn rhwp_session_request(
+@@ -917,7 +975,7 @@ pub unsafe extern "C" fn rhwp_session_request(
                      Ok(json!({"ok":true,"isDirty":status.dirty,"status":status}))
                  }
                  Request::BeginEdit { .. } => unreachable!("handled before borrowing session"),
@@ -146,7 +152,7 @@ index 6aacb5f..057d8e1 100644
                  Request::ReplaceSelection { text, expected_revision } => Ok(edit_result(record.editor_mut()?.replace_selection(expected_revision,&text)?)),
                  Request::BeginComposition { expected_revision } => Ok(edit_result(record.editor_mut()?.begin_composition(expected_revision)?)),
                  Request::UpdateComposition { composition_id, text, expected_revision } => Ok(edit_result(record.editor_mut()?.update_composition(expected_revision,composition_id,&text)?)),
-@@ -927,8 +979,14 @@ pub unsafe extern "C" fn rhwp_session_request(
+@@ -927,8 +985,15 @@ pub unsafe extern "C" fn rhwp_session_request(
                  Request::Undo { expected_revision } => Ok(edit_result(record.editor_mut()?.undo(expected_revision)?)),
                  Request::Redo { expected_revision } => Ok(edit_result(record.editor_mut()?.redo(expected_revision)?)),
                  Request::ClearHistory { expected_revision } => Ok(edit_result(record.editor_mut()?.clear_history(expected_revision)?)),
@@ -158,10 +164,24 @@ index 6aacb5f..057d8e1 100644
 +                    let caret = if line_end { document.native_line_end_caret(&position)? } else { document.native_caret_rect(&position)? };
 +                    Ok(json!({"ok":true,"caret":caret}))
 +                }
++                Request::FormatSummary { block, expected_revision } => Ok(json!({"ok":true,"result":record.editor_mut()?.format_summary(expected_revision,block)?})),
 +                Request::SelectionUnit { position, unit } => Ok(json!({"ok":true,"selection":rhwp_core::native_host::commands::selection_unit(session.document(),&position,unit)?})),
                  Request::SelectionRects { selection } => Ok(json!({"ok":true,"rects":session.document().native_selection_rects(&selection)?})),
                  Request::MoveVertical { position, direction, preferred_x } => Ok(json!({"ok":true,"movement":session.document().native_move_vertical(&position,direction,preferred_x)?})),
                  Request::FontState {} => Ok(json!({"ok":true,"state":session.font_state(),"fontGeneration":session.font_generation()})),
+diff --git a/src/document_core/commands/cell_format_origin.rs b/src/document_core/commands/cell_format_origin.rs
+index d5d0835..8a3b1bd 100644
+--- a/src/document_core/commands/cell_format_origin.rs
++++ b/src/document_core/commands/cell_format_origin.rs
+@@ -24,7 +24,7 @@ impl DocumentCore {
+         )
+     }
+ 
+-    pub(super) fn restamp_cell_format_origin_by_path(
++    pub(crate) fn restamp_cell_format_origin_by_path(
+         &mut self,
+         section: usize,
+         parent: usize,
 diff --git a/src/document_core/commands/clipboard.rs b/src/document_core/commands/clipboard.rs
 index 1245903..3e1c432 100644
 --- a/src/document_core/commands/clipboard.rs
@@ -200,6 +220,84 @@ index 1245903..3e1c432 100644
              ));
          }
  
+diff --git a/src/document_core/commands/document.rs b/src/document_core/commands/document.rs
+index 30208a0..90712e4 100644
+--- a/src/document_core/commands/document.rs
++++ b/src/document_core/commands/document.rs
+@@ -389,6 +389,19 @@ impl DocumentCore {
+             include_empty,
+             include_cell_empty,
+         );
++        if hwp5_origin_hwpx {
++            let is_hwp3_variant = document.layout_profile().hwp3_layout();
++            for section in &mut document.sections {
++                for paragraph in &mut section.paragraphs {
++                    Self::reflow_omitted_cell_lines(
++                        paragraph,
++                        &styles,
++                        DEFAULT_DPI,
++                        is_hwp3_variant,
++                    );
++                }
++            }
++        }
+         // 캡션의 표시 여부·문서 계보와 별개로 글자모양은 실제 줄 상자를 정의한다.
+         // 예약과 배치가 같은 구성 결과를 쓰도록 없는 캡션 줄만 보완한다.
+         for section in &mut document.sections {
+@@ -727,6 +740,53 @@ impl DocumentCore {
+         }
+     }
+ 
++    /// 저장할 때 뺀 셀 문단의 줄을 저장하기 전처럼 다시 짠다 (SsGi 패치).
++    ///
++    /// HWP5 계보 HWPX 는 원본에 줄이 없던 문단에 표식을 남긴다. 표식도 줄도 없으면 편집하면서 이
++    /// 엔진이 짠 줄이라 저장이 뺀 것이다. 그대로 두면 그릴 때 다른 규칙으로 나눠서, 다시 연 표의
++    /// 줄과 안 여백이 저장하기 전과 달라진다.
++    fn reflow_omitted_cell_lines(
++        host: &mut Paragraph,
++        styles: &ResolvedStyleSet,
++        dpi: f64,
++        is_hwp3_variant: bool,
++    ) {
++        for control in &mut host.controls {
++            let Control::Table(table) = control else {
++                continue;
++            };
++            let metrics = Self::table_cell_reflow_metrics(table);
++            for (cell, (width, left, right)) in table.cells.iter_mut().zip(metrics) {
++                let available = crate::renderer::hwpunit_to_px(
++                    width - i32::from(left) - i32::from(right),
++                    dpi,
++                )
++                .max(0.0);
++                let mut first_changed = None;
++                for (index, paragraph) in cell.paragraphs.iter_mut().enumerate() {
++                    Self::reflow_omitted_cell_lines(paragraph, styles, dpi, is_hwp3_variant);
++                    if !paragraph.line_segs.is_empty() {
++                        continue;
++                    }
++                    let style = styles.para_styles.get(paragraph.para_shape_id as usize);
++                    let frame = ParagraphBox::content_for_style(available, style, dpi);
++                    reflow_line_segs(paragraph, frame, styles, dpi);
++                    first_changed.get_or_insert(index);
++                }
++                if let Some(first) = first_changed {
++                    super::text_editing::recalculate_cell_paragraph_vpos(
++                        &mut cell.paragraphs,
++                        first,
++                        None,
++                        styles,
++                        dpi,
++                        is_hwp3_variant,
++                    );
++                }
++            }
++        }
++    }
++
+     /// lineSegArray가 없는(line_height=0) 문단에 대해 합성 LineSeg를 생성한다.
+     ///
+     /// HWPX 파일에서 `<hp:lineSegArray>`가 누락된 문단은 모든 LineSeg 필드가 0으로
 diff --git a/src/document_core/commands/foreign_paste.rs b/src/document_core/commands/foreign_paste.rs
 index eeefe22..1dbc376 100755
 --- a/src/document_core/commands/foreign_paste.rs
@@ -293,7 +391,7 @@ index eeefe22..1dbc376 100755
  fn find_foreign_bin_content(foreign: &Document, id: u16) -> Option<&BinDataContent> {
      if id == 0 {
 diff --git a/src/document_core/commands/text_editing.rs b/src/document_core/commands/text_editing.rs
-index 38c0834..c6b424f 100644
+index 38c0834..26c6d28 100644
 --- a/src/document_core/commands/text_editing.rs
 +++ b/src/document_core/commands/text_editing.rs
 @@ -1910,7 +1910,7 @@ impl DocumentCore {
@@ -305,7 +403,22 @@ index 38c0834..c6b424f 100644
          &mut self,
          section_idx: usize,
          para_idx: usize,
-@@ -3858,7 +3858,7 @@ impl DocumentCore {
+@@ -3265,6 +3265,14 @@ impl DocumentCore {
+                         .and_then(|cell| cell.paragraphs.get_mut(cell_para_idx))
+                 };
+                 if let Some(cell_para) = cell_para {
++                    // SsGi 패치: 이 엔진이 짠 줄에는 지켜야 할 저장 경계가 없다. 문단 모양을 바꿀
++                    // 때나 다시 열 때와 같은 방법으로 처음부터 나눠야 줄이 서로 같다.
++                    let edit_char_offset = edit_char_offset.filter(|_| {
++                        cell_para
++                            .line_segs
++                            .iter()
++                            .any(|line| line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0)
++                    });
+                     if let Some(edit_char_offset) = edit_char_offset {
+                         // 저장 LINE_SEG와 token boundary가 맞는 HWP/HWPX 문단은 한컴의
+                         // 증분 편집처럼 앞선 줄을 그대로 둔다. helper가 prefix가 유효하지
+@@ -3858,7 +3866,7 @@ impl DocumentCore {
          self.inherit_text_reflowed_table_controls(section_idx, para_idx, 0, &kept)
      }
  
@@ -315,7 +428,7 @@ index 38c0834..c6b424f 100644
          section_idx: usize,
          start_para: usize,
 diff --git a/src/document_core/native_interaction.rs b/src/document_core/native_interaction.rs
-index 9d7ce47..4dd9099 100644
+index 9d7ce47..9d595cd 100644
 --- a/src/document_core/native_interaction.rs
 +++ b/src/document_core/native_interaction.rs
 @@ -1,12 +1,13 @@
@@ -371,7 +484,7 @@ index 9d7ce47..4dd9099 100644
      }
  
      pub fn native_caret_rect(
-@@ -154,6 +153,161 @@ impl DocumentCore {
+@@ -154,6 +153,202 @@ impl DocumentCore {
          position: &NativeTextPosition,
      ) -> Result<NativeCaretRect, NativeInteractionError> {
          self.check_native_interaction_support(position)?;
@@ -405,23 +518,64 @@ index 9d7ce47..4dd9099 100644
 +        if behind.page == caret.page && (behind.y - caret.y).abs() < caret.height / 2.0 {
 +            return None;
 +        }
-+        let rects = self
-+            .native_selection_rects(&NativeTextSelection {
-+                anchor: position.clone(),
-+                focus: next,
-+            })
-+            .ok()?;
 +        // A space that ends a line has its next offset on the next line as well.
++        // Where the paragraph goes on to another page, one character alone has no
++        // rectangle there: the core looks for both of its sides on one page.
 +        let middle = behind.y + behind.height / 2.0;
-+        let first = rects.iter().find(|rect| {
-+            rect.page == behind.page
-+                && rect.bounds.y <= middle
-+                && middle <= rect.bounds.y + rect.bounds.height
++        let first = [1, 2].iter().find_map(|length| {
++            let mut focus = position.clone();
++            focus.scalar_offset += length;
++            let rects = self
++                .native_selection_rects(&NativeTextSelection {
++                    anchor: position.clone(),
++                    focus,
++                })
++                .ok()?;
++            rects.into_iter().find(|rect| {
++                rect.page == behind.page
++                    && rect.bounds.y <= middle
++                    && middle <= rect.bounds.y + rect.bounds.height
++            })
 +        })?;
 +        Some(NativeCaretRect {
 +            x: first.bounds.x,
 +            ..behind
 +        })
++    }
++
++    /// The core answers a point beside an object with the offset on its other side
++    /// now and then (SsGi patch). Step along the line to the offset nearest to `x`.
++    fn nearest_slot(&self, position: NativeTextPosition, x: f64) -> NativeTextPosition {
++        let Ok(paragraph) = self.native_text_paragraph(&position) else {
++            return position;
++        };
++        if !paragraph.controls.iter().any(Control::is_logical_inline) {
++            return position;
++        }
++        let Ok(origin) = self.native_caret_rect(&position) else {
++            return position;
++        };
++        let count = logical_paragraph_length(paragraph) as i64;
++        let mut best = (position.clone(), (origin.x - x).abs());
++        for step in [1, -1] {
++            let mut offset = i64::from(position.scalar_offset) + step;
++            while (0..=count).contains(&offset) {
++                let mut next = position.clone();
++                next.scalar_offset = offset as u32;
++                let Ok(caret) = self.native_caret_rect(&next) else {
++                    break;
++                };
++                let overlap =
++                    (caret.y + caret.height).min(origin.y + origin.height) - caret.y.max(origin.y);
++                let distance = (caret.x - x).abs();
++                if caret.page != origin.page || overlap <= 0.0 || distance >= best.1 {
++                    break;
++                }
++                best = (next, distance);
++                offset += step;
++            }
++        }
++        best.0
 +    }
 +
 +    /// Whether a point is nearer to the end of the line that wraps at `position`
@@ -533,7 +687,7 @@ index 9d7ce47..4dd9099 100644
          let json = if position.cell_path.is_empty() {
              self.get_cursor_rect_native(
                  position.section as usize,
-@@ -171,6 +325,30 @@ impl DocumentCore {
+@@ -171,6 +366,30 @@ impl DocumentCore {
          self.native_decode_caret(decode(&json)?)
      }
  
@@ -564,11 +718,12 @@ index 9d7ce47..4dd9099 100644
      pub fn native_hit_test(
          &self,
          page: u32,
-@@ -184,12 +362,16 @@ impl DocumentCore {
+@@ -184,12 +403,17 @@ impl DocumentCore {
              ));
          }
          let hit: LegacyHit = decode(&self.hit_test_native(page, x, y)?)?;
 +        let position = self.native_decode_position(hit.position)?;
++        let position = self.nearest_slot(position, x);
 +        let caret = hit
 +            .caret
 +            .map(|rect| self.native_decode_caret(rect))
@@ -586,7 +741,7 @@ index 9d7ce47..4dd9099 100644
          })
      }
  
-@@ -211,18 +393,6 @@ impl DocumentCore {
+@@ -211,18 +435,6 @@ impl DocumentCore {
          if position_order(start) > position_order(end) {
              std::mem::swap(&mut start, &mut end);
          }
@@ -605,7 +760,7 @@ index 9d7ce47..4dd9099 100644
          if start == end {
              return Ok(Vec::new());
          }
-@@ -249,6 +419,11 @@ impl DocumentCore {
+@@ -249,6 +461,11 @@ impl DocumentCore {
              )?
          };
          let rects: Vec<LegacySelectionRect> = decode(&json)?;
@@ -617,7 +772,7 @@ index 9d7ce47..4dd9099 100644
          rects
              .into_iter()
              .map(|rect| {
-@@ -268,6 +443,27 @@ impl DocumentCore {
+@@ -268,6 +485,27 @@ impl DocumentCore {
              .collect()
      }
  
@@ -645,7 +800,7 @@ index 9d7ce47..4dd9099 100644
      /// Move one visual line through the existing navigation implementation.
      /// Nested cells preserve the complete path. Their existing table-boundary
      /// behavior is retained: navigation can stay at the boundary rather than exit.
-@@ -288,14 +484,25 @@ impl DocumentCore {
+@@ -288,14 +526,25 @@ impl DocumentCore {
              NativeVerticalDirection::Down => 1,
          };
          let preferred_x = preferred_x.unwrap_or(-1.0);
@@ -673,7 +828,7 @@ index 9d7ce47..4dd9099 100644
              )?
          } else {
              self.move_vertical_by_path_native(
-@@ -311,8 +518,22 @@ impl DocumentCore {
+@@ -311,8 +560,22 @@ impl DocumentCore {
          if !movement.preferred_x.is_finite() || movement.preferred_x < 0.0 {
              return Err(invalid_result("navigation returned an invalid preferred x"));
          }
@@ -697,7 +852,7 @@ index 9d7ce47..4dd9099 100644
              caret: if movement.rect_valid {
                  Some(self.native_decode_caret(movement.caret)?)
              } else {
-@@ -356,7 +577,7 @@ impl DocumentCore {
+@@ -356,7 +619,7 @@ impl DocumentCore {
                  .and_then(|cell| cell.paragraphs.get(entry.paragraph as usize))
                  .ok_or_else(invalid)?;
          }
@@ -706,6 +861,29 @@ index 9d7ce47..4dd9099 100644
              return Err(invalid());
          }
          Ok(paragraph)
+diff --git a/src/document_core/queries/cursor_nav.rs b/src/document_core/queries/cursor_nav.rs
+index 4f1b71b..0308c59 100644
+--- a/src/document_core/queries/cursor_nav.rs
++++ b/src/document_core/queries/cursor_nav.rs
+@@ -2511,10 +2511,14 @@ impl DocumentCore {
+             // 편집한 HWPX는 저장 줄을 생략할 수 있다. 캐럿과 같은 렌더 트리의
+             // 실제 TextLine 소유·글자 경계만 사용하며 좌표로 줄을 추정하지 않는다.
+             let mut rendered_starts = Vec::new();
+-            if para
+-                .controls
+-                .iter()
+-                .any(|control| matches!(control, Control::Form(form) if form.common.treat_as_char))
++            // SsGi 패치: 셀에는 저장 줄이 없거나 그린 줄과 다를 수 있다. 개체는 줄 시작을
++            // 알려 주는 글자가 없어서 글만 든 문단에서 쓴다.
++            let plain_cell_text =
++                cell_target.is_some() && !para.controls.iter().any(Control::is_logical_inline);
++            if plain_cell_text
++                || para.controls.iter().any(
++                    |control| matches!(control, Control::Form(form) if form.common.treat_as_char),
++                )
+             {
+                 for (_, tree) in &tree_cache {
+                     collect_rendered_line_starts(
 diff --git a/src/document_core/queries/cursor_rect.rs b/src/document_core/queries/cursor_rect.rs
 index 5054752..35a9b04 100644
 --- a/src/document_core/queries/cursor_rect.rs
@@ -1427,7 +1605,7 @@ index 42ad490..d382f43 100644
      Ok(())
  }
 diff --git a/src/native_host/commands.rs b/src/native_host/commands.rs
-index c0e3ac5..d0aeee4 100644
+index c0e3ac5..053f755 100644
 --- a/src/native_host/commands.rs
 +++ b/src/native_host/commands.rs
 @@ -1,18 +1,30 @@
@@ -1451,7 +1629,8 @@ index c0e3ac5..d0aeee4 100644
  use unicode_segmentation::UnicodeSegmentation;
  
  use crate::document_core::native_interaction::{
-     NativeTextPosition, NativeTextSelection, NativeVerticalDirection,
+-    NativeTextPosition, NativeTextSelection, NativeVerticalDirection,
++    NativeCaretRect, NativeTextPosition, NativeTextSelection, NativeVerticalDirection,
  };
 +use crate::model::paragraph::Paragraph;
 +use crate::DocumentCore;
@@ -1646,7 +1825,7 @@ index c0e3ac5..d0aeee4 100644
 +                let mut target = self.selection().focus.clone();
 +                target.scalar_offset = line.end as u32;
 +                self.move_focus(expected_revision, target, extend_selection)?;
-+                self.stand_at_line_end();
++                self.set_caret_side(line.wraps.then_some(CaretSideKind::LineEnd));
 +                self.outcome(false, false)
 +            }
 +            NativeEditCommand::ParagraphStart { extend_selection } => {
@@ -1680,7 +1859,7 @@ index c0e3ac5..d0aeee4 100644
                  self.move_focus(expected_revision, target, extend_selection)?
              }
              NativeEditCommand::MoveUp {
-@@ -113,19 +275,54 @@ impl NativeEditor {
+@@ -113,19 +275,75 @@ impl NativeEditor {
                  } else {
                      NativeVerticalDirection::Down
                  };
@@ -1689,6 +1868,8 @@ index c0e3ac5..d0aeee4 100644
 -                    direction,
 -                    x,
 -                )?;
+-                preferred_x = Some(movement.preferred_x);
+-                self.move_focus(expected_revision, movement.position, extend_selection)?
 +                let mut origin = self.selection().focus.clone();
 +                let mut x = x;
 +                if self.caret_is(CaretSideKind::LineEnd) {
@@ -1697,15 +1878,35 @@ index c0e3ac5..d0aeee4 100644
 +                    x = x.or(Some(caret.x));
 +                    origin.scalar_offset -= 1;
 +                }
-+                let movement = self
-+                    .session()
-+                    .document()
-+                    .native_move_vertical(&origin, direction, x)?;
-                 preferred_x = Some(movement.preferred_x);
--                self.move_focus(expected_revision, movement.position, extend_selection)?
 +                let down = matches!(direction, NativeVerticalDirection::Down);
-+                let at_line_end = self.lands_on_line_end(&origin, &movement.position, down);
-+                self.move_focus(expected_revision, movement.position, extend_selection)?;
++                let (mut target, column) = match self.drawn_vertical_target(&origin, down, x) {
++                    Some(target) => target,
++                    None => {
++                        // Under the last line the core may look for a paragraph of the
++                        // endnotes that are drawn there. The caret stays instead.
++                        let document = self.session().document();
++                        let movement = document.native_move_vertical(&origin, direction, x);
++                        match movement {
++                            Ok(movement) => (movement.position, movement.preferred_x),
++                            Err(_) => {
++                                let caret = document.native_caret_rect(&origin)?;
++                                (origin.clone(), x.unwrap_or(caret.x))
++                            }
++                        }
++                    }
++                };
++                if target == origin && !origin.cell_path.is_empty() && !extend_selection {
++                    // Nothing above or below the table: go beside it, out of the cells.
++                    let host = body_position(origin.section, origin.paragraph);
++                    target = if down {
++                        self.paragraph_end(&host)?
++                    } else {
++                        host
++                    };
++                }
++                preferred_x = Some(column);
++                let at_line_end = self.lands_on_line_end(&origin, &target, down);
++                self.move_focus(expected_revision, target, extend_selection)?;
 +                if at_line_end {
 +                    self.stand_at_line_end();
 +                }
@@ -1743,7 +1944,7 @@ index c0e3ac5..d0aeee4 100644
              }
              NativeEditCommand::SplitParagraph {} => self.split_selection(expected_revision)?,
              NativeEditCommand::JoinPreviousParagraph {} => {
-@@ -134,20 +331,16 @@ impl NativeEditor {
+@@ -134,20 +352,16 @@ impl NativeEditor {
                          "joinPreviousParagraph requires a collapsed selection".into(),
                      ));
                  }
@@ -1772,7 +1973,7 @@ index c0e3ac5..d0aeee4 100644
                  self.set_selection(
                      expected_revision,
                      NativeTextSelection {
-@@ -160,6 +353,20 @@ impl NativeEditor {
+@@ -160,6 +374,20 @@ impl NativeEditor {
          Ok(NativeCommandOutcome {
              outcome,
              preferred_x,
@@ -1793,7 +1994,7 @@ index c0e3ac5..d0aeee4 100644
          })
      }
  
-@@ -177,10 +384,110 @@ impl NativeEditor {
+@@ -177,10 +405,183 @@ impl NativeEditor {
          self.set_selection(revision, NativeTextSelection { anchor, focus })
      }
  
@@ -1850,12 +2051,85 @@ index c0e3ac5..d0aeee4 100644
 +    /// The visual line the caret is drawn on.
 +    fn caret_line(&self) -> Result<Line, NativeHostError> {
 +        let focus = &self.selection().focus;
-+        let paragraph = self.paragraph(focus).ok_or_else(|| {
-+            NativeHostError::InvalidArgument("text position is outside the document".into())
-+        })?;
 +        let slot = focus.scalar_offset as usize;
 +        let slot = slot - usize::from(self.caret_is(CaretSideKind::LineEnd));
-+        Ok(slots::line_at(paragraph, slot))
++        self.line_in_view(focus, slot).ok_or_else(|| {
++            NativeHostError::InvalidArgument("text position is outside the document".into())
++        })
++    }
++
++    /// The line of `at`'s paragraph that shows `slot`.
++    fn line_in_view(&self, at: &NativeTextPosition, slot: usize) -> Option<Line> {
++        let line = slots::line_at(self.paragraph(at)?, slot);
++        Some(self.drawn_line(at, slot, line).unwrap_or(line))
++    }
++
++    /// The line as it is drawn, when it differs from the lines the document stores.
++    /// A table cell may be drawn with other lines than the file says.
++    fn drawn_line(&self, at: &NativeTextPosition, slot: usize, stored: Line) -> Option<Line> {
++        if at.cell_path.is_empty() {
++            return None;
++        }
++        let here = self.caret_at(at, slot)?;
++        let is_here = |slot: usize| {
++            self.caret_at(at, slot).is_some_and(|other| {
++                let overlap =
++                    (here.y + here.height).min(other.y + other.height) - here.y.max(other.y);
++                other.page == here.page && overlap > here.height.min(other.height) * 0.4
++            })
++        };
++        let last = stored.end - usize::from(stored.wraps);
++        if is_here(stored.start) && is_here(last) {
++            return None;
++        }
++        let text: Vec<char> = self.command_text(at).chars().collect();
++        let start = (0..slot).rev().take_while(|&slot| is_here(slot)).last();
++        let end = (slot + 1..=text.len())
++            .take_while(|&slot| is_here(slot))
++            .last();
++        let end = end.unwrap_or(slot);
++        // The offset behind the last character of a wrapped line is drawn below it.
++        let wraps = text.get(end).is_some_and(|&character| character != '\n');
++        Some(Line {
++            start: start.unwrap_or(slot),
++            end: end + usize::from(wraps),
++            wraps,
++        })
++    }
++
++    fn caret_at(&self, at: &NativeTextPosition, slot: usize) -> Option<NativeCaretRect> {
++        let position = at_leaf(at, leaf_index(at), slot as u32);
++        self.session().document().native_caret_rect(&position).ok()
++    }
++
++    /// Where ↑ or ↓ goes inside a cell that is drawn with other lines than it stores,
++    /// and the column to keep. The core would pass over the lines it does not know.
++    fn drawn_vertical_target(
++        &self,
++        origin: &NativeTextPosition,
++        down: bool,
++        x: Option<f64>,
++    ) -> Option<(NativeTextPosition, f64)> {
++        let slot = origin.scalar_offset as usize;
++        let paragraph = self.paragraph(origin)?;
++        let line = self.drawn_line(origin, slot, slots::line_at(paragraph, slot))?;
++        let next = if down {
++            line.end + usize::from(!line.wraps)
++        } else {
++            line.start.checked_sub(1)?
++        };
++        if next > slots::slot_count(paragraph) {
++            return None;
++        }
++        let next = self.line_in_view(origin, next)?;
++        let column = x.or_else(|| Some(self.caret_at(origin, slot)?.x))?;
++        let distance = |slot: usize| {
++            self.caret_at(origin, slot)
++                .map_or(f64::INFINITY, |caret| (caret.x - column).abs())
++        };
++        let last = next.end - usize::from(next.wraps);
++        let target = (next.start..=last).min_by(|&a, &b| distance(a).total_cmp(&distance(b)))?;
++        Some((at_leaf(origin, leaf_index(origin), target as u32), column))
 +    }
 +
 +    /// Paragraph count of the container (body section or table cell) holding `position`.
@@ -1908,7 +2182,7 @@ index c0e3ac5..d0aeee4 100644
      }
  
      fn horizontal_target(
-@@ -194,83 +501,138 @@ impl NativeEditor {
+@@ -194,83 +595,138 @@ impl NativeEditor {
          }
          let mut target = self.selection().focus.clone();
          let text = self.command_text(&target);
@@ -1934,12 +2208,12 @@ index c0e3ac5..d0aeee4 100644
 +        let length = scalar_len(&text)?;
 +        if target.scalar_offset == if backward { 0 } else { length } {
 +            return Ok(self.neighbor(&target, backward)?.unwrap_or(target));
-+        }
+         }
 +        let (from, to) = grapheme_span(&text, target.scalar_offset, backward);
 +        target.scalar_offset = if backward { from } else { to };
-+        Ok(target)
-+    }
-+
+         Ok(target)
+     }
+ 
 +    /// The start of the word before the caret, or the end of the word behind it.
 +    /// Beyond the paragraph's last word it goes on in the neighbouring paragraph.
 +    fn word_target(&self, backward: bool) -> Result<NativeTextPosition, NativeHostError> {
@@ -1954,11 +2228,11 @@ index c0e3ac5..d0aeee4 100644
 +            target = next;
 +            target.scalar_offset = word_edge(&text, target.scalar_offset, backward);
 +            return Ok(target);
-         }
++        }
 +        target.scalar_offset = word_edge(&text, target.scalar_offset, backward);
-         Ok(target)
-     }
- 
++        Ok(target)
++    }
++
 +    /// Delete the selection, or from the caret to `target`. When there is nothing
 +    /// between them, delete like the plain key does.
 +    fn delete_to(
@@ -2092,7 +2366,7 @@ index c0e3ac5..d0aeee4 100644
              Ok(NativeTextSelection {
                  anchor: after.clone(),
                  focus: after,
-@@ -278,6 +640,7 @@ impl NativeEditor {
+@@ -278,6 +734,7 @@ impl NativeEditor {
          })
      }
  
@@ -2100,7 +2374,7 @@ index c0e3ac5..d0aeee4 100644
      fn join_at(
          &mut self,
          revision: u64,
-@@ -286,22 +649,11 @@ impl NativeEditor {
+@@ -286,22 +743,11 @@ impl NativeEditor {
          if paragraph == 0 {
              return self.set_selection(revision, self.selection().clone());
          }
@@ -2127,7 +2401,7 @@ index c0e3ac5..d0aeee4 100644
              Ok(NativeTextSelection {
                  anchor: previous.clone(),
                  focus: previous,
-@@ -316,6 +668,43 @@ fn scalar_len(text: &str) -> Result<u32, NativeHostError> {
+@@ -316,6 +762,43 @@ fn scalar_len(text: &str) -> Result<u32, NativeHostError> {
      })
  }
  
@@ -2171,7 +2445,7 @@ index c0e3ac5..d0aeee4 100644
  /// Called only after scalar_len proved that the paragraph fits the public range.
  fn grapheme_span(text: &str, offset: u32, backward: bool) -> (u32, u32) {
      let mut start = 0;
-@@ -354,20 +743,21 @@ impl NativeEditor {
+@@ -354,20 +837,21 @@ impl NativeEditor {
          let selection = self.selection();
          Self::validate_selection(self.session().document(), selection)?;
          let focus = &selection.focus;
@@ -2200,7 +2474,7 @@ index c0e3ac5..d0aeee4 100644
              && (anchor.scalar_offset as usize) >= start
              && (anchor.scalar_offset as usize) <= end)
              .then(|| anchor.scalar_offset - start as u32);
-@@ -375,8 +765,9 @@ impl NativeEditor {
+@@ -375,8 +859,9 @@ impl NativeEditor {
          let mut selected = String::new();
          let mut count = 0usize;
          let mut truncated = false;
@@ -2212,7 +2486,7 @@ index c0e3ac5..d0aeee4 100644
                  if count == NATIVE_IME_CONTEXT_SCALARS {
                      truncated = true;
                      break;
-@@ -384,13 +775,15 @@ impl NativeEditor {
+@@ -384,13 +869,15 @@ impl NativeEditor {
                  selected.push('\n');
                  count += 1;
              }
@@ -2233,33 +2507,33 @@ index c0e3ac5..d0aeee4 100644
                  text.chars().count()
 diff --git a/src/native_host/core_command.rs b/src/native_host/core_command.rs
 new file mode 100644
-index 0000000..74ae967
+index 0000000..0901461
 --- /dev/null
 +++ b/src/native_host/core_command.rs
-@@ -0,0 +1,724 @@
+@@ -0,0 +1,501 @@
 +//! 네이티브 호스트의 문서 코어 명령.
 +//!
-+//! 글자·문단 모양처럼 문서 코어에 이미 있는 편집 기능을 네이티브 편집기의
++//! 찾아 바꾸기처럼 문서 코어에 이미 있는 편집 기능을 네이티브 편집기의
 +//! 실행 취소 한 단위로 적용한다. 리비전 확인, 스냅샷, 실패 시 롤백과 기록은
 +//! [`NativeEditor::edit_transaction`] 을 그대로 따른다.
 +//!
-+//! 위치는 캐럿 칸이고 문서 코어의 모양 함수는 글자 번호를 받으므로 여기서 바꾼다 (`slots`).
-+//! 글자·문단 모양과 그 조회는 본문과 표 셀(바깥 표, 깊이 1)에서 쓸 수 있다.
++//! 위치는 캐럿 칸이고 문서 코어의 함수는 글자 번호를 받으므로 여기서 바꾼다 (`slots`).
 +
 +use serde::Deserialize;
-+use serde_json::{Map, Value};
++use serde_json::Value;
 +
 +use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
 +use crate::model::control::Control;
 +use crate::DocumentCore;
 +
-+use super::editor::{
-+    container_paragraphs, leaf_index, same_container, NativeEditOutcome, NativeEditor,
++use super::editor::{container_paragraphs, leaf_index, NativeEditOutcome, NativeEditor};
++use super::format_command::{
++    format_characters, formatted, has_no_characters, props_object, target_spans,
++    without_trailing_empty,
 +};
 +use super::slots;
 +use super::table_command::{
-+    batched, block_cells, cell_texts, table_geometry, table_info, NativeCellBlock,
-+    NativeTableAction,
++    batched, cell_texts, table_geometry, table_info, NativeCellBlock, NativeTableAction,
 +};
 +use super::NativeHostError;
 +
@@ -2272,15 +2546,15 @@ index 0000000..74ae967
 +    deny_unknown_fields
 +)]
 +pub enum NativeCoreCommand {
-+    /// 선택한 글자의 모양을 바꾼다. `props` 는 `applyCharFormat` 과 같은 키를 쓴다.
-+    /// `fontName` 을 주면 문서 글꼴 목록에서 찾거나 추가해 `fontId` 로 바꾼다.
++    /// 선택한 글자의 모양을 바꾼다. `props` 의 이름과 단위는 [`super::format_command`] 를 따른다.
 +    /// `block` 을 주면 선택 영역 대신 커서가 든 표에서 그 셀들의 글자 전체에 적용한다.
++    /// 커서만 있으면 다음에 칠 글자의 모양으로 기억해 두고, 빈 문단이면 문단에 바로 적용한다.
 +    ApplyCharFormat {
 +        props: Value,
 +        #[serde(default)]
 +        block: Option<NativeCellBlock>,
 +    },
-+    /// 선택 영역이 걸친 모든 문단의 모양을 바꾼다. `props` 는 `applyParaFormat` 과 같다.
++    /// 선택 영역이 걸친 모든 문단의 모양을 바꾼다.
 +    /// `block` 을 주면 그 셀들의 문단 전체에 적용한다.
 +    ApplyParaFormat {
 +        props: Value,
@@ -2359,10 +2633,6 @@ index 0000000..74ae967
 +    deny_unknown_fields
 +)]
 +pub enum NativeCoreQuery {
-+    /// 위치의 글자 모양 (`getCharPropertiesAt` 와 같은 JSON).
-+    CharProperties { position: NativeTextPosition },
-+    /// 위치가 속한 문단의 모양 (`getParaPropertiesAt` 와 같은 JSON).
-+    ParaProperties { position: NativeTextPosition },
 +    /// 문서 전체에서 `text` 를 찾는다. 결과는 문서 순서의
 +    /// `[{"position": NativeTextPosition, "length": 글자 수, "inCell": bool}]` 이다.
 +    /// 표 셀 안 결과는 `cellPath` 가 있는 위치다. 커서를 둘 수 없는 결과(글상자·수식)는
@@ -2400,80 +2670,28 @@ index 0000000..74ae967
 +                self.apply_table_action(expected_revision, action, block)
 +            }
 +            NativeCoreCommand::ApplyCharFormat { props, block } => {
++                let props = props_object(props)?;
 +                if block.is_none() && selection.anchor == selection.focus {
-+                    return Err(NativeHostError::InvalidArgument(
-+                        "character formatting needs a non-empty selection".into(),
-+                    ));
++                    return self.format_at_caret(expected_revision, props);
 +                }
-+                let mut props = props_object(props)?;
++                self.check_edit_ready(expected_revision)?;
++                let core = self.session().document();
++                if has_no_characters(core, &target_spans(core, &selection, block)?) {
++                    return Ok(self.outcome(false, false));
++                }
 +                self.edit_transaction(expected_revision, move |core| {
-+                    resolve_font_name(core, &mut props)?;
-+                    let props_json = Value::Object(props).to_string();
-+                    let spans = target_spans(core, &selection, block)?;
-+                    let last = spans.len().saturating_sub(1);
-+                    batched(core, |core| {
-+                        for (index, span) in spans.into_iter().enumerate() {
-+                            // 빈 문단은 문단 끝 모양이 곧 다음에 칠 글자의 모양이라 함께 바꾼다. 다만
-+                            // 글자를 고른 것이면 마지막 빈 문단은 그 앞 줄바꿈까지만 고른 것이라 뺀다.
-+                            let is_empty_paragraph = span.start == 0
-+                                && span.end == 0
-+                                && (block.is_some() || index < last);
-+                            if span.start >= span.end && !is_empty_paragraph {
-+                                continue;
-+                            }
-+                            match span.cell {
-+                                None => core.apply_char_format_native(
-+                                    span.section,
-+                                    span.paragraph,
-+                                    span.start,
-+                                    span.end,
-+                                    &props_json,
-+                                )?,
-+                                Some((control, cell, cell_paragraph)) => core
-+                                    .apply_char_format_in_cell_native(
-+                                        span.section,
-+                                        span.paragraph,
-+                                        control,
-+                                        cell,
-+                                        cell_paragraph,
-+                                        span.start,
-+                                        span.end,
-+                                        &props_json,
-+                                    )?,
-+                            };
-+                        }
-+                        Ok(())
++                    formatted(core, &selection, block, |core, spans| {
++                        let count = match block {
++                            Some(_) => spans.len(),
++                            None => without_trailing_empty(core, spans),
++                        };
++                        format_characters(core, &spans[..count], props)
 +                    })?;
 +                    Ok(selection)
 +                })
 +            }
 +            NativeCoreCommand::ApplyParaFormat { props, block } => {
-+                let props_json = Value::Object(props_object(props)?).to_string();
-+                self.edit_transaction(expected_revision, move |core| {
-+                    let spans = target_spans(core, &selection, block)?;
-+                    batched(core, |core| {
-+                        for span in spans {
-+                            match span.cell {
-+                                None => core.apply_para_format_native(
-+                                    span.section,
-+                                    span.paragraph,
-+                                    &props_json,
-+                                )?,
-+                                Some((control, cell, cell_paragraph)) => core
-+                                    .apply_para_format_in_cell_native(
-+                                        span.section,
-+                                        span.paragraph,
-+                                        control,
-+                                        cell,
-+                                        cell_paragraph,
-+                                        &props_json,
-+                                    )?,
-+                            };
-+                        }
-+                        Ok(())
-+                    })?;
-+                    Ok(selection)
-+                })
++                self.format_paragraphs_at(expected_revision, block, props_object(props)?)
 +            }
 +            NativeCoreCommand::ReplaceAll {
 +                query,
@@ -2673,41 +2891,6 @@ index 0000000..74ae967
 +    query: &NativeCoreQuery,
 +) -> Result<Value, NativeHostError> {
 +    let json = match query {
-+        NativeCoreQuery::CharProperties { position } => {
-+            let index = container_paragraphs(core, position)?
-+                .get(leaf_index(position) as usize)
-+                .map_or(0, |paragraph| {
-+                    slots::text_point(paragraph, position.scalar_offset as usize).index
-+                });
-+            match outer_cell(position)? {
-+                None => core.get_char_properties_at_native(
-+                    position.section as usize,
-+                    position.paragraph as usize,
-+                    index,
-+                )?,
-+                Some((control, cell, cell_paragraph)) => core.get_cell_char_properties_at_native(
-+                    position.section as usize,
-+                    position.paragraph as usize,
-+                    control,
-+                    cell,
-+                    cell_paragraph,
-+                    index,
-+                )?,
-+            }
-+        }
-+        NativeCoreQuery::ParaProperties { position } => match outer_cell(position)? {
-+            None => core.get_para_properties_at_native(
-+                position.section as usize,
-+                position.paragraph as usize,
-+            )?,
-+            Some((control, cell, cell_paragraph)) => core.get_cell_para_properties_at_native(
-+                position.section as usize,
-+                position.paragraph as usize,
-+                control,
-+                cell,
-+                cell_paragraph,
-+            )?,
-+        },
 +        NativeCoreQuery::SearchAll {
 +            text,
 +            case_sensitive,
@@ -2829,143 +3012,11 @@ index 0000000..74ae967
 +        .collect();
 +    Ok(Value::Array(matches))
 +}
-+
-+/// 문단 하나 안의 [start, end) 글자 구간. 문서 코어의 모양 함수가 받는 글자 번호다.
-+struct Span {
-+    section: usize,
-+    /// 본문 문단. 표 셀이면 표가 든 본문 문단이다.
-+    paragraph: usize,
-+    /// 표 셀이면 (표 컨트롤, 셀, 셀 문단).
-+    cell: Option<(usize, usize, usize)>,
-+    start: usize,
-+    end: usize,
-+}
-+
-+/// 모양을 바꿀 구간: 셀 블록이 있으면 그 셀들의 문단 전체, 없으면 선택 영역.
-+fn target_spans(
-+    core: &DocumentCore,
-+    selection: &NativeTextSelection,
-+    block: Option<NativeCellBlock>,
-+) -> Result<Vec<Span>, NativeHostError> {
-+    let Some(block) = block else {
-+        return spans(core, selection);
-+    };
-+    let focus = &selection.focus;
-+    let mut result = Vec::new();
-+    for cell in block_cells(core, focus, block)? {
-+        let mut position = focus.clone();
-+        position.cell_path[0].cell = cell as u32;
-+        for (index, paragraph) in container_paragraphs(core, &position)?.iter().enumerate() {
-+            result.push(Span {
-+                section: focus.section as usize,
-+                paragraph: focus.paragraph as usize,
-+                cell: Some((focus.cell_path[0].control as usize, cell, index)),
-+                start: 0,
-+                end: paragraph.text.chars().count(),
-+            });
-+        }
-+    }
-+    Ok(result)
-+}
-+
-+/// 선택 영역을 문단별 구간으로 나눈다. 한 구역의 본문이나 바깥 표의 한 셀 안만 지원한다.
-+fn spans(
-+    core: &DocumentCore,
-+    selection: &NativeTextSelection,
-+) -> Result<Vec<Span>, NativeHostError> {
-+    let (start, end) = NativeEditor::ordered(selection);
-+    if !same_container(start, end) {
-+        return Err(NativeHostError::Unsupported(
-+            "core commands must stay in the body or in one table cell".into(),
-+        ));
-+    }
-+    let cell = outer_cell(start)?;
-+    let paragraphs = container_paragraphs(core, start)?;
-+    let (first, last) = (leaf_index(start), leaf_index(end));
-+    let mut spans = Vec::new();
-+    for index in first..=last {
-+        let paragraph = paragraphs.get(index as usize).ok_or_else(|| {
-+            NativeHostError::InvalidArgument("paragraph is outside the document".into())
-+        })?;
-+        let length = paragraph.text.chars().count();
-+        let from = if index == first {
-+            slots::text_point(paragraph, start.scalar_offset as usize).index
-+        } else {
-+            0
-+        };
-+        let to = if index == last {
-+            slots::text_point(paragraph, end.scalar_offset as usize).index
-+        } else {
-+            length
-+        };
-+        spans.push(Span {
-+            section: start.section as usize,
-+            paragraph: if cell.is_some() {
-+                start.paragraph as usize
-+            } else {
-+                index as usize
-+            },
-+            cell: cell.map(|(control, cell, _)| (control, cell, index as usize)),
-+            start: from.min(length),
-+            end: to.min(length),
-+        });
-+    }
-+    Ok(spans)
-+}
-+
-+/// 본문이면 None, 바깥 표(깊이 1) 셀이면 (표 컨트롤, 셀, 셀 문단).
-+/// 문서 코어의 셀 모양 기능이 바깥 표만 받으므로 중첩 표 셀은 거절한다.
-+fn outer_cell(
-+    position: &NativeTextPosition,
-+) -> Result<Option<(usize, usize, usize)>, NativeHostError> {
-+    match position.cell_path.as_slice() {
-+        [] => Ok(None),
-+        [entry] => Ok(Some((
-+            entry.control as usize,
-+            entry.cell as usize,
-+            entry.paragraph as usize,
-+        ))),
-+        _ => Err(NativeHostError::Unsupported(
-+            "formatting inside nested table cells is not supported yet".into(),
-+        )),
-+    }
-+}
-+
-+fn props_object(props: Value) -> Result<Map<String, Value>, NativeHostError> {
-+    match props {
-+        Value::Object(map) => Ok(map),
-+        _ => Err(NativeHostError::InvalidArgument(
-+            "props must be a JSON object".into(),
-+        )),
-+    }
-+}
-+
-+/// `fontName` 을 문서 글꼴 ID 로 바꾼다. 없는 글꼴은 문서 글꼴 목록에 추가된다.
-+fn resolve_font_name(
-+    core: &mut DocumentCore,
-+    props: &mut Map<String, Value>,
-+) -> Result<(), NativeHostError> {
-+    let Some(name) = props.remove("fontName") else {
-+        return Ok(());
-+    };
-+    let name = name
-+        .as_str()
-+        .filter(|name| !name.trim().is_empty())
-+        .ok_or_else(|| NativeHostError::InvalidArgument("fontName must be a font name".into()))?;
-+    let id = core.find_or_create_font_id_native(name);
-+    if id < 0 {
-+        return Err(NativeHostError::InvalidArgument(format!(
-+            "font is unavailable: {name}"
-+        )));
-+    }
-+    props.insert("fontId".into(), Value::from(id));
-+    Ok(())
-+}
 diff --git a/src/native_host/editor.rs b/src/native_host/editor.rs
-index 4da0072..120e9b7 100644
+index 4da0072..9dabe3c 100644
 --- a/src/native_host/editor.rs
 +++ b/src/native_host/editor.rs
-@@ -1,23 +1,32 @@
+@@ -1,23 +1,39 @@
  //! Opt-in native editor state. The document engine itself remains history-free.
  //!
 -//! This first surface edits body text only. Offsets are Unicode scalar indices;
@@ -2987,7 +3038,14 @@ index 4da0072..120e9b7 100644
 +use crate::model::paragraph::Paragraph;
  use crate::DocumentCore;
  
++use serde_json::{Map, Value};
++
++use super::format_command::{
++    format_characters, format_paragraphs, format_summary, format_typed, formatted, merge_typing,
++    target_spans,
++};
 +use super::slots::{self, Beyond};
++use super::table_command::{batched, NativeCellBlock};
  use super::{NativeDocumentSession, NativeHostError};
  
  #[path = "ime_edit.rs"]
@@ -3002,7 +3060,7 @@ index 4da0072..120e9b7 100644
  
  /// The host must choose what losing input focus does to an active composition.
  #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
-@@ -39,6 +48,9 @@ pub struct NativeEditOutcome {
+@@ -39,6 +55,9 @@ pub struct NativeEditOutcome {
      /// Pass this identifier back with IME events to reject late events from a
      /// previous composition even when the document revision has not changed.
      pub composition_id: Option<u64>,
@@ -3012,12 +3070,22 @@ index 4da0072..120e9b7 100644
  }
  
  struct HistoryEntry {
-@@ -58,6 +70,24 @@ struct Composition {
+@@ -58,6 +77,34 @@ struct Composition {
      original_text: String,
      preview_text: Option<String>,
      changed: bool,
 +    /// The caret had left the click-here field it still touches.
 +    exited_field: bool,
++    /// The character format chosen for text typed here.
++    typing: Option<Map<String, Value>>,
++}
++
++/// SsGi patch: a character format chosen without a selection. The next text typed
++/// at `position` gets it; it is gone when the caret moves or the document changes.
++struct TypingFormat {
++    revision: u64,
++    position: NativeTextPosition,
++    props: Map<String, Value>,
 +}
 +
 +/// SsGi patch: which side of a shared offset the caret stands on. It holds only
@@ -3037,26 +3105,28 @@ index 4da0072..120e9b7 100644
  }
  
  /// A single owner of document edits, selection, composition and bounded history.
-@@ -74,6 +104,9 @@ pub struct NativeEditor {
+@@ -74,6 +121,10 @@ pub struct NativeEditor {
      undo: VecDeque<HistoryEntry>,
      redo: Vec<HistoryEntry>,
      history_capacity: usize,
 +    /// SsGi patch: the stored snapshot equal to the document at this revision.
 +    current_snapshot: Option<(u64, u32)>,
 +    caret_side: Option<CaretSide>,
++    typing: Option<TypingFormat>,
      composition: Option<Composition>,
      next_composition_id: u64,
  }
-@@ -142,6 +175,8 @@ impl NativeEditor {
+@@ -142,6 +193,9 @@ impl NativeEditor {
              undo: VecDeque::new(),
              redo: Vec::new(),
              history_capacity,
 +            current_snapshot: None,
 +            caret_side: None,
++            typing: None,
              composition: None,
              next_composition_id: 1,
          })
-@@ -151,6 +186,11 @@ impl NativeEditor {
+@@ -151,6 +205,11 @@ impl NativeEditor {
          &self.session
      }
  
@@ -3068,7 +3138,7 @@ index 4da0072..120e9b7 100644
      /// Keep history and selection while replacing fonts; finish IME first.
      pub fn set_font_sources(
          &mut self,
-@@ -171,6 +211,11 @@ impl NativeEditor {
+@@ -171,6 +230,11 @@ impl NativeEditor {
      ) -> Result<super::save::PreparedSave, NativeHostError> {
          self.require_no_composition()?;
          match format {
@@ -3080,7 +3150,7 @@ index 4da0072..120e9b7 100644
              super::save::NativeSaveFormat::Hwp => self
                  .session
                  .prepare_save_with_caret(format, &self.selection.focus),
-@@ -196,6 +241,22 @@ impl NativeEditor {
+@@ -196,6 +260,22 @@ impl NativeEditor {
          &self.selection
      }
  
@@ -3103,11 +3173,15 @@ index 4da0072..120e9b7 100644
      pub fn can_undo(&self) -> bool {
          self.composition.is_none() && !self.undo.is_empty()
      }
-@@ -231,12 +292,41 @@ impl NativeEditor {
+@@ -231,12 +311,45 @@ impl NativeEditor {
          self.require_no_composition()?;
          Self::validate_selection(&self.session.core, &selection)?;
          self.selection = selection;
 +        self.caret_side = None;
++        if self.typing_format().is_none() {
++            // The caret left the place the format was chosen for.
++            self.typing = None;
++        }
          Ok(self.outcome(false, false))
      }
  
@@ -3147,18 +3221,121 @@ index 4da0072..120e9b7 100644
      pub fn replace_selection(
          &mut self,
          expected_revision: u64,
-@@ -262,8 +352,9 @@ impl NativeEditor {
+@@ -262,12 +375,112 @@ impl NativeEditor {
              self.selection = selection_after;
              return Ok(self.outcome(false, false));
          }
 +        let exited_field = self.caret_is(CaretSideKind::OutsideField);
++        let typing = self.typing_format().cloned();
          self.edit_transaction(expected_revision, |core| {
 -            Self::apply_replacement(core, selection, text)?;
-+            Self::apply_replacement(core, selection, text, exited_field)?;
++            Self::apply_typed(core, selection, text, exited_field, typing.as_ref())?;
              Ok(selection_after)
          })
      }
-@@ -283,11 +374,10 @@ impl NativeEditor {
+ 
++    /// The format chosen for text typed at the caret, while the caret stays there.
++    fn typing_format(&self) -> Option<&Map<String, Value>> {
++        self.typing
++            .as_ref()
++            .filter(|typing| {
++                typing.revision == self.session.revision()
++                    && typing.position == self.selection.focus
++                    && self.selection.anchor == self.selection.focus
++            })
++            .map(|typing| &typing.props)
++    }
++
++    /// Change the format at the caret. In an empty paragraph it is the format of the
++    /// paragraph itself, which also sets the height of the caret.
++    pub(super) fn format_at_caret(
++        &mut self,
++        expected_revision: u64,
++        props: Map<String, Value>,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        self.check_edit_ready(expected_revision)?;
++        let selection = self.selection.clone();
++        let focus = &selection.focus;
++        let is_empty = container_paragraphs(&self.session.core, focus)?
++            .get(leaf_index(focus) as usize)
++            .is_some_and(|paragraph| slots::slot_count(paragraph) == 0);
++        if is_empty {
++            return self.edit_transaction(expected_revision, move |core| {
++                formatted(core, &selection, None, |core, spans| {
++                    format_characters(core, spans, props)
++                })?;
++                Ok(selection)
++            });
++        }
++        let now = self.format_summary(expected_revision, None)?;
++        let props = merge_typing(self.typing_format(), props, &now);
++        self.set_typing_format(Some(props));
++        Ok(self.outcome(false, false))
++    }
++
++    /// Change the format of the selected paragraphs. The caret stays in its place, so
++    /// the format chosen for the next typed text stays as well.
++    pub(super) fn format_paragraphs_at(
++        &mut self,
++        expected_revision: u64,
++        block: Option<NativeCellBlock>,
++        props: Map<String, Value>,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        let selection = self.selection.clone();
++        let typing = self.typing_format().cloned();
++        let outcome = self.edit_transaction(expected_revision, move |core| {
++            formatted(core, &selection, block, |core, spans| {
++                format_paragraphs(core, spans, props)
++            })?;
++            Ok(selection)
++        })?;
++        self.set_typing_format(typing);
++        Ok(outcome)
++    }
++
++    fn set_typing_format(&mut self, props: Option<Map<String, Value>>) {
++        self.typing = props.map(|props| TypingFormat {
++            revision: self.session.revision(),
++            position: self.selection.focus.clone(),
++            props,
++        });
++    }
++
++    /// The formats that the selection, the cells of `block` or the next typed
++    /// character have in common.
++    pub fn format_summary(
++        &self,
++        expected_revision: u64,
++        block: Option<NativeCellBlock>,
++    ) -> Result<Value, NativeHostError> {
++        self.session.check_revision(expected_revision)?;
++        let spans = target_spans(&self.session.core, &self.selection, block)?;
++        let typing = self.typing_format().filter(|_| block.is_none());
++        format_summary(&self.session.core, &spans, typing)
++    }
++
++    /// Replace text and give what was typed the format chosen for it.
++    fn apply_typed(
++        core: &mut DocumentCore,
++        selection: &NativeTextSelection,
++        text: &str,
++        exited_field: bool,
++        typing: Option<&Map<String, Value>>,
++    ) -> Result<(), NativeHostError> {
++        let Some(props) = typing.filter(|_| !text.is_empty()) else {
++            return Self::apply_replacement(core, selection, text, exited_field);
++        };
++        let (start, _) = Self::ordered(selection);
++        batched(core, |core| {
++            Self::apply_replacement(core, selection, text, exited_field)?;
++            format_typed(core, start, text.chars().count(), props)
++        })
++    }
++
+     pub(super) fn check_edit_ready(&self, expected_revision: u64) -> Result<(), NativeHostError> {
+         self.session.check_revision(expected_revision)?;
+         self.require_no_composition()?;
+@@ -283,11 +496,10 @@ impl NativeEditor {
          edit: impl FnOnce(&mut DocumentCore) -> Result<NativeTextSelection, NativeHostError>,
      ) -> Result<NativeEditOutcome, NativeHostError> {
          self.check_edit_ready(expected_revision)?;
@@ -3171,45 +3348,57 @@ index 4da0072..120e9b7 100644
          let result = edit(&mut self.session.core).and_then(|selection| {
              Self::validate_selection(&self.session.core, &selection)?;
              Ok(selection)
-@@ -323,6 +413,7 @@ impl NativeEditor {
+@@ -323,6 +535,8 @@ impl NativeEditor {
          })?;
          let original_text = self.selected_text(&self.selection);
          let before = self.session.core.save_snapshot_native();
 +        let exited_field = self.caret_is(CaretSideKind::OutsideField);
++        let typing = self.typing_format().cloned();
          self.composition = Some(Composition {
              id: self.next_composition_id,
              before,
-@@ -331,6 +422,7 @@ impl NativeEditor {
+@@ -331,6 +545,8 @@ impl NativeEditor {
              original_text,
              preview_text: None,
              changed: false,
 +            exited_field,
++            typing,
          });
          self.next_composition_id = next_id;
          Ok(self.outcome(false, false))
-@@ -353,6 +445,7 @@ impl NativeEditor {
+@@ -353,6 +569,8 @@ impl NativeEditor {
          let selection_before = composition.replacement_range.clone();
          let selection_after = Self::replacement_end(&selection_before, text)?;
          let before = composition.before;
 +        let exited_field = composition.exited_field;
++        let typing = composition.typing.clone();
          let changed = text != composition.original_text;
          let needs_mutation = changed || composition.changed;
          if needs_mutation {
-@@ -366,7 +459,12 @@ impl NativeEditor {
+@@ -366,7 +584,13 @@ impl NativeEditor {
                  .map_err(NativeHostError::from)
                  .and_then(|_| {
                      if changed {
 -                        Self::apply_replacement(&mut self.session.core, &selection_before, text)
-+                        Self::apply_replacement(
++                        Self::apply_typed(
 +                            &mut self.session.core,
 +                            &selection_before,
 +                            text,
 +                            exited_field,
++                            typing.as_ref(),
 +                        )
                      } else {
                          Ok(())
                      }
-@@ -460,6 +558,7 @@ impl NativeEditor {
+@@ -429,6 +653,7 @@ impl NativeEditor {
+         }
+         let composition = self.composition.take().expect("validated composition");
+         self.selection = composition.selection_before;
++        self.set_typing_format(composition.typing);
+         self.session.core.discard_snapshot_native(before);
+         Ok(self.outcome(changed, false))
+     }
+@@ -460,6 +685,7 @@ impl NativeEditor {
          self.session.core.restore_snapshot_native(entry.before)?;
          self.session.did_mutate()?;
          let entry = self.undo.pop_back().expect("checked history entry");
@@ -3217,7 +3406,7 @@ index 4da0072..120e9b7 100644
          self.selection = entry.selection_before.clone();
          self.redo.push(entry);
          Ok(self.outcome(true, true))
-@@ -475,11 +574,32 @@ impl NativeEditor {
+@@ -475,11 +701,32 @@ impl NativeEditor {
          self.session.core.restore_snapshot_native(entry.after)?;
          self.session.did_mutate()?;
          let entry = self.redo.pop().expect("checked history entry");
@@ -3250,7 +3439,7 @@ index 4da0072..120e9b7 100644
      pub fn clear_history(
          &mut self,
          expected_revision: u64,
-@@ -538,10 +658,13 @@ impl NativeEditor {
+@@ -538,10 +785,13 @@ impl NativeEditor {
              })
      }
  
@@ -3267,7 +3456,7 @@ index 4da0072..120e9b7 100644
              ));
          }
          Ok(())
-@@ -551,12 +674,7 @@ impl NativeEditor {
+@@ -551,12 +801,7 @@ impl NativeEditor {
          core: &DocumentCore,
          selection: &NativeTextSelection,
      ) -> Result<(), NativeHostError> {
@@ -3281,7 +3470,7 @@ index 4da0072..120e9b7 100644
          for position in [&selection.anchor, &selection.focus] {
              core.validate_native_text_position(position)
                  .map_err(|error| NativeHostError::InvalidArgument(error.to_string()))?;
-@@ -566,24 +684,22 @@ impl NativeEditor {
+@@ -566,24 +811,22 @@ impl NativeEditor {
                  "cross-section text replacement is not supported".into(),
              ));
          }
@@ -3315,7 +3504,7 @@ index 4da0072..120e9b7 100644
          {
              (&selection.anchor, &selection.focus)
          } else {
-@@ -591,34 +707,6 @@ impl NativeEditor {
+@@ -591,34 +834,6 @@ impl NativeEditor {
          }
      }
  
@@ -3350,7 +3539,7 @@ index 4da0072..120e9b7 100644
      fn replacement_end(
          selection: &NativeTextSelection,
          text: &str,
-@@ -637,72 +725,99 @@ impl NativeEditor {
+@@ -637,72 +852,99 @@ impl NativeEditor {
          })
      }
  
@@ -3494,7 +3683,7 @@ index 4da0072..120e9b7 100644
      }
  
      fn rollback_and_discard(
-@@ -711,7 +826,7 @@ impl NativeEditor {
+@@ -711,7 +953,7 @@ impl NativeEditor {
          original_error: NativeHostError,
      ) -> NativeHostError {
          let restored = self.session.core.restore_snapshot_native(snapshot);
@@ -3503,7 +3692,7 @@ index 4da0072..120e9b7 100644
          match restored {
              Ok(_) => original_error,
              Err(error) => NativeHostError::Core(error),
-@@ -719,19 +834,66 @@ impl NativeEditor {
+@@ -719,19 +961,66 @@ impl NativeEditor {
      }
  
      fn record(&mut self, entry: HistoryEntry) {
@@ -3574,7 +3763,7 @@ index 4da0072..120e9b7 100644
      }
  
      fn discard_history(&mut self) {
-@@ -743,13 +905,341 @@ impl NativeEditor {
+@@ -743,13 +1032,341 @@ impl NativeEditor {
          }
      }
  
@@ -3714,7 +3903,7 @@ index 4da0072..120e9b7 100644
 +                    && a_leaf.cell == b_leaf.cell
 +            }
 +            _ => false,
-+        }
+         }
 +}
 +
 +fn outside_document() -> NativeHostError {
@@ -3852,7 +4041,7 @@ index 4da0072..120e9b7 100644
 +        let tail = paragraphs.drain(first + 1..=last).next_back();
 +        if let Some(tail) = tail {
 +            paragraphs[first].merge_from(&tail);
-         }
++        }
 +        return settle_cell(core, start, first..first + 1);
 +    }
 +    let length = paragraphs[first].text.chars().count();
@@ -3917,8 +4106,771 @@ index 4da0072..120e9b7 100644
      }
 +    Ok(())
  }
+diff --git a/src/native_host/format_command.rs b/src/native_host/format_command.rs
+new file mode 100644
+index 0000000..8a58b90
+--- /dev/null
++++ b/src/native_host/format_command.rs
+@@ -0,0 +1,757 @@
++//! 글자·문단 모양 바꾸기와 읽기 (SsGi 패치).
++//!
++//! 문서 코어의 서식 함수는 문단 하나마다 문서의 모든 모양을 다시 해석해서, 셀이 수백 개인 표에는
++//! 몇 초가 걸린다. 여기서는 고른 곳의 모양을 모두 바꾼 뒤 한 번만 다시 해석하고 문단마다 줄을 다시
++//! 짠다. 본문과 표 안의 표를 가리지 않는다.
++//!
++//! 읽는 값과 바꾸는 값은 이름과 단위가 같다. 글자 크기는 1/100pt, 문단 여백·간격과 비율이 아닌
++//! 줄 간격은 파일에 적힌 그대로 1/200pt, 색은 `#rrggbb` 다.
++
++use std::collections::HashMap;
++
++use serde_json::{json, Map, Value};
++
++use crate::document_core::helpers::{
++    color_ref_to_css, parse_char_shape_mods, parse_para_shape_mods,
++};
++use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
++use crate::model::color;
++use crate::model::paragraph::Paragraph;
++use crate::model::style::{
++    Alignment, CharShape, CharShapeMods, Font, HeadType, LineSpacingType, ParaShape, ParaShapeMods,
++    UnderlineType,
++};
++use crate::renderer::composer::{
++    paragraph_flow_end, recalculate_section_vpos, reflow_line_segs, restamp_indentation,
++    ParagraphBox,
++};
++use crate::renderer::hwpunit_to_px;
++use crate::DocumentCore;
++
++use super::editor::{
++    at_leaf, container_paragraphs, container_paragraphs_mut, core_path, leaf_index, same_container,
++    NativeEditor,
++};
++use super::slots;
++use super::table_command::{batched, block_cells, NativeCellBlock};
++use super::NativeHostError;
++
++/// 언어 갈래 수와 그 가운데 영문의 자리 (한글, 영문, 한자, 일어, 외국어, 기호, 사용자).
++const LANGUAGES: usize = 7;
++const LATIN: usize = 1;
++/// 밑줄·취소선 모양의 마지막 번호. 쓰지 않는 선에는 이보다 큰 값(15)이 남아 있기도 하다.
++const LAST_LINE_SHAPE: u8 = 12;
++
++/// 문단 하나에서 모양을 바꿀 글자 구간. 문서 코어처럼 글자 번호로 센다.
++pub(super) struct Span {
++    /// 문단의 자리 (칸은 0).
++    at: NativeTextPosition,
++    start: usize,
++    end: usize,
++}
++
++/// 모양을 바꿀 구간: 셀 블록이 있으면 그 셀들의 문단 전체, 없으면 선택 영역.
++pub(super) fn target_spans(
++    core: &DocumentCore,
++    selection: &NativeTextSelection,
++    block: Option<NativeCellBlock>,
++) -> Result<Vec<Span>, NativeHostError> {
++    let whole = |position: &NativeTextPosition, index: usize, paragraph: &Paragraph| Span {
++        at: at_leaf(position, index as u32, 0),
++        start: 0,
++        end: paragraph.text.chars().count(),
++    };
++    if let Some(block) = block {
++        let mut result = Vec::new();
++        for cell in block_cells(core, &selection.focus, block)? {
++            let mut position = selection.focus.clone();
++            position.cell_path[0].cell = cell as u32;
++            let paragraphs = container_paragraphs(core, &position)?;
++            result.extend(
++                paragraphs
++                    .iter()
++                    .enumerate()
++                    .map(|(index, paragraph)| whole(&position, index, paragraph)),
++            );
++        }
++        return Ok(result);
++    }
++    let (start, end) = NativeEditor::ordered(selection);
++    if !same_container(start, end) {
++        return Err(NativeHostError::Unsupported(
++            "core commands must stay in the body or in one table cell".into(),
++        ));
++    }
++    let (first, last) = (leaf_index(start) as usize, leaf_index(end) as usize);
++    let selected = container_paragraphs(core, start)?
++        .get(first..=last)
++        .ok_or_else(|| {
++            NativeHostError::InvalidArgument("paragraph is outside the document".into())
++        })?;
++    Ok(selected
++        .iter()
++        .enumerate()
++        .map(|(offset, paragraph)| {
++            let mut span = whole(start, first + offset, paragraph);
++            if offset == 0 {
++                span.start = slots::text_point(paragraph, start.scalar_offset as usize).index;
++            }
++            if first + offset == last {
++                span.end = slots::text_point(paragraph, end.scalar_offset as usize).index;
++            }
++            span
++        })
++        .collect())
++}
++
++fn paragraph<'a>(core: &'a DocumentCore, span: &Span) -> Result<&'a Paragraph, NativeHostError> {
++    container_paragraphs(core, &span.at)?
++        .get(leaf_index(&span.at) as usize)
++        .ok_or_else(|| NativeHostError::InvalidArgument("paragraph is outside the document".into()))
++}
++
++fn paragraph_mut<'a>(
++    core: &'a mut DocumentCore,
++    span: &Span,
++) -> Result<&'a mut Paragraph, NativeHostError> {
++    container_paragraphs_mut(core, &span.at)?
++        .get_mut(leaf_index(&span.at) as usize)
++        .ok_or_else(|| NativeHostError::InvalidArgument("paragraph is outside the document".into()))
++}
++
++pub(super) fn props_object(props: Value) -> Result<Map<String, Value>, NativeHostError> {
++    match props {
++        Value::Object(map) if !map.is_empty() => Ok(map),
++        _ => Err(NativeHostError::InvalidArgument(
++            "props must be a JSON object with at least one key".into(),
++        )),
++    }
++}
++
++// ───────────────────────────── 글자 모양 ─────────────────────────────
++
++/// 글자 모양 하나에 할 일. 고른 글자들의 모양이 서로 달라도 나머지 속성은 저마다 남는다.
++struct CharChange {
++    mods: CharShapeMods,
++    clears_shade: bool,
++    fonts: Option<[u16; LANGUAGES]>,
++    latin_font: Option<u16>,
++    size_delta: i32,
++    spacing_delta: i32,
++    ratio_delta: i32,
++}
++
++impl CharChange {
++    fn new(
++        core: &mut DocumentCore,
++        mut props: Map<String, Value>,
++    ) -> Result<Self, NativeHostError> {
++        // 언어마다 다른 값을 둘 수 있는 속성은 모든 언어에 같은 값을 준다.
++        for (key, list) in [
++            ("ratio", "ratios"),
++            ("spacing", "spacings"),
++            ("relativeSize", "relativeSizes"),
++            ("charOffset", "charOffsets"),
++        ] {
++            if let Some(value) = props.remove(key) {
++                props.insert(list.into(), Value::from(vec![value; LANGUAGES]));
++            }
++        }
++        let clears_shade = props.get("shadeColor").is_some_and(|value| value == "none");
++        if clears_shade {
++            props.remove("shadeColor");
++        }
++        let fonts = match font_name(&mut props, "fontName")? {
++            Some(name) => {
++                let mut ids = [0; LANGUAGES];
++                for (language, id) in ids.iter_mut().enumerate() {
++                    *id = font_id(core, language, &name)?;
++                }
++                Some(ids)
++            }
++            None => None,
++        };
++        let latin_font = match font_name(&mut props, "latinFontName")? {
++            Some(name) => Some(font_id(core, LATIN, &name)?),
++            None => None,
++        };
++        let mut delta = |key: &str| {
++            props
++                .remove(key)
++                .and_then(|value| value.as_i64())
++                .map_or(0, |value| value.clamp(-409_600, 409_600) as i32)
++        };
++        Ok(Self {
++            clears_shade,
++            fonts,
++            latin_font,
++            size_delta: delta("fontSizeDelta"),
++            spacing_delta: delta("spacingDelta"),
++            ratio_delta: delta("ratioDelta"),
++            mods: parse_char_shape_mods(&Value::Object(props).to_string()),
++        })
++    }
++
++    fn apply(&self, base: &CharShape) -> CharShape {
++        let mut shape = self.mods.apply_to(base);
++        if self.clears_shade {
++            shape.shade_color = color::NONE;
++        }
++        if let Some(fonts) = self.fonts {
++            shape.font_ids = fonts;
++        }
++        if let Some(font) = self.latin_font {
++            shape.font_ids[LATIN] = font;
++        }
++        if self.size_delta != 0 {
++            shape.base_size = (shape.base_size + self.size_delta).clamp(100, 409_600);
++        }
++        if self.spacing_delta != 0 {
++            shape.spacings = shape
++                .spacings
++                .map(|value| (i32::from(value) + self.spacing_delta).clamp(-50, 50) as i8);
++        }
++        if self.ratio_delta != 0 {
++            shape.ratios = shape
++                .ratios
++                .map(|value| (i32::from(value) + self.ratio_delta).clamp(50, 200) as u8);
++        }
++        if shape.underline_type != UnderlineType::None {
++            shape.underline_shape = line_shape(shape.underline_shape);
++        }
++        if shape.strikethrough {
++            shape.strike_shape = line_shape(shape.strike_shape);
++        }
++        shape
++    }
++
++    /// 글자의 폭이나 높이가 달라져 줄을 다시 나눠야 하는가. 색과 꾸밈선만 바뀌면 그대로다.
++    fn changes_lines(&self) -> bool {
++        let paint = CharShapeMods {
++            text_color: None,
++            shade_color: None,
++            underline: None,
++            underline_type: None,
++            underline_color: None,
++            underline_shape: None,
++            strikethrough: None,
++            strike_color: None,
++            strike_shape: None,
++            outline_type: None,
++            shadow_type: None,
++            shadow_color: None,
++            shadow_offset_x: None,
++            shadow_offset_y: None,
++            emboss: None,
++            engrave: None,
++            emphasis_dot: None,
++            ..self.mods.clone()
++        };
++        paint != CharShapeMods::default()
++            || self.fonts.is_some()
++            || self.latin_font.is_some()
++            || (self.size_delta, self.spacing_delta, self.ratio_delta) != (0, 0, 0)
++    }
++}
++
++fn line_shape(shape: u8) -> u8 {
++    if shape > LAST_LINE_SHAPE {
++        0
++    } else {
++        shape
++    }
++}
++
++fn font_name(props: &mut Map<String, Value>, key: &str) -> Result<Option<String>, NativeHostError> {
++    let Some(value) = props.remove(key) else {
++        return Ok(None);
++    };
++    match value.as_str().map(str::trim) {
++        Some(name) if !name.is_empty() => Ok(Some(name.to_owned())),
++        _ => Err(NativeHostError::InvalidArgument(format!(
++            "{key} must be a font name"
++        ))),
++    }
++}
++
++/// 언어마다 글꼴 목록이 따로라 같은 번호가 다른 글꼴을 가리킨다. 그 언어의 목록에서 찾고 없으면 넣는다.
++fn font_id(core: &mut DocumentCore, language: usize, name: &str) -> Result<u16, NativeHostError> {
++    let info = &mut core.document.doc_info;
++    if info.font_faces.len() < LANGUAGES {
++        info.font_faces.resize_with(LANGUAGES, Vec::new);
++    }
++    let fonts = &mut info.font_faces[language];
++    let index = match fonts.iter().position(|font| font.name == name) {
++        Some(index) => index,
++        None => {
++            fonts.push(Font {
++                name: name.to_owned(),
++                raw_data: None,
++                alt_type: 0,
++                is_embedded: false,
++                bin_item_id_ref: String::new(),
++                resolved_bin_data_id: None,
++                alt_name: None,
++                type_info: None,
++                default_name: None,
++                subst_font: None,
++                native_program: None,
++            });
++            info.raw_stream_dirty = true;
++            fonts.len() - 1
++        }
++    };
++    u16::try_from(index)
++        .map_err(|_| NativeHostError::LimitExceeded("the document has too many fonts".into()))
++}
++
++/// 고른 글자들의 모양을 바꾼다. 빈 문단은 문단 끝의 모양, 곧 다음에 칠 글자의 모양을 바꾼다.
++pub(super) fn format_characters(
++    core: &mut DocumentCore,
++    spans: &[Span],
++    props: Map<String, Value>,
++) -> Result<(), NativeHostError> {
++    let change = CharChange::new(core, props)?;
++    let mut ids: HashMap<u32, u32> = HashMap::new();
++    for span in spans {
++        for id in paragraph(core, span)?.char_shape_ids_in_range(span.start, span.end) {
++            if ids.contains_key(&id) {
++                continue;
++            }
++            let shapes = &mut core.document.doc_info.char_shapes;
++            let shape = change.apply(shapes.get(id as usize).unwrap_or(&CharShape::default()));
++            let new = shapes.iter().position(|other| *other == shape);
++            let new = new.unwrap_or_else(|| {
++                shapes.push(shape);
++                shapes.len() - 1
++            });
++            ids.insert(id, new as u32);
++        }
++    }
++    core.document.doc_info.raw_stream_dirty = true;
++    for span in spans {
++        let mapped =
++            paragraph_mut(core, span)?.try_map_char_shape_range(span.start, span.end, |id| {
++                Ok::<_, std::convert::Infallible>(ids.get(&id).copied().unwrap_or(id))
++            });
++        mapped.unwrap_or_else(|never| match never {});
++    }
++    let changes_lines = change.changes_lines();
++    lay_out(core, spans, changes_lines, changes_lines)
++}
++
++// ───────────────────────────── 문단 모양 ─────────────────────────────
++
++pub(super) fn format_paragraphs(
++    core: &mut DocumentCore,
++    spans: &[Span],
++    mut props: Map<String, Value>,
++) -> Result<(), NativeHostError> {
++    let spacing_delta = props
++        .remove("lineSpacingDelta")
++        .and_then(|value| value.as_i64())
++        .map_or(0, |value| value.clamp(-500, 500) as i32);
++    let mods = parse_para_shape_mods(&Value::Object(props).to_string());
++    let change = |base: &ParaShape| {
++        let mut shape = mods.apply_to(base);
++        if spacing_delta != 0 && shape.line_spacing_type == LineSpacingType::Percent {
++            shape.line_spacing = (shape.line_spacing + spacing_delta).clamp(10, 500);
++        }
++        // HWPX 에서 읽은 문서는 이 값을 글자 그대로 따로 들고 있다가 저장할 때 그것을 쓴다.
++        if let (Some(unit), Some(_)) = (mods.english_break_unit, &shape.break_latin_word) {
++            let word = match unit {
++                1 => "HYPHENATION",
++                2 => "BREAK_WORD",
++                _ => "KEEP_WORD",
++            };
++            shape.break_latin_word = Some(word.into());
++        }
++        shape
++    };
++    let mut ids: HashMap<u16, u16> = HashMap::new();
++    for span in spans {
++        let base = paragraph(core, span)?.para_shape_id;
++        let shapes = &mut core.document.doc_info.para_shapes;
++        let new = match ids.get(&base) {
++            Some(&new) => new,
++            None => {
++                let shape = change(
++                    shapes
++                        .get(usize::from(base))
++                        .unwrap_or(&ParaShape::default()),
++                );
++                let new = shapes.iter().position(|other| *other == shape);
++                let new = new.unwrap_or_else(|| {
++                    shapes.push(shape);
++                    shapes.len() - 1
++                });
++                let new = u16::try_from(new).map_err(|_| {
++                    NativeHostError::LimitExceeded(
++                        "the document has too many paragraph shapes".into(),
++                    )
++                })?;
++                ids.insert(base, new);
++                new
++            }
++        };
++        let indent = |id: u16| shapes.get(usize::from(id)).map_or(0, |shape| shape.indent);
++        let (old_indent, new_indent) = (indent(base), indent(new));
++        if !span.at.cell_path.is_empty() {
++            // 쪽에 걸쳐 나뉜 셀은 첫 줄의 저장 위치에 문단 앞 간격이 들어 있다.
++            core.restamp_cell_format_origin_by_path(
++                span.at.section as usize,
++                span.at.paragraph as usize,
++                &core_path(&span.at),
++                base,
++                new,
++            )?;
++        }
++        let paragraph = paragraph_mut(core, span)?;
++        paragraph.para_shape_id = new;
++        restamp_indentation(&mut paragraph.line_segs, old_indent, new_indent);
++    }
++    core.document.doc_info.raw_stream_dirty = true;
++    let changes_lines = spacing_delta != 0
++        || ParaShapeMods {
++            alignment: None,
++            spacing_before: None,
++            spacing_after: None,
++            widow_orphan: None,
++            keep_with_next: None,
++            keep_lines: None,
++            page_break_before: None,
++            vertical_align: None,
++            ..mods.clone()
++        } != ParaShapeMods::default();
++    let moves = changes_lines || mods.spacing_before.is_some() || mods.spacing_after.is_some();
++    lay_out(core, spans, changes_lines, moves)
++}
++
++// ───────────────────────────── 다시 짜기 ─────────────────────────────
++
++/// 모양을 바꾼 문단들을 다시 짠다. 쪽 나누기는 부르는 쪽이 `batched` 로 묶어 한 번만 한다.
++fn lay_out(
++    core: &mut DocumentCore,
++    spans: &[Span],
++    changes_lines: bool,
++    moves: bool,
++) -> Result<(), NativeHostError> {
++    core.rebuild_resolved_styles();
++    let hwp3_layout = core.document.layout_profile().hwp3_layout();
++    for span in spans {
++        let (section, body) = (span.at.section as usize, span.at.paragraph as usize);
++        core.document.sections[section].raw_stream = None;
++        core.mark_section_dirty(section);
++        if span.at.cell_path.is_empty() {
++            if moves {
++                let stored_end =
++                    paragraph_flow_end(&core.document.sections[section].paragraphs[body]);
++                if changes_lines {
++                    core.reflow_paragraph(section, body);
++                }
++                recalculate_section_vpos(
++                    &mut core.document.sections[section].paragraphs,
++                    body,
++                    None,
++                    stored_end,
++                    &core.styles,
++                    core.dpi,
++                    hwp3_layout,
++                );
++            }
++            core.recompose_paragraph(section, body);
++            continue;
++        }
++        let path = core_path(&span.at);
++        if changes_lines {
++            reflow_cell_paragraph(core, span, &path)?;
++        }
++        if moves {
++            // 셀 안 문단들의 세로 위치는 묶음이 끝날 때 문서 코어가 한꺼번에 다시 매긴다.
++            paragraph_mut(core, span)?.cell_format_vpos_dirty = true;
++            core.pending_cell_format_vpos = true;
++        }
++        core.mark_cell_control_dirty(section, body, path[0].0);
++    }
++    Ok(())
++}
++
++/// 문서 코어의 `reflow_cell_paragraph_by_path` 와 같다. 그 함수는 부를 때마다 모든 모양을 다시 해석한다.
++fn reflow_cell_paragraph(
++    core: &mut DocumentCore,
++    span: &Span,
++    path: &[(usize, usize, usize)],
++) -> Result<(), NativeHostError> {
++    let Some((width, left, right)) = core.resolve_innermost_cell_metrics(
++        span.at.section as usize,
++        span.at.paragraph as usize,
++        path,
++    ) else {
++        return Ok(());
++    };
++    let dpi = core.dpi;
++    let available = (hwpunit_to_px(width, dpi)
++        - hwpunit_to_px(i32::from(left), dpi)
++        - hwpunit_to_px(i32::from(right), dpi))
++    .max(0.0);
++    let styles = std::mem::take(&mut core.styles);
++    let result = paragraph_mut(core, span).map(|paragraph| {
++        let style = styles.para_styles.get(usize::from(paragraph.para_shape_id));
++        let frame = ParagraphBox::content_for_style(available, style, dpi);
++        reflow_line_segs(paragraph, frame, &styles, dpi);
++    });
++    core.styles = styles;
++    result
++}
++
++// ───────────────────────────── 읽기 ─────────────────────────────
++
++/// 고른 곳의 글자·문단 모양. 고른 것들의 값이 서로 다른 속성은 빠진다.
++///
++/// 커서만 있으면 거기서 칠 글자의 모양이고, `typing` 은 글자를 고르지 않고 미리 바꿔 둔 것이다.
++pub(super) fn format_summary(
++    core: &DocumentCore,
++    spans: &[Span],
++    typing: Option<&Map<String, Value>>,
++) -> Result<Value, NativeHostError> {
++    let mut chars = Vec::new();
++    let mut paras = Vec::new();
++    let is_caret = matches!(spans, [span] if span.start == span.end);
++    for span in spans {
++        let paragraph = paragraph(core, span)?;
++        if is_caret {
++            chars.extend(paragraph.char_shape_id_at(span.start.saturating_sub(1)));
++        } else if span.start < span.end || paragraph.text.is_empty() {
++            chars.extend(paragraph.char_shape_ids_in_range(span.start, span.end));
++        }
++        paras.push(paragraph.para_shape_id);
++    }
++    chars.sort_unstable();
++    chars.dedup();
++    paras.sort_unstable();
++    paras.dedup();
++    let info = &core.document().doc_info;
++    let mut char = common(
++        chars
++            .iter()
++            .filter_map(|&id| info.char_shapes.get(id as usize))
++            .map(|shape| char_values(core, shape)),
++    );
++    if let Some(typing) = typing.filter(|_| is_caret) {
++        char.extend(typing.clone());
++    }
++    let para = common(
++        paras
++            .iter()
++            .filter_map(|&id| info.para_shapes.get(usize::from(id)))
++            .map(para_values),
++    );
++    Ok(json!({ "char": char, "para": para }))
++}
++
++/// 모두에게 같은 값만 남긴다.
++fn common(mut values: impl Iterator<Item = Map<String, Value>>) -> Map<String, Value> {
++    let Some(mut result) = values.next() else {
++        return Map::new();
++    };
++    for other in values {
++        result.retain(|key, value| other.get(key) == Some(value));
++    }
++    result
++}
++
++/// [`CharChange`] 가 받는 이름과 단위로 적은 글자 모양.
++fn char_values(core: &DocumentCore, shape: &CharShape) -> Map<String, Value> {
++    let font = |language: usize| {
++        core.document()
++            .doc_info
++            .font_faces
++            .get(language)
++            .and_then(|fonts| fonts.get(usize::from(shape.font_ids[language])))
++            .map(|font| font.name.clone())
++    };
++    let underline = match shape.underline_type {
++        UnderlineType::None => "None",
++        UnderlineType::Bottom => "Bottom",
++        UnderlineType::Top => "Top",
++    };
++    let shade = color::char_shade(shape.shade_color).map_or_else(
++        || "none".to_owned(),
++        |_| color_ref_to_css(shape.shade_color),
++    );
++    let values = json!({
++        "fontName": font(0),
++        "latinFontName": font(LATIN),
++        "fontSize": shape.base_size,
++        "bold": shape.bold,
++        "italic": shape.italic,
++        "underlineType": underline,
++        "underlineShape": line_shape(shape.underline_shape),
++        "underlineColor": color_ref_to_css(shape.underline_color),
++        "strikethrough": shape.strikethrough,
++        "strikeShape": line_shape(shape.strike_shape),
++        "strikeColor": color_ref_to_css(shape.strike_color),
++        "superscript": shape.superscript,
++        "subscript": shape.subscript,
++        "outlineType": shape.outline_type,
++        "shadowType": shape.shadow_type,
++        "shadowOffsetX": shape.shadow_offset_x,
++        "shadowOffsetY": shape.shadow_offset_y,
++        "shadowColor": color_ref_to_css(shape.shadow_color),
++        "emboss": shape.emboss,
++        "engrave": shape.engrave,
++        "emphasisDot": shape.emphasis_dot,
++        "kerning": shape.kerning,
++        "textColor": color_ref_to_css(shape.text_color),
++        "shadeColor": shade,
++    });
++    let Value::Object(mut values) = values else {
++        return Map::new();
++    };
++    // 언어마다 다르면 뺀다 (서로 다른 값으로 보인다).
++    let mut same = |key: &str, list: [i32; LANGUAGES]| {
++        if list.iter().all(|value| *value == list[0]) {
++            values.insert(key.into(), list[0].into());
++        }
++    };
++    same("ratio", shape.ratios.map(i32::from));
++    same("spacing", shape.spacings.map(i32::from));
++    same("relativeSize", shape.relative_sizes.map(i32::from));
++    same("charOffset", shape.char_offsets.map(i32::from));
++    values
++}
++
++/// `applyParaFormat` 이 받는 이름과 단위로 적은 문단 모양.
++fn para_values(shape: &ParaShape) -> Map<String, Value> {
++    let alignment = match shape.alignment {
++        Alignment::Justify => "justify",
++        Alignment::Left => "left",
++        Alignment::Right => "right",
++        Alignment::Center => "center",
++        Alignment::Distribute => "distribute",
++        Alignment::Split => "split",
++    };
++    let head = match shape.head_type {
++        HeadType::None => "None",
++        HeadType::Outline => "Outline",
++        HeadType::Number => "Number",
++        HeadType::Bullet => "Bullet",
++    };
++    let bit = |bits: u32, at: u32| (bits >> at) & 1 != 0;
++    let latin_break = match shape.break_latin_word.as_deref() {
++        Some("HYPHENATION") => 1,
++        Some("BREAK_WORD") => 2,
++        Some(_) => 0,
++        None => (shape.attr1 >> 5) & 3,
++    };
++    let values = json!({
++        "alignment": alignment,
++        "marginLeft": shape.margin_left,
++        "marginRight": shape.margin_right,
++        "indent": shape.indent,
++        "spacingBefore": shape.spacing_before,
++        "spacingAfter": shape.spacing_after,
++        "lineSpacing": shape.line_spacing,
++        "lineSpacingType": format!("{:?}", shape.line_spacing_type),
++        "koreanBreakUnit": (shape.attr1 >> 7) & 1,
++        "englishBreakUnit": latin_break,
++        "widowOrphan": bit(shape.attr1, 16),
++        "keepWithNext": bit(shape.attr1, 17),
++        "keepLines": bit(shape.attr1, 18),
++        "pageBreakBefore": bit(shape.attr1, 19),
++        "verticalAlign": (shape.attr1 >> 20) & 3,
++        "fontLineHeight": bit(shape.attr1, 22),
++        "singleLine": shape.attr2 & 3 != 0,
++        "autoSpaceKrEn": bit(shape.attr2, 4),
++        "autoSpaceKrNum": bit(shape.attr2, 5),
++        "headType": head,
++        "paraLevel": shape.para_level,
++    });
++    match values {
++        Value::Object(values) => values,
++        _ => Map::new(),
++    }
++}
++
++/// 미리 바꿔 둔 모양에 `later` 를 더한다. "한 단계 크게" 같은 변경은 지금 값(`now`)에서 계산해 둔다.
++pub(super) fn merge_typing(
++    earlier: Option<&Map<String, Value>>,
++    mut later: Map<String, Value>,
++    now: &Value,
++) -> Map<String, Value> {
++    for (delta, key, low, high) in [
++        ("fontSizeDelta", "fontSize", 100, 409_600),
++        ("spacingDelta", "spacing", -50, 50),
++        ("ratioDelta", "ratio", 50, 200),
++    ] {
++        let Some(change) = later.remove(delta).and_then(|value| value.as_i64()) else {
++            continue;
++        };
++        if let Some(value) = now["char"][key].as_i64() {
++            later.insert(key.into(), (value + change).clamp(low, high).into());
++        }
++    }
++    let mut result = earlier.cloned().unwrap_or_default();
++    // 위 첨자와 아래 첨자, 양각과 음각은 함께 쓸 수 없다.
++    for (one, other) in [
++        ("superscript", "subscript"),
++        ("subscript", "superscript"),
++        ("emboss", "engrave"),
++        ("engrave", "emboss"),
++    ] {
++        if later.get(one) == Some(&Value::Bool(true)) {
++            result.insert(other.into(), false.into());
++        }
++    }
++    result.extend(later);
++    result
++}
++
++/// 방금 넣은 글자에 미리 바꿔 둔 모양을 입힌다. `at` 은 넣기 시작한 칸, `length` 는 넣은 글자 수다.
++pub(super) fn format_typed(
++    core: &mut DocumentCore,
++    at: &NativeTextPosition,
++    length: usize,
++    props: &Map<String, Value>,
++) -> Result<(), NativeHostError> {
++    let mut span = Span {
++        at: at_leaf(at, leaf_index(at), 0),
++        start: 0,
++        end: 0,
++    };
++    span.start = slots::text_point(paragraph(core, &span)?, at.scalar_offset as usize).index;
++    span.end = span.start + length;
++    format_characters(core, &[span], props.clone())
++}
++
++pub(super) fn formatted(
++    core: &mut DocumentCore,
++    selection: &NativeTextSelection,
++    block: Option<NativeCellBlock>,
++    format: impl FnOnce(&mut DocumentCore, &[Span]) -> Result<(), NativeHostError>,
++) -> Result<(), NativeHostError> {
++    let spans = target_spans(core, selection, block)?;
++    batched(core, |core| format(core, &spans))
++}
++
++/// 수식이나 그림 같은 개체만 골라서 모양을 바꿀 글자가 없는가. 빈 문단은 문단의 모양을 바꾼다.
++pub(super) fn has_no_characters(core: &DocumentCore, spans: &[Span]) -> bool {
++    spans.iter().all(|span| {
++        span.start == span.end
++            && paragraph(core, span).is_ok_and(|paragraph| !paragraph.text.is_empty())
++    })
++}
++
++/// 글자를 고른 것이면 마지막 빈 문단은 그 앞 줄바꿈까지만 고른 것이라 뺀다.
++pub(super) fn without_trailing_empty(core: &DocumentCore, spans: &[Span]) -> usize {
++    match spans.last() {
++        Some(last)
++            if spans.len() > 1
++                && last.start == last.end
++                && paragraph(core, last).is_ok_and(|paragraph| paragraph.text.is_empty()) =>
++        {
++            spans.len() - 1
++        }
++        _ => spans.len(),
++    }
++}
 diff --git a/src/native_host/ime_edit.rs b/src/native_host/ime_edit.rs
-index 682b5dc..82ac9f3 100644
+index 682b5dc..8cb46c5 100644
 --- a/src/native_host/ime_edit.rs
 +++ b/src/native_host/ime_edit.rs
 @@ -111,7 +111,6 @@ impl NativeEditor {
@@ -3954,15 +4906,16 @@ index 682b5dc..82ac9f3 100644
                      }
                  }
                  Ok((after, preview_before))
-@@ -369,6 +368,7 @@ impl NativeEditor {
+@@ -369,6 +368,8 @@ impl NativeEditor {
                  original_text: preview.original,
                  preview_text: Some(preview.text),
                  changed: preview.changed,
 +                exited_field: false,
++                typing: None,
              });
              self.next_composition_id = next_id.expect("new composition identifier");
              self.selection = preview.selection;
-@@ -385,11 +385,8 @@ impl NativeEditor {
+@@ -385,11 +386,8 @@ impl NativeEditor {
      ) -> Result<(), NativeHostError> {
          let position = &expected.context.position;
          let paragraph = &self.session.core.document().sections[position.section as usize]
@@ -3977,18 +4930,20 @@ index 682b5dc..82ac9f3 100644
              .and_then(|value| value.checked_add(result.chars().count()))
              .ok_or_else(|| limit("IME paragraph length overflow"))?;
 diff --git a/src/native_host/mod.rs b/src/native_host/mod.rs
-index 821334f..4291628 100644
+index 821334f..989b7e2 100644
 --- a/src/native_host/mod.rs
 +++ b/src/native_host/mod.rs
-@@ -6,6 +6,7 @@
+@@ -6,7 +6,9 @@
  pub mod accessibility;
  pub mod clipboard;
  pub mod commands;
 +pub mod core_command;
  pub mod editor;
++mod format_command;
  pub mod fonts;
  #[cfg(all(feature = "native-skia-d3d", target_os = "windows"))]
-@@ -20,6 +21,8 @@ pub mod region_cache;
+ pub mod gpu_d3d;
+@@ -20,6 +22,8 @@ pub mod region_cache;
  pub mod render_snapshot;
  pub mod runtime;
  pub mod save;
@@ -3997,7 +4952,7 @@ index 821334f..4291628 100644
  pub mod view;
  
  use std::marker::PhantomData;
-@@ -116,6 +119,18 @@ pub struct NativeFrame {
+@@ -116,6 +120,18 @@ pub struct NativeFrame {
      pub origin_y: i32,
  }
  
@@ -4016,7 +4971,7 @@ index 821334f..4291628 100644
  pub struct NativeDocumentSession {
      pub(super) core: DocumentCore,
      revision: u64,
-@@ -204,6 +219,16 @@ impl NativeDocumentSession {
+@@ -204,6 +220,16 @@ impl NativeDocumentSession {
          self.font_generation
      }
  
@@ -5786,6 +6741,63 @@ index 0000000..dc88df5
 +fn outside_table() -> NativeHostError {
 +    NativeHostError::InvalidArgument("the caret is not inside a table".into())
 +}
+diff --git a/src/renderer/composer/line_breaking.rs b/src/renderer/composer/line_breaking.rs
+index 941e564..05c4a17 100755
+--- a/src/renderer/composer/line_breaking.rs
++++ b/src/renderer/composer/line_breaking.rs
+@@ -307,6 +307,42 @@ fn break_before_text_token(
+         })
+ }
+ 
++/// 영문을 글자 단위로 나누는 문단에서 낱말 가운데의 줄바꿈 자리인가 (SsGi 패치).
++///
++/// 영문 낱말은 글자 단위 문단에서만 글자마다 토큰이 된다. 한컴 뷰어 12.31 은 그런 문단을
++/// `tel|ecommunication` 처럼 나누고, 하이픈 단위 문단은 낱말에 든 하이픈에서 나누지 않는다.
++fn starts_inside_latin_word(
++    tokens: &[BreakToken],
++    index: usize,
++    text_chars: &[char],
++    line_start_idx: usize,
++) -> bool {
++    let (Some(BreakToken::Text { start_idx, .. }), Some(previous)) = (
++        tokens.get(index),
++        index.checked_sub(1).and_then(|index| tokens.get(index)),
++    ) else {
++        return false;
++    };
++    let BreakToken::Text {
++        start_idx: previous_start,
++        end_idx: previous_end,
++        ..
++    } = previous
++    else {
++        return false;
++    };
++    if *start_idx <= line_start_idx
++        || previous_end != start_idx
++        || previous_start + 1 != *previous_end
++        || !is_latin(text_chars[*start_idx])
++    {
++        return false;
++    }
++    let letter = text_chars[*previous_start];
++    is_latin(letter)
++        || (letter == '-' && *previous_start > 0 && is_latin(text_chars[previous_start - 1]))
++}
++
+ /// 독립 Print에서 낱말 유지 문단도 한점 리더·분철점 뒤에서 나뉜다.
+ /// 같은 폭의 U+00B7·ASCII 마침표는 라틴 낱말을 유지한다. 글꼴 슬롯과
+ /// 줄 경계는 별도 계약이며, 이미 분리한 기호 토큰의 끝을 공통 소비한다.
+@@ -2616,7 +2652,8 @@ fn fill_one_interval(
+                     *start_idx,
+                     cursor.line_start_idx,
+                     korean_break_unit,
+-                ) {
++                ) || starts_inside_latin_word(tokens, ti, text_chars, cursor.line_start_idx)
++                {
+                     cursor.last_break_token_idx = Some(ti - 1);
+                     cursor.last_break_char_idx = *start_idx;
+                     cursor.width_at_last_break = cursor.lw;
 diff --git a/src/renderer/skia/text_replay/marks.rs b/src/renderer/skia/text_replay/marks.rs
 index 5d0dc95..aeceb5c 100644
 --- a/src/renderer/skia/text_replay/marks.rs
@@ -5820,3 +6832,22 @@ index 5d0dc95..aeceb5c 100644
          .or_else(|| legacy_typeface_for_style(replay.font_mgr, FontStyle::normal()))
          .or_else(|| {
              ["RHWP Public Batang", "Noto Sans KR"]
+diff --git a/src/renderer/style_resolver.rs b/src/renderer/style_resolver.rs
+index 359eb83..ebc0609 100644
+--- a/src/renderer/style_resolver.rs
++++ b/src/renderer/style_resolver.rs
+@@ -1814,7 +1814,13 @@ fn try_resolve_single_para_style<A: storage::Storage>(
+         auto_tab_left: tab_def.is_some_and(|td| td.auto_tab_left),
+         auto_tab_right,
+         condense_min_space: ((ps.attr1 >> 9) & 0x7f).min(75) as u8,
+-        english_break_unit: ((ps.attr1 >> 5) & 0x03) as u8,
++        // HWPX 는 이 값을 글자 그대로 따로 들고 있고 attr1 에는 싣지 않는다 (SsGi 패치).
++        english_break_unit: match ps.break_latin_word.as_deref() {
++            Some("HYPHENATION") => 1,
++            Some("BREAK_WORD") => 2,
++            Some(_) => 0,
++            None => ((ps.attr1 >> 5) & 0x03) as u8,
++        },
+         korean_break_unit: ((ps.attr1 >> 7) & 0x01) as u8,
+         widow_orphan: (ps.attr1 >> 16) & 1 != 0,
+         keep_with_next: (ps.attr1 >> 17) & 1 != 0,

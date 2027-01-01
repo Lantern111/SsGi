@@ -18,8 +18,8 @@ nonisolated enum EditIntent: Sendable {
     case paste(String)
     case copy
     case cut
-    case charFormat(CharFormatChange)
-    case paraFormat(ParaFormatChange)
+    case charFormat(CharFormat)
+    case paraFormat(ParaFormat)
     /// 프로그램이 정한 선택 영역 (찾기 결과로 이동 등).
     case select(TextSelection)
     case replaceAll(text: String, replacement: String, caseSensitive: Bool)
@@ -28,7 +28,7 @@ nonisolated enum EditIntent: Sendable {
     /// 이 앱에서 복사한 내용을 개체와 서식째 붙이기. 엔진의 복사본이 바뀌었으면 HTML, 글자 순으로 붙인다.
     case pasteFragment(id: UInt64, html: String, plain: String)
     /// 모양 붙이기: 선택한 글자에 글자 모양을, 걸친 문단에 문단 모양을 적용한다.
-    case applyStyle(char: CharFormatChange, para: ParaFormatChange)
+    case applyStyle(char: CharFormat, para: ParaFormat)
     /// 조판 부호 지우기: 고른 갈래를 문서 전체에서 지운다.
     case deleteLayoutCodes([String])
     /// Tab/⇧Tab: 표의 다음·앞 셀 처음으로 커서를 옮긴다. 마지막 셀에서 Tab 이면 줄을 추가한다.
@@ -165,6 +165,21 @@ nonisolated final class EditingSession: @unchecked Sendable {
         /// 빈칸으로 끝났으면 다음 글자부터 새 묶음이다.
         var isClosed: Bool
     }
+    /// 막대를 끌거나 화살표를 거듭 눌러 같은 항목의 모양을 이어서 바꾸는 중. 실행 취소 한 번에 묶는다.
+    private struct FormatRun {
+        var keys: Set<String>
+        var selection: TextSelection?
+        var block: CellBlock?
+        var time: ContinuousClock.Instant
+    }
+    private var formatRun: FormatRun?
+    /// 이어서 바꾸는 것으로 볼 항목. 진하게처럼 켜고 끄는 것은 하나씩 되돌려야 한다.
+    private static let adjustable: Set<String> = [
+        "fontSize", "fontSizeDelta", "spacing", "spacingDelta", "ratio", "ratioDelta", "relativeSize", "charOffset",
+        "textColor", "shadeColor", "underlineColor", "strikeColor", "shadowColor", "shadowOffsetX", "shadowOffsetY",
+        "marginLeft", "marginRight", "indent", "spacingBefore", "spacingAfter", "lineSpacing", "lineSpacingType",
+        "lineSpacingDelta",
+    ]
     private static let longestRun = 40
     private var typingRun: TypingRun?
     /// 조합을 시작할 때 커서가 묶음의 끝에 있었는지.
@@ -279,9 +294,27 @@ nonisolated final class EditingSession: @unchecked Sendable {
             typingRun = TypingRun(kind: kind, end: selection, count: total, isClosed: closes)
         }
 
+        /// 모양을 바꾸고, 조금 전에 같은 항목을 바꾼 것이면 그것과 묶는다.
+        func format(_ keys: Set<String>, _ change: (CellBlock?) throws -> EditOutcome) throws {
+            let block = try currentBlock()
+            let now = ContinuousClock.now
+            let continues = formatRun.map {
+                $0.keys == keys && $0.selection == selection && $0.block == block && $0.time.duration(to: now) < .seconds(1)
+            } ?? false
+            apply(try change(block))
+            formatRun = nil
+            guard historyEntries == 1, keys.isSubset(of: Self.adjustable) else { return }
+            if continues, try session.mergeLastEdits(revision: revision).historyChanged { historyEntries = 0 }
+            formatRun = FormatRun(keys: keys, selection: selection, block: block, time: .now)
+        }
+
         // 셀 블록은 블록에 쓰는 명령에서만 남는다. 다른 데를 누르거나 글자를 치면 풀린다.
         if !intent.usesCellBlock { cellBlock = nil }
         if case .drag = intent {} else { unitDrag = nil }
+        switch intent {
+        case .charFormat, .paraFormat: break
+        default: formatRun = nil
+        }
         notice = nil
         switch intent {
         case .insert, .mark: break
@@ -499,12 +532,13 @@ nonisolated final class EditingSession: @unchecked Sendable {
         case let .charFormat(change):
             try ensureEditing()
             try commitComposition()
-            apply(try session.applyCharFormat(change, block: try currentBlock(), revision: revision))
+            try format(change.keys) { try session.applyCharFormat(change, block: $0, revision: revision) }
+            if !documentChanged, selection?.isCollapsed == false { notice = "글자를 골라야 글자 모양을 바꿀 수 있어요" }
 
         case let .paraFormat(change):
             try ensureEditing()
             try commitComposition()
-            apply(try session.applyParaFormat(change, block: try currentBlock(), revision: revision))
+            try format(change.keys) { try session.applyParaFormat(change, block: $0, revision: revision) }
 
         case let .select(newSelection):
             try commitComposition()
@@ -553,11 +587,11 @@ nonisolated final class EditingSession: @unchecked Sendable {
             try ensureEditing()
             try commitComposition()
             let block = try currentBlock()
-            if let selection, block != nil || !selection.isCollapsed {
-                apply(try session.applyCharFormat(char, block: block, revision: revision))
-            }
-            if para != ParaFormatChange() {
+            if para != ParaFormat() {
                 apply(try session.applyParaFormat(para, block: block, revision: revision))
+            }
+            if char != CharFormat() {
+                apply(try session.applyCharFormat(char, block: block, revision: revision))
             }
         }
 
@@ -653,6 +687,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
     /// 지금 상태를 다시 읽는다. 리비전이 어긋나는 오류가 난 뒤에 쓴다.
     func resync() throws -> EditSnapshot {
         typingRun = nil
+        formatRun = nil
         return try snapshot(documentChanged: true, historyEntries: 0, clipboard: nil)
     }
 
@@ -669,7 +704,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
         }
         let caret = selection.flatMap { try? session.caretRect(for: $0.focus, atLineEnd: isAtLineEnd) }
         let rects = selection.flatMap { $0.isCollapsed ? nil : try? session.selectionRects(for: $0) } ?? []
-        let format = selection.flatMap { try? session.formatState(at: Self.formatProbe(for: $0)) }
+        let format = selection == nil || !isEditing ? nil : try? session.formatState(block: currentBlock(), revision: revision)
         return EditSnapshot(
             sequence: sequence, revision: revision, pageCount: pageCount, pageSizes: sizes,
             selection: selection, caret: caret, selectionRects: rects,
@@ -689,14 +724,6 @@ nonisolated final class EditingSession: @unchecked Sendable {
             result.append(scalar)
         }
         return String(result)
-    }
-
-    /// 서식 표시는 선택 영역의 첫 글자 기준이다. 커서만 있으면 커서 앞 글자를 본다.
-    private static func formatProbe(for selection: TextSelection) -> TextPosition {
-        guard selection.isCollapsed else { return ordered(selection)[0] }
-        var position = selection.focus
-        if position.scalarOffset > 0 { position.scalarOffset -= 1 }
-        return position
     }
 
     /// 선택 영역의 두 끝을 문서 순서로.
@@ -740,8 +767,9 @@ nonisolated final class EditingSession: @unchecked Sendable {
     // MARK: - 저장·내보내기
 
     func prepareSave(as format: DocumentFormat) throws -> PreparedSave {
-        // 저장한 뒤 친 글자는 새 묶음으로 올려야 문서가 다시 '수정됨'이 된다.
+        // 저장한 뒤의 편집은 새 묶음으로 올려야 문서가 다시 '수정됨'이 된다.
         typingRun = nil
+        formatRun = nil
         // 엔진은 조합 중에 저장하지 못한다. 지금까지 조합한 글자를 확정하고, 입력기가 이어서 보내는 글자가
         // 그 자리를 대신하도록 기억해 둔다. 잊으면 "하"를 조합하다 저장된 뒤 "하한"이 된다.
         if let id = compositionID {

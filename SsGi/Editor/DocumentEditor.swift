@@ -303,8 +303,8 @@ final class DocumentEditor {
     private(set) var isPaintingFormat = false
 
     struct CopiedStyle: Equatable {
-        var char: CharFormatChange
-        var para: ParaFormatChange
+        var char: CharFormat
+        var para: ParaFormat
     }
 
     func copyStyle() {
@@ -312,7 +312,7 @@ final class DocumentEditor {
             show(notice: "모양을 가져올 글자를 먼저 누르세요")
             return
         }
-        copiedStyle = CopiedStyle(char: CharFormatChange(copying: state), para: ParaFormatChange(copying: state))
+        copiedStyle = CopiedStyle(char: state.char, para: state.para)
         show(notice: "모양을 복사했어요", beep: false)
     }
 
@@ -473,15 +473,15 @@ final class DocumentEditor {
                 pending.append(intent)
             }
         case let .charFormat(change):
-            // 색 고르기처럼 연달아 오는 변경은 하나로 합친다.
-            if case let .charFormat(previous)? = pending.last {
-                pending[pending.count - 1] = .charFormat(previous.merged(with: change))
+            // 막대를 끌거나 색을 고를 때처럼 같은 항목이 연달아 오면 마지막 값만 보낸다.
+            if case let .charFormat(previous)? = pending.last, previous.keys == change.keys, !change.isRelative {
+                pending[pending.count - 1] = intent
             } else {
                 pending.append(intent)
             }
         case let .paraFormat(change):
-            if case let .paraFormat(previous)? = pending.last {
-                pending[pending.count - 1] = .paraFormat(previous.merged(with: change))
+            if case let .paraFormat(previous)? = pending.last, previous.keys == change.keys, !change.isRelative {
+                pending[pending.count - 1] = intent
             } else {
                 pending.append(intent)
             }
@@ -613,35 +613,37 @@ final class DocumentEditor {
 
     // MARK: - 서식
 
-    func toggleBold() { applyChar(CharFormatChange(bold: !(formatState?.bold ?? false))) }
-    func toggleItalic() { applyChar(CharFormatChange(italic: !(formatState?.italic ?? false))) }
-    func toggleUnderline() { applyChar(CharFormatChange(underline: !(formatState?.underline ?? false))) }
-    func toggleStrikethrough() {
-        applyChar(CharFormatChange(strikethrough: !(formatState?.strikethrough ?? false)))
-    }
-    func toggleSuperscript() { applyChar(CharFormatChange(isSuperscript: !(formatState?.isSuperscript ?? false))) }
-    func toggleSubscript() { applyChar(CharFormatChange(isSubscript: !(formatState?.isSubscript ?? false))) }
-    func setFontName(_ name: String) { applyChar(CharFormatChange(fontName: name)) }
-    func setFontSize(_ points: Double) { applyChar(CharFormatChange(fontSize: min(max(points, 1), 4096))) }
-    func setTextColor(_ hex: String) { applyChar(CharFormatChange(textColor: hex)) }
-    func setHighlight(_ hex: String?) { applyChar(CharFormatChange(shadeColor: hex ?? "none")) }
+    /// 창 오른쪽의 모양 판.
+    var isShapePanelVisible = false
+    var shapeTab = ShapeTab.char
 
-    func setAlignment(_ alignment: ParagraphAlignment) {
-        enqueue(.paraFormat(ParaFormatChange(alignment: alignment)))
+    /// 모양 판을 연다. 이미 그 쪽이 보이면 닫는다.
+    func showShapePanel(_ tab: ShapeTab) {
+        isShapePanelVisible = !(isShapePanelVisible && shapeTab == tab)
+        shapeTab = tab
     }
 
-    func setLineSpacing(percent: Int) {
-        enqueue(.paraFormat(ParaFormatChange(lineSpacingPercent: percent)))
-    }
+    /// 고른 글자의 모양을 바꾼다. 커서만 있으면 다음에 칠 글자의 모양을 바꿔 둔다.
+    func format(_ change: CharFormat) { format(with: .charFormat(change)) }
+    /// 고른 문단, 또는 커서가 든 문단의 모양을 바꾼다.
+    func format(_ change: ParaFormat) { format(with: .paraFormat(change)) }
 
-    /// 글자 모양은 선택한 글자에만 적용된다. 커서만 있으면 안내를 띄운다.
-    private func applyChar(_ change: CharFormatChange) {
-        guard hasSelection else {
-            show(notice: "글자를 먼저 고르세요")
+    private func format(with intent: EditIntent) {
+        guard selection != nil else {
+            show(notice: "모양을 바꿀 곳을 먼저 누르세요")
             return
         }
-        enqueue(.charFormat(change))
+        enqueue(intent)
     }
+
+    /// 켜고 끄는 글자 모양을 뒤집는다. 고른 글자에 섞여 있으면 모두 켠다.
+    func toggle(_ item: WritableKeyPath<CharFormat, Bool?>) {
+        var change = CharFormat()
+        change[keyPath: item] = !(formatState?.char[keyPath: item] ?? false)
+        format(change)
+    }
+
+    func setFontSize(_ points: Double) { format(CharFormat(fontSize: Length(min(max(points, 1), 4096)))) }
 
     private func show(notice message: String, beep: Bool = true) {
         if beep { NSSound.beep() }

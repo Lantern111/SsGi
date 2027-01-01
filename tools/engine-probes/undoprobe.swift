@@ -178,7 +178,7 @@ func fuzz() throws {
                     } else {
                         try desk.run(.table([.insertRows(below: true, count: 1, enter: false), .fill("#FFF2CC"), .deleteRows].randomElement(using: &random)!))
                     }
-                case 6: try desk.run(.paraFormat(ParaFormatChange(alignment: [.center, .left, .right].randomElement(using: &random)!)))
+                case 6: try desk.run(.paraFormat(ParaFormat(alignment: [.center, .left, .right].randomElement(using: &random)!)))
                 case 7: try desk.run(.command([.moveLeft(extend: false), .moveUp(extend: false), .moveDown(extend: false)].randomElement(using: &random)!))
                 default: try desk.run(.select(.caret(at: .documentStart)))
                 }

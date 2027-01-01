@@ -1,8 +1,9 @@
 import AppKit
+import ScreenCaptureKit
 import SwiftUI
 
 // 앱의 문서 창을 화면 밖에 띄우고 실제 마우스·키 이벤트를 보내 편집을 확인한다.
-// 사용법: uiprobe <그림 폴더> <edit | keys | clipboard | saving | panels | 문서 경로> (run.sh 가 갈래마다 따로 띄워 동시에 돌린다)
+// 사용법: uiprobe <그림 폴더> <edit | keys | clipboard | saving | panels | shape | 문서 경로> (run.sh 가 갈래마다 따로 띄워 동시에 돌린다)
 
 setvbuf(stdout, nil, _IONBF, 0)
 let pictures = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -160,6 +161,11 @@ final class Stage {
         return editor.pasteboard.string(forType: .string) ?? ""
     }
 
+    /// 커서가 든 문단의 글.
+    func selectedLine() async -> String {
+        pages.inputText.text
+    }
+
     func wholeText() async -> String {
         await run { editor.perform(.selectAll) }
         return await selectedText()
@@ -201,9 +207,50 @@ final class Stage {
         await settle()
     }
 
+    // MARK: 모양 판
+
+    /// 창 안에 있는 AppKit 조작 요소를 위에서부터.
+    func controls<Control: NSView>(_ type: Control.Type) -> [Control] {
+        var found: [Control] = []
+        func visit(_ view: NSView) {
+            if let control = view as? Control, !control.isHiddenOrHasHiddenAncestor { found.append(control) }
+            view.subviews.forEach(visit)
+        }
+        visit(window.contentView!)
+        return found.sorted { $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY }
+    }
+
+    /// 조작 요소를 창 좌표에서 누른다. `end` 까지 끌면 막대가 따라온다.
+    func press(_ view: NSView, at start: CGPoint, draggingTo end: CGPoint? = nil) async {
+        let from = view.convert(start, to: nil), to = view.convert(end ?? start, to: nil)
+        await step {
+            // 누르고 있는 동안 AppKit 이 다음 이벤트를 직접 꺼내 가므로 미리 넣어 둔다.
+            if end != nil {
+                for part in [0.25, 0.5, 0.75, 1] {
+                    let point = CGPoint(x: from.x + (to.x - from.x) * part, y: from.y + (to.y - from.y) * part)
+                    NSApp.postEvent(event(.leftMouseDragged, point, []), atStart: false)
+                }
+            }
+            NSApp.postEvent(event(.leftMouseUp, to, []), atStart: false)
+            window.sendEvent(event(.leftMouseDown, from, []))
+        }
+    }
+
+    /// 글자 칸에 값을 치고 Return 을 누른다.
+    func fill(_ field: NSTextField, _ text: String) async {
+        await step {
+            window.makeFirstResponder(field)
+            guard let input = field.currentEditor() as? NSTextView else { return }
+            input.selectAll(nil)
+            input.insertText(text, replacementRange: input.selectedRange())
+            input.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        }
+    }
+
     // MARK: 그림
 
     func picture(_ name: String, of view: NSView? = nil) async {
+        if await photograph(view?.window ?? window, name) { return }
         guard let view = view ?? window.contentView else { return }
         // 처음 그릴 때 쪽 그림을 요청하고, 오면 다시 그린다.
         for _ in 0..<2 {
@@ -215,6 +262,54 @@ final class Stage {
         view.cacheDisplay(in: view.bounds, to: rep)
         try? FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true)
         try? rep.representation(using: .png, properties: [:])?.write(to: pictures.appendingPathComponent("\(name).png"))
+    }
+
+    /// 화면에 합성된 모습 그대로 찍는다 (유리 단추와 막대는 이래야 보인다). 자기 창만 찍으므로 화면 기록 권한이 필요 없다.
+    /// 화면에 걸친 창만 찍혀서, 찍는 동안만 맨 뒤에서 왼쪽 아래 구석에 4pt 걸친다. 화면이 꺼져 있거나 잠겨 있으면 못 찍는다.
+    private func photograph(_ window: NSWindow, _ name: String) async -> Bool {
+        guard Self.canPhotograph, let screen = NSScreen.screens.first?.frame else { return false }
+        let home = window.frame.origin
+        window.setFrameOrigin(CGPoint(x: screen.minX - window.frame.width + 4, y: screen.minY - window.frame.height + 4))
+        defer { window.setFrameOrigin(home) }
+        await settle()
+        guard let image = await Self.image(of: window) else {
+            Self.canPhotograph = false
+            return false
+        }
+        try? FileManager.default.createDirectory(at: pictures, withIntermediateDirectories: true)
+        try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
+            .write(to: pictures.appendingPathComponent("\(name).png"))
+        return true
+    }
+
+    private static var canPhotograph = true
+
+    /// 창 그림. 화면이 꺼져 있으면 답이 오지 않으므로 3초만 기다린다.
+    private static func image(of window: NSWindow) async -> CGImage? {
+        let number = CGWindowID(window.windowNumber), size = window.frame.size
+        return await withCheckedContinuation { continuation in
+            var isDone = false
+            func finish(_ image: CGImage?) {
+                guard !isDone else { return }
+                isDone = true
+                continuation.resume(returning: image)
+            }
+            Task {
+                guard let target = try? await SCShareableContent.currentProcess.windows.first(where: { $0.windowID == number })
+                else { return finish(nil) }
+                let setting = SCStreamConfiguration()
+                setting.width = Int(size.width * 2)
+                setting.height = Int(size.height * 2)
+                setting.showsCursor = false
+                finish(try? await SCScreenshotManager.captureImage(
+                    contentFilter: SCContentFilter(desktopIndependentWindow: target), configuration: setting
+                ))
+            }
+            Task {
+                try? await Task.sleep(for: .seconds(3))
+                finish(nil)
+            }
+        }
     }
 
     func close() {
@@ -271,10 +366,10 @@ func tableEditing() async {
     check("끌어서 첫 줄 고르기", editor.table?.block == CellBlock(startRow: 0, startCol: 0, endRow: 0, endCol: 3),
           "\(String(describing: editor.table?.block))")
     await stage.run { editor.table(.fill("#DCE6F2")) }
-    await stage.run { editor.toggleBold() }
-    await stage.run { editor.setAlignment(.center) }
+    await stage.run { editor.toggle(\.bold) }
+    await stage.run { editor.format(ParaFormat(alignment: .center)) }
     await stage.picture("02-셀 블록")
-    check("블록에 진하게", editor.formatState?.bold == true && editor.table?.block != nil)
+    check("블록에 진하게", editor.formatState?.char.bold == true && editor.table?.block != nil)
     await stage.key(#selector(NSResponder.moveDownAndModifySelection(_:)))
     check("⇧↓ 로 블록 늘리기", editor.table?.block?.rowCount == 2)
     await stage.key(#selector(NSResponder.cancelOperation(_:)))
@@ -472,6 +567,16 @@ func keys() async {
     if let path = ProcessInfo.processInfo.environment["UIPROBE_OBJECTS"], let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
         await deletingObject(data)
     }
+
+    print("— 표로 끝나는 문서")
+    let ending = await Stage()
+    await ending.click(ending.point(200, 160, page: 0))
+    await ending.run { ending.editor.insertTable(rows: 2, cols: 2) }
+    for _ in 0..<2 { await ending.key(#selector(NSResponder.moveDown(_:))) }
+    check("마지막 줄에서 ↓ 는 표 밖으로", ending.editor.selection?.focus.isInTable == false, "\(String(describing: ending.editor.selection?.focus))")
+    await ending.type("표 뒤")
+    check("  이어서 쓸 수 있음", await ending.selectedLine().contains("표 뒤"))
+    ending.close()
 
     print("— 화면 단위로 옮기기")
     let long = await Stage()
@@ -681,6 +786,114 @@ func panels() async {
     stage.close()
 }
 
+/// 모양 판: 실제 조작 요소로 바꾸고, 문서와 판이 함께 바뀌는지.
+func shape() async {
+    print("— 모양 판")
+    let stage = await Stage(size: CGSize(width: 1180, height: 900))
+    let editor = stage.editor
+    await stage.click(stage.point(200, 160, page: 0))
+    await stage.type("자간과 장평 Shape 123 바꾸기")
+    await stage.run { editor.perform(.selectAll) }
+    await stage.run { editor.showShapePanel(.char) }
+    try? await Task.sleep(for: .milliseconds(400))
+    let undo = stage.undo
+    func char() -> CharFormat { editor.formatState?.char ?? CharFormat() }
+    func para() -> ParaFormat { editor.formatState?.para ?? ParaFormat() }
+    /// 화살표의 위쪽이나 아래쪽 절반.
+    func arrow(_ stepper: NSStepper, up: Bool) -> CGPoint {
+        CGPoint(x: stepper.bounds.midX, y: stepper.bounds.height * ((up != stepper.isFlipped) ? 0.75 : 0.25))
+    }
+    /// 숫자 칸들: 도구 모음의 크기 칸은 빼고 판에 있는 것만.
+    func fields() -> [NSTextField] {
+        stage.controls(NSTextField.self).filter { $0.isEditable && $0.convert($0.bounds, to: nil).minX > 850 }
+    }
+
+    print("— 글자 모양")
+    await stage.press(stage.controls(NSStepper.self)[0], at: arrow(stage.controls(NSStepper.self)[0], up: true))
+    check("크기 화살표 위로: 11pt", char().fontSize == 11, "\(String(describing: char().fontSize))")
+    await stage.fill(fields()[0], "20")
+    check("크기 칸에 20 넣고 Return", char().fontSize == 20, "\(String(describing: char().fontSize))")
+    check("  문서로 돌아와 바로 쓸 수 있음", stage.window.firstResponder === stage.pages, "\(String(describing: stage.window.firstResponder))")
+    check("  선택은 그대로", editor.selection?.isCollapsed == false)
+    let spacing = stage.controls(NSStepper.self)[1]
+    // 자간 막대: 화살표 줄 바로 아래. 가운데(0)에서 오른쪽으로 끈다.
+    let row = spacing.convert(spacing.bounds, to: nil)
+    let knob = CGPoint(x: (850 + row.maxX) / 2 + 45, y: row.midY - 19)
+    let container = stage.window.contentView!
+    let before = editor.revision
+    await stage.press(container, at: container.convert(knob, from: nil), draggingTo: container.convert(CGPoint(x: knob.x + 60, y: knob.y), from: nil))
+    check("자간 막대 끌기", (char().spacing ?? 0) > 5 && editor.revision > before, "\(String(describing: char().spacing))")
+    await stage.picture("14-글자 모양")
+    await stage.undoEdit()
+    check("  끌면서 바뀐 것은 한 번에 되돌아감", char().spacing == 0, "\(String(describing: char().spacing))")
+    await stage.fill(fields()[2], "80")
+    check("장평 칸에 80", char().ratio == 80, "\(String(describing: char().ratio))")
+
+    print("— 섞인 값")
+    await stage.key(#selector(NSResponder.moveToEndOfDocument(_:)))
+    for _ in 0..<3 { await stage.key(#selector(NSResponder.moveLeftAndModifySelection(_:))) }
+    await stage.fill(fields()[0], "30")
+    await stage.run { editor.perform(.selectAll) }
+    check("크기가 섞이면 칸을 비움", char().fontSize == nil && fields()[0].stringValue.isEmpty, fields()[0].stringValue)
+    await stage.press(stage.controls(NSStepper.self)[0], at: arrow(stage.controls(NSStepper.self)[0], up: true))
+    await stage.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    let small = char().fontSize
+    await stage.key(#selector(NSResponder.moveToEndOfDocument(_:)))
+    check("화살표는 저마다 1pt 씩", small == 21 && char().fontSize == 31, "\(String(describing: small)) \(String(describing: char().fontSize))")
+
+    print("— 커서에서 정하고 이어 쓰기")
+    await stage.fill(fields()[0], "12")
+    await stage.type("작은 글")
+    await stage.key(#selector(NSResponder.moveLeft(_:)))
+    check("넣은 크기로 써짐", char().fontSize == 12, "\(String(describing: char().fontSize))")
+    await stage.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    check("앞 글자는 그대로", char().fontSize == 21)
+
+    print("— 단축키")
+    let bar = NSMenu(), item = NSMenuItem()
+    let menu = NSMenu(title: "서식")
+    let probe = MenuProbe()
+    let shape = NSMenuItem(title: "문단 모양…", action: #selector(MenuProbe.fire), keyEquivalent: "t")
+    shape.keyEquivalentModifierMask = .option
+    shape.target = probe
+    probe.action = { editor.showShapePanel(.para) }
+    menu.addItem(shape)
+    item.submenu = menu
+    bar.addItem(item)
+    NSApp.mainMenu = bar
+    // 한글 입력 상태에서 ⌥T 를 누르면 AppKit 이 주는 글자.
+    let korean = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .option, timestamp: 0, windowNumber: stage.window.windowNumber,
+                                  context: nil, characters: "t", charactersIgnoringModifiers: "ㅅ", isARepeat: false, keyCode: 17)!
+    await stage.run { stage.pages.keyDown(with: korean) }
+    check("한글 입력 상태에서도 ⌥T", editor.isShapePanelVisible && editor.shapeTab == .para)
+    try? await Task.sleep(for: .milliseconds(400))
+
+    print("— 문단 모양")
+    await stage.fill(fields()[0], "30")
+    check("왼쪽 여백 30pt", para().marginLeft == 30, "\(String(describing: para().marginLeft))")
+    await stage.press(stage.controls(NSStepper.self)[2], at: arrow(stage.controls(NSStepper.self)[2], up: false))
+    check("줄 간격 화살표 아래로: 150%", para().lineSpacingPercent == 150, "\(String(describing: para().lineSpacing))")
+    await stage.run { editor.format(ParaFormat(indent: -15)) }
+    try? await Task.sleep(for: .milliseconds(300))
+    check("내어쓰기면 너비 칸이 나타남", fields().count == 6 && fields()[2].stringValue == "15", "\(fields().map(\.stringValue))")
+    await stage.picture("15-문단 모양")
+    // 앱의 창은 판을 열면 여기까지 저절로 넓어진다 (ContentView 의 최소 폭).
+    stage.window.setContentSize(CGSize(width: 960, height: 700))
+    await stage.settle()
+    await stage.picture("16-가장 좁은 창의 모양 판")
+    await stage.run { editor.showShapePanel(.para) }
+    check("같은 쪽을 다시 부르면 닫힘", !editor.isShapePanelVisible)
+    var count = 0
+    while undo.canUndo, count < 60 { await stage.undoOnce(); count += 1 }
+    check("모두 되돌리면 빈 문서 (\(count)번)", editor.selection?.focus.scalarOffset == 0 && char().fontSize == 10, "\(String(describing: char().fontSize))")
+    stage.close()
+}
+
+final class MenuProbe: NSObject {
+    var action: () -> Void = {}
+    @objc func fire() { action() }
+}
+
 /// 원래 있던 문서에서 표를 누르고 도구 막대·블록이 맞게 보이는지.
 func openDocument(_ url: URL) async {
     print("— \(url.lastPathComponent)")
@@ -728,6 +941,7 @@ Task {
     case "panels":
         await picker()
         await panels()
+    case "shape": await shape()
     default: await openDocument(URL(fileURLWithPath: section))
     }
     print(failures == 0 ? "모두 통과" : "실패 \(failures)개")

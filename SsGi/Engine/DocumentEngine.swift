@@ -57,9 +57,10 @@ nonisolated protocol DocumentSession: AnyObject {
     func pasteFragment(_ id: UInt64, revision: UInt64) throws -> EditOutcome
 
     /// 선택한 글자의 모양을 바꾼다 (실행 취소 한 단위). `block` 을 주면 그 셀들의 글자 전체에 적용한다.
-    func applyCharFormat(_ change: CharFormatChange, block: CellBlock?, revision: UInt64) throws -> EditOutcome
+    /// 커서만 있으면 다음에 칠 글자의 모양을 미리 바꿔 둔다.
+    func applyCharFormat(_ change: CharFormat, block: CellBlock?, revision: UInt64) throws -> EditOutcome
     /// 선택 영역이 걸친 문단들의 모양을 바꾼다 (실행 취소 한 단위). `block` 을 주면 그 셀들의 문단 전체에 적용한다.
-    func applyParaFormat(_ change: ParaFormatChange, block: CellBlock?, revision: UInt64) throws -> EditOutcome
+    func applyParaFormat(_ change: ParaFormat, block: CellBlock?, revision: UInt64) throws -> EditOutcome
 
     /// 방금 한 편집을 그 앞 편집과 실행 취소 한 단위로 묶는다 (이어서 친 글자를 낱말 단위로 되돌리기 위해).
     func mergeLastEdits(revision: UInt64) throws -> EditOutcome
@@ -72,8 +73,8 @@ nonisolated protocol DocumentSession: AnyObject {
     func tableGeometry(at position: TextPosition, page: Int) throws -> [CellRect]
     /// 셀 블록의 글. 병합 셀이 덮은 자리는 nil.
     func cellTexts(at position: TextPosition, block: CellBlock) throws -> [[CellText?]]
-    /// 위치의 글자·문단 모양.
-    func formatState(at position: TextPosition) throws -> FormatState
+    /// 선택 영역이나 셀 블록의 공통 모양. 커서만 있으면 거기서 칠 글자의 모양이다.
+    func formatState(block: CellBlock?, revision: UInt64) throws -> FormatState
     /// 커서 둘레의 글 (입력기용). 선택이 여러 문단에 걸치면 커서만 알려 준다.
     func inputText(revision: UInt64) throws -> InputText
 
@@ -103,11 +104,11 @@ nonisolated extension DocumentSession {
         try setSelection(selection, atLineEnd: false, revision: revision)
     }
 
-    func applyCharFormat(_ change: CharFormatChange, revision: UInt64) throws -> EditOutcome {
+    func applyCharFormat(_ change: CharFormat, revision: UInt64) throws -> EditOutcome {
         try applyCharFormat(change, block: nil, revision: revision)
     }
 
-    func applyParaFormat(_ change: ParaFormatChange, revision: UInt64) throws -> EditOutcome {
+    func applyParaFormat(_ change: ParaFormat, revision: UInt64) throws -> EditOutcome {
         try applyParaFormat(change, block: nil, revision: revision)
     }
 }

@@ -29,42 +29,54 @@ struct FormatBar: View {
             .toggleStyle(.button)
             .help("서식 붓: 지금 모양을 복사해서 다음에 드래그한 글자에 입혀요 (모양 복사 ⌥⌘C · 붙이기 ⌥⌘V)")
 
-            FontNameMenu(editor: editor, current: state.fontName, width: isCompact ? 84 : 128)
-            FontSizeField(editor: editor, current: state.fontSize)
+            FontNameMenu(current: state.char.fontName ?? (editor.formatState == nil ? "글꼴" : nil), width: isCompact ? 84 : 128) {
+                editor.format(CharFormat(fontName: $0))
+            }
+            FontSizeField(editor: editor, current: state.char.fontSize?.points)
 
             Divider().frame(height: 18)
 
             ControlGroup {
-                formatToggle("진하게 (⌘B)", symbol: "bold", isOn: state.bold, action: editor.toggleBold)
-                formatToggle("기울임 (⌘I)", symbol: "italic", isOn: state.italic, action: editor.toggleItalic)
-                formatToggle("밑줄 (⌘U)", symbol: "underline", isOn: state.underline,
-                             action: editor.toggleUnderline)
-                formatToggle("취소선 (⇧⌘X)", symbol: "strikethrough", isOn: state.strikethrough,
-                             action: editor.toggleStrikethrough)
+                formatToggle("진하게 (⌘B)", symbol: "bold", \.bold)
+                formatToggle("기울임 (⌘I)", symbol: "italic", \.italic)
+                formatToggle("밑줄 (⌘U)", symbol: "underline", \.underline)
+                formatToggle("취소선 (⇧⌘X)", symbol: "strikethrough", \.strikethrough)
             }
             .fixedSize()
 
-            TextColorPicker(editor: editor, hex: state.textColor)
+            TextColorPicker(editor: editor, hex: state.char.textColor)
             HighlightMenu(editor: editor)
 
             Divider().frame(height: 18)
 
             if isCompact {
-                AlignmentMenu(editor: editor, current: state.alignment)
+                AlignmentMenu(editor: editor, current: state.para.alignment)
             } else {
                 ControlGroup {
                     ForEach(ParagraphAlignment.allCases) { alignment in
                         formatToggle(alignment.label, symbol: alignment.symbol,
-                                     isOn: state.alignment == alignment) {
-                            editor.setAlignment(alignment)
+                                     isOn: state.para.alignment == alignment) {
+                            editor.format(ParaFormat(alignment: alignment))
                         }
                     }
                 }
                 .fixedSize()
             }
 
-            LineSpacingMenu(editor: editor, current: state.lineSpacingPercent)
+            LineSpacingMenu(editor: editor, current: state.para.lineSpacingPercent)
+
+            Spacer(minLength: 0)
+            Toggle(isOn: Bindable(editor).isShapePanelVisible) {
+                Label("모양 판", systemImage: "slider.horizontal.3")
+                    .labelStyle(.iconOnly)
+            }
+            .toggleStyle(.button)
+            .help("자간, 장평, 들여쓰기처럼 더 자세한 모양을 정해요 (글자 모양 ⌥L · 문단 모양 ⌥T)")
         }
+    }
+
+    private func formatToggle(_ title: String, symbol: String, _ path: WritableKeyPath<CharFormat, Bool?>) -> some View {
+        formatToggle(title, symbol: symbol, isOn: state.char[keyPath: path] ?? false) { editor.toggle(path) }
     }
 
     private func formatToggle(
@@ -81,25 +93,32 @@ struct FormatBar: View {
 
 // MARK: - 글꼴
 
-private struct FontNameMenu: View {
-    let editor: DocumentEditor
+/// 이 맥의 글꼴을 고르는 메뉴.
+struct FontNameMenu: View {
     let current: String?
     let width: CGFloat
+    /// 영문 글꼴을 고를 때, 되돌아갈 한글 글꼴.
+    var likeKorean: String?
+    let change: (String) -> Void
 
     var body: some View {
         Menu {
+            if let likeKorean {
+                Button("한글 글꼴과 같게") { change(likeKorean) }
+                Divider()
+            }
             Section("한글 글꼴") {
                 ForEach(InstalledFonts.korean, id: \.self) { name in
-                    Button(name) { editor.setFontName(name) }
+                    Button(name) { change(name) }
                 }
             }
             Section("그 밖의 글꼴") {
                 ForEach(InstalledFonts.others, id: \.self) { name in
-                    Button(name) { editor.setFontName(name) }
+                    Button(name) { change(name) }
                 }
             }
         } label: {
-            Text(current ?? "글꼴")
+            Text(current ?? "여러 글꼴")
                 .lineLimit(1)
                 .frame(width: width, alignment: .leading)
         }
@@ -158,6 +177,7 @@ private struct FontSizeField: View {
             return
         }
         editor.setFontSize(size)
+        editor.canvas?.focusDocument()
     }
 
     nonisolated private static func format(_ size: Double) -> String {
@@ -174,7 +194,7 @@ private struct TextColorPicker: View {
     var body: some View {
         ColorPicker(selection: Binding(
             get: { Color(hex: hex) ?? .black },
-            set: { editor.setTextColor($0.hexString) }
+            set: { editor.format(CharFormat(textColor: $0.hexString)) }
         ), supportsOpacity: false) {
             Label("글자 색", systemImage: "character")
         }
@@ -183,8 +203,10 @@ private struct TextColorPicker: View {
     }
 }
 
-private struct HighlightMenu: View {
+struct HighlightMenu: View {
     let editor: DocumentEditor
+    /// 지금 색을 함께 보일 때.
+    var current: String?
 
     private static let colors: [(String, String)] = [
         ("노랑", "#FFFF00"), ("연두", "#00FF00"), ("하늘", "#00FFFF"),
@@ -195,7 +217,7 @@ private struct HighlightMenu: View {
         Menu {
             ForEach(Self.colors, id: \.1) { name, hex in
                 Button {
-                    editor.setHighlight(hex)
+                    editor.format(CharFormat(shadeColor: hex))
                 } label: {
                     Label {
                         Text(name)
@@ -206,10 +228,19 @@ private struct HighlightMenu: View {
                 }
             }
             Divider()
-            Button("형광펜 지우기") { editor.setHighlight(nil) }
+            Button("형광펜 지우기") { editor.format(CharFormat(shadeColor: "none")) }
         } label: {
-            Label("형광펜", systemImage: "highlighter")
-                .labelStyle(.iconOnly)
+            if let current {
+                Label {
+                    Text(current == "none" ? "없음" : Self.colors.first { $0.1 == current.uppercased() }?.0 ?? "다른 색")
+                } icon: {
+                    Image(systemName: current == "none" ? "circle.slash" : "circle.fill")
+                        .foregroundStyle(Color(hex: current) ?? .secondary)
+                }
+            } else {
+                Label("형광펜", systemImage: "highlighter")
+                    .labelStyle(.iconOnly)
+            }
         }
         .fixedSize()
         .help("형광펜")
@@ -226,7 +257,7 @@ private struct AlignmentMenu: View {
     var body: some View {
         Menu {
             ForEach(ParagraphAlignment.allCases) { alignment in
-                Button { editor.setAlignment(alignment) } label: { Label(alignment.label, systemImage: alignment.symbol) }
+                Button { editor.format(ParaFormat(alignment: alignment)) } label: { Label(alignment.label, systemImage: alignment.symbol) }
             }
         } label: {
             Label(current?.label ?? "문단 정렬", systemImage: current?.symbol ?? ParagraphAlignment.justify.symbol)
@@ -246,7 +277,7 @@ private struct LineSpacingMenu: View {
     var body: some View {
         Menu {
             ForEach(Self.presets, id: \.self) { percent in
-                Button("\(percent)%") { editor.setLineSpacing(percent: percent) }
+                Button("\(percent)%") { editor.format(.lineSpacing(.percent, Double(percent))) }
             }
         } label: {
             Label(current.map { "\($0)%" } ?? "줄 간격", systemImage: "arrow.up.and.down.text.horizontal")

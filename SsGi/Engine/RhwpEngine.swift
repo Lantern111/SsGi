@@ -196,12 +196,12 @@ nonisolated final class RhwpSession: DocumentSession {
 
     // MARK: - 서식 (SsGi 패치: coreCommand / coreQuery)
 
-    func applyCharFormat(_ change: CharFormatChange, block: CellBlock?, revision: UInt64) throws -> EditOutcome {
-        try coreCommand(["command": "applyCharFormat", "props": change.rhwpProps], block: block, revision: revision)
+    func applyCharFormat(_ change: CharFormat, block: CellBlock?, revision: UInt64) throws -> EditOutcome {
+        try coreCommand(["command": "applyCharFormat", "props": try JSON.object(change)], block: block, revision: revision)
     }
 
-    func applyParaFormat(_ change: ParaFormatChange, block: CellBlock?, revision: UInt64) throws -> EditOutcome {
-        try coreCommand(["command": "applyParaFormat", "props": change.rhwpProps], block: block, revision: revision)
+    func applyParaFormat(_ change: ParaFormat, block: CellBlock?, revision: UInt64) throws -> EditOutcome {
+        try coreCommand(["command": "applyParaFormat", "props": try JSON.object(change)], block: block, revision: revision)
     }
 
     private func coreCommand(_ command: [String: Any], block: CellBlock?, revision: UInt64) throws -> EditOutcome {
@@ -243,15 +243,11 @@ nonisolated final class RhwpSession: DocumentSession {
         ]).decode(Response.self).result
     }
 
-    func formatState(at position: TextPosition) throws -> FormatState {
-        let positionJSON = try JSON.object(position)
-        let char = try request([
-            "op": "coreQuery", "query": ["query": "charProperties", "position": positionJSON],
-        ]).object["result"] as? [String: Any]
-        let para = try request([
-            "op": "coreQuery", "query": ["query": "paraProperties", "position": positionJSON],
-        ]).object["result"] as? [String: Any]
-        return FormatState(rhwpChar: char ?? [:], para: para ?? [:])
+    func formatState(block: CellBlock?, revision: UInt64) throws -> FormatState {
+        struct Response: Decodable { var result: FormatState }
+        var body: [String: Any] = ["op": "formatSummary", "expectedRevision": revision]
+        if let block { body["block"] = try JSON.object(block) }
+        return try request(body).decode(Response.self).result
     }
 
     func inputText(revision: UInt64) throws -> InputText {
@@ -423,7 +419,6 @@ nonisolated enum RhwpError: LocalizedError {
             ("only table-cell paths", "글상자·머리말 안은 아직 고칠 수 없어요"),
             ("number inside a field", "누름틀 안의 자동 번호는 아직 지울 수 없어요"),
             ("one table cell", "표 안과 밖에 걸쳐서는 고를 수 없어요"),
-            ("nested table cells", "표 안의 표에서는 아직 모양을 바꿀 수 없어요"),
             ("inside nested tables", "표 안의 표에서는 아직 줄·칸을 바꿀 수 없어요"),
             ("table inside a table cell", "셀 안에는 아직 표를 넣을 수 없어요"),
             ("not inside a table", "먼저 표 안을 누르세요"),
@@ -499,64 +494,6 @@ private nonisolated enum RhwpFFI {
 
     static func releaseBuffer(_ buffer: UInt64) {
         _ = try? call { rhwp_session_buffer_release(buffer) }
-    }
-}
-
-// MARK: - 서식 값 ↔ rhwp JSON
-// 글자 크기는 1/100 pt (10pt = 1000), 색은 "#rrggbb", 줄 간격은 % 이다.
-
-private nonisolated extension CharFormatChange {
-    var rhwpProps: [String: Any] {
-        var props: [String: Any] = [:]
-        if let bold { props["bold"] = bold }
-        if let italic { props["italic"] = italic }
-        if let underline {
-            props["underline"] = underline
-            props["underlineType"] = underline ? "Bottom" : "None"
-        }
-        if let strikethrough { props["strikethrough"] = strikethrough }
-        if let isSuperscript { props["superscript"] = isSuperscript }
-        if let isSubscript { props["subscript"] = isSubscript }
-        if let fontName { props["fontName"] = fontName }
-        if let fontSize { props["fontSize"] = Int((fontSize * 100).rounded()) }
-        if let textColor { props["textColor"] = textColor.lowercased() }
-        // 형광펜 없음 = 흰 음영 (rhwp 기본값)
-        if let shadeColor { props["shadeColor"] = shadeColor == "none" ? "#ffffff" : shadeColor.lowercased() }
-        return props
-    }
-}
-
-private nonisolated extension ParaFormatChange {
-    var rhwpProps: [String: Any] {
-        var props: [String: Any] = [:]
-        if let alignment { props["alignment"] = alignment.rawValue }
-        if let lineSpacingPercent {
-            props["lineSpacing"] = lineSpacingPercent
-            props["lineSpacingType"] = "Percent"
-        }
-        return props
-    }
-}
-
-private nonisolated extension FormatState {
-    init(rhwpChar char: [String: Any], para: [String: Any]) {
-        self.init()
-        bold = char["bold"] as? Bool ?? false
-        italic = char["italic"] as? Bool ?? false
-        underline = char["underline"] as? Bool ?? false
-        strikethrough = char["strikethrough"] as? Bool ?? false
-        isSuperscript = char["superscript"] as? Bool ?? false
-        isSubscript = char["subscript"] as? Bool ?? false
-        fontName = char["fontFamily"] as? String
-        fontSize = (char["fontSize"] as? NSNumber).map { $0.doubleValue / 100 }
-        textColor = char["textColor"] as? String
-        if let shade = (char["shadeColor"] as? String)?.lowercased(), shade != "#ffffff" {
-            shadeColor = shade
-        }
-        alignment = (para["alignment"] as? String).flatMap(ParagraphAlignment.init(rawValue:))
-        if (para["lineSpacingType"] as? String) == "Percent" {
-            lineSpacingPercent = (para["lineSpacing"] as? NSNumber).map { Int($0.doubleValue.rounded()) }
-        }
     }
 }
 

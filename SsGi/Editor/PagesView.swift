@@ -636,7 +636,7 @@ final class PagesView: NSView, NSTextInputClient {
     private var keyEvent: NSEvent?
 
     override func keyDown(with event: NSEvent) {
-        if performFunctionKey(event) { return }
+        if performFunctionKey(event) || performOptionShortcut(event) { return }
         keyEvent = event
         defer { keyEvent = nil }
         if inputContext?.handleEvent(event) != true {
@@ -657,6 +657,19 @@ final class PagesView: NSView, NSTextInputClient {
         default: return false
         }
         return true
+    }
+
+    /// 한글 입력 상태에서는 ⌥L 의 글자가 "ㅣ" 로 와서 메뉴 단축키와 맞지 않는다. 자판의 영문 글자로 바꿔 다시 찾는다.
+    private func performOptionShortcut(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.option, .command, .control]) == .option,
+              let letter = event.characters?.lowercased(), letter.count == 1, letter.allSatisfy({ $0.isASCII && $0.isLetter }),
+              let shortcut = NSEvent.keyEvent(
+                  with: .keyDown, location: event.locationInWindow, modifierFlags: event.modifierFlags,
+                  timestamp: event.timestamp, windowNumber: event.windowNumber, context: nil,
+                  characters: letter, charactersIgnoringModifiers: letter, isARepeat: event.isARepeat, keyCode: event.keyCode
+              )
+        else { return false }
+        return NSApp.mainMenu?.performKeyEquivalent(with: shortcut) ?? false
     }
 
     override func doCommand(by selector: Selector) {

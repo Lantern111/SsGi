@@ -73,14 +73,39 @@
 - [x] 표 첫 줄·마지막 줄에서 ↑↓ 로 표 밖으로 나가기, → 로 다음 구역으로 넘어가기
 - [x] 입력기에 커서 둘레의 글 알려 주기 (한자 변환, 길게 눌러 악센트 고르기)
 - 문서 26개에 무작위 편집을 돌려(`editprobe`) 글·저장본·되돌리기를 견줬고 모두 맞았다. 한자 변환과 실제 한글 입력기는 직접 못 해 봤다.
-- 남은 것 (`moveprobe`): 좁은 칸에서 엔진이 줄을 다시 나눈 셀은 End 가 다른 줄로 감, 수식 오른쪽 끝을 누르면 가끔 수식 앞으로 감,
-  큰 표(셀 691개)의 글자 모양 바꾸기 3초.
+- 그때 남긴 것(좁은 칸의 End·↓, 수식 오른쪽 끝 누르기, 큰 표의 글자 모양 3초)은 아래 모양 판 작업에서 고쳤다.
+
+## 글자 모양·문단 모양 판 (브랜치 `feature/shape-panel`)
+
+- [x] 창 오른쪽 모양 판(`ShapePanel`): ⌥L 글자 모양, ⌥T 문단 모양. 바꾸는 대로 문서에 보이고 같은 쪽을 다시 부르면 닫힘
+- [x] 서식 값 `CharFormat`·`ParaFormat`: 채운 항목만 바꾸고, 읽을 때는 고른 곳에 공통인 항목만 채움(섞이면 nil).
+  엔진의 JSON 과 이름·단위가 같아서 그대로 주고받는다
+- [x] 커서에서 정하고 이어 쓰기 (`NativeEditor.typing`). 한글 조합, 조합 중 자동 저장, 문단 모양 바꾸기가 끼어도 남고 커서를 옮기면 잊음
+- [x] 막대를 끌거나 화살표를 거듭 누른 것은 실행 취소 한 번 (`EditingSession.FormatRun`)
+- [x] 글자 크게·작게(⌥⇧E·R), 자간(⌥⇧W·N), 장평(⌥⇧K·J), 줄 간격(⌥⇧Z·A)
+- [x] 한글 입력 상태에서는 ⌥L 의 글자가 "ㅣ" 로 와서 메뉴와 안 맞음 → 영문 글자로 바꿔 메뉴에서 다시 찾음 (`PagesView.performOptionShortcut`)
+
+엔진 쪽은 `src/native_host/format_command.rs` 에 모았다. 고른 곳의 모양을 모두 바꾼 뒤 한 번만 다시 해석해서, 셀 691개 표의
+글자 모양이 3초 → 0.15초. 표 안의 표도 된다. 같이 고친 것:
+- 글꼴을 바꾸면 영문·한자가 엉뚱한 글꼴이 될 수 있던 것 → 언어마다 따로인 글꼴 목록에서 찾음
+- 글꼴·진하게를 바꿔도 줄이 다시 나뉘지 않던 것
+- 영문 줄 나눔 "글자"가 듣지 않던 것 → 한컴 뷰어 12.31 처럼 낱말 가운데서 나눔. HWPX 의 `breakLatinWord` 도 읽음
+- 표 셀: 글자를 칠 때와 모양을 바꿀 때 줄이 다르게 나뉘던 것, HWPX 로 저장했다 열면 셀의 안 여백이 사라지거나
+  여러 줄을 골라도 한 줄만 칠해지던 것 (`reflow_omitted_cell_lines`)
+- 미주가 있는 문서의 마지막 줄에서 ↓ 를 누르면 오류가 나던 것
+
+한컴 뷰어에서 확인한 것(엔진이 아직 못 그려서 판에 "한글에서 보이는 설정"으로 묶음): 외톨이줄 보호(위아래 2줄씩), 다음 문단과 함께,
+문단 보호, 한 줄로 입력(자간을 줄임), 한글과 영어·숫자 사이 0.25em, 줄 안의 세로 정렬, 커닝. 글꼴에 어울리는 줄 높이는 뷰어에서 안 봤다.
+
+확인: `formatprobe` (항목 97가지를 바꾸고 HWP·HWPX 로 저장했다 다시 열기, 줄 다시 나누기, 문서 26개에 무작위 서식),
+`ui-probe shape` (실제 마우스·키로 화살표·칸·막대·단축키). 편집하지 않은 문서 133쪽은 바꾸기 전 엔진과 그림이 완전히 같다.
 
 ## 다음 후보
 
-1. 글자 모양·문단 모양 창 (자간·장평, 들여쓰기·문단 간격, 밑줄 종류 등), 커서 위치 서식
-2. 표/셀 속성 (안 여백, 제목 줄 반복, 글자처럼 취급), 셀 안의 표
-3. 글상자·머리말·각주 안의 글 편집, 그림 붙이기
+1. 엔진이 못 그리는 문단 설정: 외톨이줄 보호·다음 문단과 함께·문단 보호(쪽 나누기), 한 줄로 입력, 간격 자동 조절, 세로 정렬
+2. 글머리표·문단 번호, 스타일
+3. 표/셀 속성 (안 여백, 제목 줄 반복, 글자처럼 취급), 셀 안의 표
+4. 글상자·머리말·각주 안의 글 편집, 그림 붙이기
 
 ## 개발 메모
 
@@ -97,12 +122,14 @@
 - 편집이 되는 범위: 본문 문단과 표 칸 안 문단. 글상자·머리말·각주 안은 아직 커서를 둘 수 없다.
 - 지금 `ThirdParty/RhwpNative` 는 시험용(release-test) 엔진이다. 배포하기 전에 `./scripts/build-rhwp.sh` 로 다시 만든다.
 - rhwp 패치는 `patches/rhwp/0001-native-core-command.patch` 하나에 누적한다(엔진 명령 통로 + 찾기/바꾸기 + 표 칸 편집 + 조판 부호).
-  새 파일(`core_command.rs`, `table_command.rs`, `slots.rs`)은 `git add -N` 한 뒤에 뽑는다:
-  `git -C ThirdParty/rhwp add -N src/native_host/{core_command,table_command,slots}.rs && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch && git -C ThirdParty/rhwp reset -q src/native_host/{core_command,table_command,slots}.rs`
+  새 파일(`core_command.rs`, `table_command.rs`, `slots.rs`, `format_command.rs`)은 `git add -N` 한 뒤에 뽑는다:
+  `git -C ThirdParty/rhwp add -N src/native_host/{core_command,table_command,slots,format_command}.rs && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch && git -C ThirdParty/rhwp reset -q src/native_host/{core_command,table_command,slots,format_command}.rs`
+- 엔진의 줄 정보를 직접 찍어 보려면 `ThirdParty/rhwp/bindings/Native/examples/<이름>.rs` 에 작은 프로그램을 두고
+  `cargo run --profile release-test … --example <이름>` (라이브러리가 이미 빌드되어 있으면 몇 초). 패치에는 넣지 않는다.
 - 엔진 시험 프로그램: `tools/engine-probes/run.sh cellprobe <문서> [찾을 글자]` (표 셀 안 편집), `clipprobe`(서식 유지 붙이기), `layoutprobe <문서> [갈래,…]`(조판 부호),
   `tableprobe`(새 문서에서 표 기능 전부) · `tableprobe <문서> - 1 <n>`(문서의 n 번째 표에 명령마다 실행하고 되돌리기), `undoprobe [단계] [시드]`(무작위로 섞은 실행 취소).
   큰 문서는 표마다 나눠 동시에 돌린다. 다른 라이브러리로 시험할 때는 `RHWP_NATIVE=<폴더>`.
-- 화면 시험 프로그램: `tools/ui-probe/run.sh <그림 폴더> [edit|keys|clipboard|saving|panels|문서…]`. 문서 창을 화면 밖에 띄워 실제 마우스·키 이벤트를 보내고
+- 화면 시험 프로그램: `tools/ui-probe/run.sh <그림 폴더> [edit|keys|clipboard|saving|panels|shape|문서…]`. 문서 창을 화면 밖에 띄워 실제 마우스·키 이벤트를 보내고
   그림을 남긴다. 화면이 잠겨 있어도 되고 사용자의 클립보드·설정을 건드리지 않는다. `UIPROBE_DARK=1` 이면 어두운 모드.
   시험 문서는 `exam_kor.hwp`(표 칸 84개), `SO-SUEOP.hwpx` — rhwp v0.9.0 samples 에서 받는다.
 - 앱을 백그라운드로 자동 조작할 때: 문서 창이 여러 개면 메뉴 명령이 다른 창으로 간다. 시험 문서 창 하나만 남기고 한다.

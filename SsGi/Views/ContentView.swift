@@ -16,7 +16,8 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(minWidth: 640, minHeight: 500)
+        // 모양 판을 열면 그만큼 창도 넓어져야 문서와 도구 모음이 잘리지 않는다.
+        .frame(minWidth: 640 + (document.editor?.isShapePanelVisible == true ? ShapePanel.width.upperBound : 0), minHeight: 500)
         .task {
             AppState.shared.openWindow = openWindow
             document.openEditorIfNeeded(
@@ -60,6 +61,10 @@ private struct EditorScreen: View {
                 StatusBar(editor: editor)
             }
             .animation(.easeInOut(duration: 0.15), value: editor.isFindBarVisible)
+            .inspector(isPresented: Bindable(editor).isShapePanelVisible) {
+                ShapePanel(editor: editor)
+                    .inspectorColumnWidth(min: ShapePanel.width.lowerBound, ideal: 280, max: ShapePanel.width.upperBound)
+            }
             .sheet(isPresented: Bindable(editor).isLayoutCodesPresented) {
                 LayoutCodesSheet(editor: editor)
             }

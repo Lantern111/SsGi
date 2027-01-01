@@ -101,29 +101,56 @@ private struct FormatMenuItems: View {
 
     var body: some View {
         Group {
-            Button("진하게") { editor?.toggleBold() }
+            // 한글과 같은 단축키.
+            Button("글자 모양…") { editor?.showShapePanel(.char) }
+                .keyboardShortcut("l", modifiers: .option)
+            Button("문단 모양…") { editor?.showShapePanel(.para) }
+                .keyboardShortcut("t", modifiers: .option)
+            Menu("조금씩 바꾸기") {
+                Button("글자 크게") { editor?.format(CharFormat(fontSizeDelta: 1)) }
+                    .keyboardShortcut("e", modifiers: [.option, .shift])
+                Button("글자 작게") { editor?.format(CharFormat(fontSizeDelta: -1)) }
+                    .keyboardShortcut("r", modifiers: [.option, .shift])
+                Divider()
+                Button("자간 넓게") { editor?.format(CharFormat(spacingDelta: 1)) }
+                    .keyboardShortcut("w", modifiers: [.option, .shift])
+                Button("자간 좁게") { editor?.format(CharFormat(spacingDelta: -1)) }
+                    .keyboardShortcut("n", modifiers: [.option, .shift])
+                Divider()
+                Button("장평 넓게") { editor?.format(CharFormat(ratioDelta: 1)) }
+                    .keyboardShortcut("k", modifiers: [.option, .shift])
+                Button("장평 좁게") { editor?.format(CharFormat(ratioDelta: -1)) }
+                    .keyboardShortcut("j", modifiers: [.option, .shift])
+                Divider()
+                Button("줄 간격 넓게") { editor?.format(ParaFormat(lineSpacingDelta: 10)) }
+                    .keyboardShortcut("z", modifiers: [.option, .shift])
+                Button("줄 간격 좁게") { editor?.format(ParaFormat(lineSpacingDelta: -10)) }
+                    .keyboardShortcut("a", modifiers: [.option, .shift])
+            }
+            Divider()
+            Button("진하게") { editor?.toggle(\.bold) }
                 .keyboardShortcut("b")
-            Button("기울임") { editor?.toggleItalic() }
+            Button("기울임") { editor?.toggle(\.italic) }
                 .keyboardShortcut("i")
-            Button("밑줄") { editor?.toggleUnderline() }
+            Button("밑줄") { editor?.toggle(\.underline) }
                 .keyboardShortcut("u")
-            Button("취소선") { editor?.toggleStrikethrough() }
+            Button("취소선") { editor?.toggle(\.strikethrough) }
                 .keyboardShortcut("x", modifiers: [.command, .shift])
             Divider()
-            Button("위 첨자") { editor?.toggleSuperscript() }
+            Button("위 첨자") { editor?.toggle(\.superscript) }
                 .keyboardShortcut("=", modifiers: [.command, .control])
-            Button("아래 첨자") { editor?.toggleSubscript() }
+            Button("아래 첨자") { editor?.toggle(\.subscript) }
                 .keyboardShortcut("-", modifiers: [.command, .control])
             Divider()
-            Button("왼쪽 정렬") { editor?.setAlignment(.left) }
+            Button("왼쪽 정렬") { editor?.format(ParaFormat(alignment: .left)) }
                 .keyboardShortcut("{")
-            Button("가운데 정렬") { editor?.setAlignment(.center) }
+            Button("가운데 정렬") { editor?.format(ParaFormat(alignment: .center)) }
                 .keyboardShortcut("|")
-            Button("오른쪽 정렬") { editor?.setAlignment(.right) }
+            Button("오른쪽 정렬") { editor?.format(ParaFormat(alignment: .right)) }
                 .keyboardShortcut("}")
-            Button("양쪽 정렬") { editor?.setAlignment(.justify) }
-            Button("배분 정렬") { editor?.setAlignment(.distribute) }
-            Button("나눔 정렬") { editor?.setAlignment(.split) }
+            Button("양쪽 정렬") { editor?.format(ParaFormat(alignment: .justify)) }
+            Button("배분 정렬") { editor?.format(ParaFormat(alignment: .distribute)) }
+            Button("나눔 정렬") { editor?.format(ParaFormat(alignment: .split)) }
         }
         .disabled(editor?.isReady != true)
     }

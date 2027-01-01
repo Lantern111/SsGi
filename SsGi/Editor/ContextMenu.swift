@@ -21,17 +21,17 @@ struct ContextMenuBuilder {
         addTableItems(to: menu)
 
         let state = editor.formatState ?? FormatState()
-        menu.addItem(toggle("진하게", key: "b", isOn: state.bold, enabled: hasSelection) { editor.toggleBold() })
-        menu.addItem(toggle("기울임", key: "i", isOn: state.italic, enabled: hasSelection) { editor.toggleItalic() })
-        menu.addItem(toggle("밑줄", key: "u", isOn: state.underline, enabled: hasSelection) {
-            editor.toggleUnderline()
-        })
+        for (title, key, path) in [("진하게", "b", \CharFormat.bold), ("기울임", "i", \.italic), ("밑줄", "u", \.underline)] {
+            menu.addItem(toggle(title, key: key, isOn: state.char[keyPath: path] ?? false) { editor.toggle(path) })
+        }
+        menu.addItem(action("글자 모양…", key: "l", modifiers: .option) { editor.showShapePanel(.char) })
+        menu.addItem(action("문단 모양…", key: "t", modifiers: .option) { editor.showShapePanel(.para) })
 
         let alignment = NSMenuItem(title: "문단 정렬", action: nil, keyEquivalent: "")
         let alignmentMenu = NSMenu()
         for option in ParagraphAlignment.allCases {
-            alignmentMenu.addItem(toggle(option.label, isOn: state.alignment == option) {
-                editor.setAlignment(option)
+            alignmentMenu.addItem(toggle(option.label, isOn: state.para.alignment == option) {
+                editor.format(ParaFormat(alignment: option))
             })
         }
         alignment.submenu = alignmentMenu
@@ -40,8 +40,8 @@ struct ContextMenuBuilder {
         let spacing = NSMenuItem(title: "줄 간격", action: nil, keyEquivalent: "")
         let spacingMenu = NSMenu()
         for percent in [100, 130, 160, 180, 200, 300] {
-            spacingMenu.addItem(toggle("\(percent)%", isOn: state.lineSpacingPercent == percent) {
-                editor.setLineSpacing(percent: percent)
+            spacingMenu.addItem(toggle("\(percent)%", isOn: state.para.lineSpacingPercent == percent) {
+                editor.format(.lineSpacing(.percent, Double(percent)))
             })
         }
         spacing.submenu = spacingMenu
