@@ -131,7 +131,7 @@ func depth() throws {
     try desk.undo()
     _ = try desk.session.perform(.undo)
     let end = try desk.session.perform(.undo)
-    check("더 없으면 알려 줌", end.notice == "더 되돌릴 수 없어요", end.notice ?? "안내 없음")
+    check("더 없으면 알려 줌", end.notice?.text == "더 되돌릴 수 없어요", end.notice?.text ?? "안내 없음")
     desk.session.close()
 }
 

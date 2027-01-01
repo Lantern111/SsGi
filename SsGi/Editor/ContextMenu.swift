@@ -36,6 +36,7 @@ struct ContextMenuBuilder {
         }
         alignment.submenu = alignmentMenu
         menu.addItem(alignment)
+        menu.addItem(listItem(state.list))
 
         let spacing = NSMenuItem(title: "줄 간격", action: nil, keyEquivalent: "")
         let spacingMenu = NSMenu()
@@ -54,6 +55,33 @@ struct ContextMenuBuilder {
         menu.addItem(.separator())
         menu.addItem(action("찾기…", key: "f") { editor.showFind() })
         return menu
+    }
+
+    /// 목록 메뉴. 번호 문단에서는 시작 번호를 바꾸는 명령이 먼저 나온다.
+    private func listItem(_ list: ListState) -> NSMenuItem {
+        let parent = NSMenuItem(title: "목록", action: nil, keyEquivalent: "")
+        let menu = NSMenu()
+        if list.kind == .number {
+            if let continued = list.continued {
+                menu.addItem(action("앞 목록에 이어서 \(continued)") { editor.list(.continuePrevious) })
+            } else if list.number != 1 {
+                menu.addItem(action("1번부터 다시 시작") { editor.list(.restart(1)) })
+            }
+        }
+        if let checked = list.checked {
+            menu.addItem(toggle("다 했어요", isOn: checked) { editor.list(.check(!checked)) })
+        }
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
+        menu.addItem(toggle("글머리표", key: "L", isOn: list.kind == .bullet && list.checked == nil) { editor.toggleBullets() })
+        menu.addItem(toggle("번호 매기기", key: "N", isOn: list.isNumbered) { editor.toggleNumbers() })
+        menu.addItem(toggle("할 일", isOn: list.checked != nil) { editor.toggleToDo() })
+        menu.addItem(.separator())
+        menu.addItem(action("한 수준 내리기", key: "]") { editor.list(.shiftLevel(1)) })
+        menu.addItem(action("한 수준 올리기", key: "[") { editor.list(.shiftLevel(-1)) })
+        menu.addItem(.separator())
+        menu.addItem(action("목록 모양…") { editor.showShapePanel(.list) })
+        parent.submenu = menu
+        return parent
     }
 
     /// 표 안에서 눌렀으면 줄·칸·셀 명령을 함께 보인다.

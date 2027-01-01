@@ -5,13 +5,16 @@ import SwiftUI
 struct FormatBar: View {
     let editor: DocumentEditor
 
+    /// 막대를 놓을 자리. 창이 좁으면 양쪽이 잘리므로 단추를 메뉴로 접고 글꼴 칸을 줄인다.
+    private enum Room { case wide, medium, narrow }
+
     private var state: FormatState { editor.formatState ?? FormatState() }
 
     var body: some View {
-        // 창이 좁으면 양쪽이 잘리므로 정렬을 메뉴 하나로 접고 글꼴 칸을 줄인다.
         ViewThatFits(in: .horizontal) {
-            bar(isCompact: false)
-            bar(isCompact: true)
+            bar(.wide)
+            bar(.medium)
+            bar(.narrow)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .controlSize(.small)
@@ -20,8 +23,8 @@ struct FormatBar: View {
         .background(.bar)
     }
 
-    private func bar(isCompact: Bool) -> some View {
-        HStack(spacing: 8) {
+    private func bar(_ room: Room) -> some View {
+        HStack(spacing: room == .narrow ? 6 : 8) {
             Toggle(isOn: Binding(get: { editor.isPaintingFormat }, set: { _ in editor.toggleFormatPainter() })) {
                 Label("서식 붓", systemImage: "paintbrush.pointed")
                     .labelStyle(.iconOnly)
@@ -29,12 +32,12 @@ struct FormatBar: View {
             .toggleStyle(.button)
             .help("서식 붓: 지금 모양을 복사해서 다음에 드래그한 글자에 입혀요 (모양 복사 ⌥⌘C · 붙이기 ⌥⌘V)")
 
-            FontNameMenu(current: state.char.fontName ?? (editor.formatState == nil ? "글꼴" : nil), width: isCompact ? 84 : 128) {
+            FontNameMenu(current: state.char.fontName ?? (editor.formatState == nil ? "글꼴" : nil), width: room == .wide ? 128 : room == .medium ? 84 : 60) {
                 editor.format(CharFormat(fontName: $0))
             }
             FontSizeField(editor: editor, current: state.char.fontSize?.points)
 
-            Divider().frame(height: 18)
+            if room != .narrow { Divider().frame(height: 18) }
 
             ControlGroup {
                 formatToggle("진하게 (⌘B)", symbol: "bold", \.bold)
@@ -47,9 +50,9 @@ struct FormatBar: View {
             TextColorPicker(editor: editor, hex: state.char.textColor)
             HighlightMenu(editor: editor)
 
-            Divider().frame(height: 18)
+            if room != .narrow { Divider().frame(height: 18) }
 
-            if isCompact {
+            if room != .wide {
                 AlignmentMenu(editor: editor, current: state.para.alignment)
             } else {
                 ControlGroup {
@@ -63,7 +66,12 @@ struct FormatBar: View {
                 .fixedSize()
             }
 
-            LineSpacingMenu(editor: editor, current: state.para.lineSpacingPercent)
+            if room == .narrow {
+                ListMenu(editor: editor)
+            } else {
+                ListButtons(editor: editor)
+            }
+            LineSpacingMenu(editor: editor, current: state.para.lineSpacingPercent, showsValue: room != .narrow)
 
             Spacer(minLength: 0)
             Toggle(isOn: Bindable(editor).isShapePanelVisible) {
@@ -145,18 +153,21 @@ private struct FontSizeField: View {
     let editor: DocumentEditor
     let current: Double?
 
-    @State private var text = ""
     private static let presets: [Double] = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 72]
 
     var body: some View {
         HStack(spacing: 2) {
-            TextField("크기", text: $text)
-                .frame(width: 38)
-                .multilineTextAlignment(.trailing)
-                .onSubmit(submit)
+            CommitField(title: "크기", value: current.map(NumberField.text) ?? "") { typed in
+                guard let size = Double(typed.trimmingCharacters(in: .whitespaces)), size > 0 else { return nil }
+                editor.setFontSize(size)
+                return NumberField.text(size)
+            }
+            .frame(width: 38)
+            .multilineTextAlignment(.trailing)
+            .onSubmit { editor.canvas?.focusDocument() }
             Menu {
                 ForEach(Self.presets, id: \.self) { size in
-                    Button(Self.format(size)) { editor.setFontSize(size) }
+                    Button(NumberField.text(size)) { editor.setFontSize(size) }
                 }
             } label: {
                 Text("pt")
@@ -165,23 +176,6 @@ private struct FontSizeField: View {
             .fixedSize()
         }
         .help("글자 크기")
-        .onAppear { text = current.map(Self.format) ?? "" }
-        .onChange(of: current) { _, newValue in
-            text = newValue.map(Self.format) ?? ""
-        }
-    }
-
-    private func submit() {
-        guard let size = Double(text.trimmingCharacters(in: .whitespaces)), size > 0 else {
-            text = current.map(Self.format) ?? ""
-            return
-        }
-        editor.setFontSize(size)
-        editor.canvas?.focusDocument()
-    }
-
-    nonisolated private static func format(_ size: Double) -> String {
-        size.rounded() == size ? String(Int(size)) : String(format: "%.1f", size)
     }
 }
 
@@ -271,6 +265,7 @@ private struct AlignmentMenu: View {
 private struct LineSpacingMenu: View {
     let editor: DocumentEditor
     let current: Int?
+    let showsValue: Bool
 
     private static let presets = [100, 130, 160, 180, 200, 300]
 
@@ -280,7 +275,13 @@ private struct LineSpacingMenu: View {
                 Button("\(percent)%") { editor.format(.lineSpacing(.percent, Double(percent))) }
             }
         } label: {
-            Label(current.map { "\($0)%" } ?? "줄 간격", systemImage: "arrow.up.and.down.text.horizontal")
+            let value = current.map { "\($0)%" } ?? "줄 간격"
+            if showsValue {
+                Label(value, systemImage: "arrow.up.and.down.text.horizontal")
+            } else {
+                Image(systemName: "arrow.up.and.down.text.horizontal")
+                    .accessibilityLabel(value)
+            }
         }
         .fixedSize()
         .help("줄 간격")

@@ -33,6 +33,32 @@ enum ZoomMode: Equatable {
     case fitPage
 }
 
+/// 목록을 만들 때 쓸 모양. 마지막에 고른 것이 다음 문서에도 이어진다.
+enum ListDefaults {
+    private static let bulletKey = "list.bullet"
+    private static let numbersKey = "list.numbers"
+    private static let automaticKey = "list.automatic"
+
+    static var bullet: String {
+        get { UserDefaults.standard.string(forKey: bulletKey).flatMap { $0.count == 1 ? $0 : nil } ?? BulletChoice.all[0] }
+        set { UserDefaults.standard.set(newValue, forKey: bulletKey) }
+    }
+
+    static var numbers: NumberPreset {
+        get {
+            let name = UserDefaults.standard.string(forKey: numbersKey)
+            return NumberPreset.all.first { $0.name == name } ?? .standard
+        }
+        set { UserDefaults.standard.set(newValue.name, forKey: numbersKey) }
+    }
+
+    /// 문단 첫머리에 "1. " 이나 "- " 를 치면 저절로 목록으로 바꾼다. 처음에는 켜져 있다.
+    static var isAutomatic: Bool {
+        get { UserDefaults.standard.object(forKey: automaticKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: automaticKey) }
+    }
+}
+
 /// 보기 설정은 한 번 정하면 다음에 여는 문서에도 이어진다 (쪽 모양·배율은 창마다 따로).
 enum ViewDefaults {
     private static let marksKey = "view.screenMarks"

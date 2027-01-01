@@ -204,6 +204,10 @@ nonisolated final class RhwpSession: DocumentSession {
         try coreCommand(["command": "applyParaFormat", "props": try JSON.object(change)], block: block, revision: revision)
     }
 
+    func list(_ action: ListAction, block: CellBlock?, revision: UInt64) throws -> EditOutcome {
+        try coreCommand(["command": "list", "action": action.json], block: block, revision: revision)
+    }
+
     private func coreCommand(_ command: [String: Any], block: CellBlock?, revision: UInt64) throws -> EditOutcome {
         var command = command
         if let block { command["block"] = try JSON.object(block) }
@@ -439,6 +443,7 @@ nonisolated enum RhwpError: LocalizedError {
             ("clipboard paragraph limit", "내용이 너무 길어요. 한 번에 10,000줄까지 붙일 수 있어요"),
             ("clipboard payload is too large", "내용이 너무 길어서 한 번에 복사하거나 붙일 수 없어요"),
             ("cross-section", "여러 구역에 걸쳐서는 고칠 수 없어요"),
+            ("그림 배치 영역", "그림을 감싸고 흐르는 글이라 아직 이렇게 고칠 수 없어요"),
         ]
         return notices.first { message.contains($0.0) }?.1
     }

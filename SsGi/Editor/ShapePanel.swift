@@ -4,9 +4,17 @@ import SwiftUI
 enum ShapeTab: String, CaseIterable, Identifiable {
     case char
     case para
+    case list
 
     var id: String { rawValue }
-    var label: String { self == .char ? "글자 모양" : "문단 모양" }
+
+    var label: String {
+        switch self {
+        case .char: "글자 모양"
+        case .para: "문단 모양"
+        case .list: "목록"
+        }
+    }
 }
 
 /// 창 오른쪽의 모양 판. 한컴 한글의 글자 모양·문단 모양 창에 해당하지만, 바꾸는 대로 문서에 바로 보인다.
@@ -32,6 +40,7 @@ struct ShapePanel: View {
                     switch editor.shapeTab {
                     case .char: CharShapeForm(editor: editor, shape: state.char)
                     case .para: ParaShapeForm(editor: editor, shape: state.para)
+                    case .list: ListShapeForm(editor: editor, list: state.list)
                     }
                 }
                 .formStyle(.grouped)

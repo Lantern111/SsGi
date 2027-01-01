@@ -62,6 +62,9 @@ nonisolated protocol DocumentSession: AnyObject {
     /// 선택 영역이 걸친 문단들의 모양을 바꾼다 (실행 취소 한 단위). `block` 을 주면 그 셀들의 문단 전체에 적용한다.
     func applyParaFormat(_ change: ParaFormat, block: CellBlock?, revision: UInt64) throws -> EditOutcome
 
+    /// 글머리표와 문단 번호 (실행 취소 한 단위). 바뀐 것이 없으면 기록도 남지 않는다.
+    func list(_ action: ListAction, block: CellBlock?, revision: UInt64) throws -> EditOutcome
+
     /// 방금 한 편집을 그 앞 편집과 실행 취소 한 단위로 묶는다 (이어서 친 글자를 낱말 단위로 되돌리기 위해).
     func mergeLastEdits(revision: UInt64) throws -> EditOutcome
 

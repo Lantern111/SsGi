@@ -103,10 +103,51 @@
 배포용 엔진(빌드 11분 31초)으로도 엔진·화면 시험을 모두 통과했다. 커서 이동(`moveprobe`)은 문서 26개 모두 문제없다.
 못 해 본 것: 실제 키보드로 누르는 ⌥ 단축키와 실제 한글 입력기(시험은 같은 모양의 이벤트를 만들어 보냈다).
 
+## 글머리표·문단 번호 (브랜치 `feature/lists`)
+
+HWP 의 목록은 문단 모양에 든 세 값(머리 종류, 정의 번호, 수준)이다. 같은 번호 정의를 가리키는 문단은 문서 순서로 이어서 세고,
+"새 번호로 시작"은 시작 번호가 다른 정의를 하나 더 만드는 것이다.
+
+- [x] 명령 `ListAction` (엔진 `List`): 글머리표·번호 붙이기와 떼기, 수준 바꾸기, 새로 시작, 앞 목록에 잇기, 모양 바꾸기, 체크
+- [x] 도구 모음의 단추와 견본(`ListControls`), 모양 판의 "목록" 쪽, 서식 메뉴, 오른쪽 메뉴
+- [x] 자동 목록 `AutoList`: 문단 첫머리의 `1. ` `1) ` `(1) ` `① ` `가. ` `- ` `* ` `-- ` `> ` `[] `. 바로 ⌫ 를 누르면 친 글자로 돌아감
+- [x] 자판: 빈 항목의 Return 은 한 수준 위로, 1수준이면 끝. 첫머리의 ⌫ 은 표시만 떼고 한 번 더 누르면 문단을 잇는다. Tab/⇧Tab 은 수준
+- [x] 사람에 따라 뜻이 갈리는 일은 하나를 먼저 하고, 안내(`EditorNotice`)에 붙은 단추로 바로 뒤집는다:
+  새 목록 ↔ 앞 목록에 이어서, 이 문단만 ↔ 목록 전체
+- [x] 할 일: ☐/☑ 글머리표를 바꿔 끼운다. HWPX 에는 체크 속성이 따로 있지만 HWP 5 문단 모양에서는 뷰어가 체크를 그리는 비트를 못 찾았다
+- [x] 복사: 다른 앱에 붙이면 번호와 글머리표가 글로 따라가고, 웹의 `<ul>`·`<ol>` 은 진짜 목록으로 붙는다
+
+한컴 뷰어 12.31 과 공개 도움말에서 확인해 엔진을 맞춘 규칙:
+- 번호와 글머리표는 문단의 **마지막 글자** 모양을 따른다 (예전에는 첫 글자였다)
+- 새 번호 정의는 앞 정의의 수를 물려받지 않는다. 건너뛴 위 수준은 첫 번호로 친다(1. → 1.1.1. → 1.2.)
+- 개요 번호 정의의 시작 번호가 0 이면 앞 구역의 개요에 이어 센다
+- "번호 너비를 실제 너비에 맞춤"이 꺼져 있으면 글자마다 0.5em(한글·원문자는 1em)을 잡는다. `·` 은 제 너비만큼
+- HWPX 의 체크한 글머리표(`paraPr@checked`)를 읽고 그리고 저장한다. 예전에는 저장하면 사라졌다
+
+같이 고친 것:
+- `❏` `❍` `✔` `·` 처럼 문서의 글꼴에 없는 글자가 빈자리로 나오던 것 → macOS 가 고르는 글꼴로 그림.
+  `☐` 와 `☑` 는 크기가 같도록 한 글꼴에서 그림
+- 글을 고쳐 뒤 문단의 번호가 길어지면(9. → 10.) 그 줄을 다시 짬 (`relay_renumbered`)
+- 모양 판의 칸에 값을 치고 Return 없이 문서를 누르면, 고르고 있던 글이 아니라 새로 누른 자리에 적용되던 것 (`OpenField`)
+- 창이 좁으면 서식 도구 모음이 잘리던 것 → 배치를 세 단계로 (`FormatBar.Room`)
+
+확인: `listprobe` (새 문서에서 기능 전부, 문서 26개에 무작위 목록 명령 → 저장·다시 열기·모두 되돌리기), `ui-probe list`.
+목록 기능을 두루 쓴 문서를 HWP·HWPX 로 저장해 한컴 뷰어로 열면 번호, 기호, 색, 간격, 줄이 나뉘는 자리까지 SsGi 화면과 같다.
+편집하지 않은 문서 26개의 그림은 목록 표시가 든 셋(aift, endnote-01, footnote-01)만 달라졌고, 모두 빠졌던 글머리표가 나오거나
+굵기가 한글과 같아진 것이다. 글자 치는 속도는 그대로다(74쪽 aift.hwpx 에서 한 글자 22ms).
+배포용 엔진(빌드 11분 50초)으로도 엔진·화면 시험을 모두 통과했다.
+못 해 본 것: 실제 한글 입력기로 치는 자동 목록(시험은 같은 이벤트를 만들어 보냈다), rhwp 자체 단위 시험(개발용 크레이트를 더 받아야 한다).
+
+알아 둘 것:
+- `UndoManager` 의 이벤트 묶음은 앱이 이벤트를 하나 처리할 때 닫힌다. 편집은 그 뒤에 비동기로 반영되므로 이어진 두 편집(친 빈칸과
+  자동 목록)이 한 묶음이 된다. 따로 되돌아가야 하면 `splitUndoGroup` 을 쓴다.
+- `ui-probe` 는 코드와 엔진이 그대로면 다시 빌드하지 않는다. 그림을 견주려면 `UIPROBE_DARK=1` 로 어두운 모드도 찍는다.
+- 열린 묶음 안에서 `undo()` 를 부르면 예외가 나고, 그 뒤 Swift 동시성 상태가 깨져 엉뚱한 곳에서 꺼진다.
+
 ## 다음 후보
 
 1. 엔진이 못 그리는 문단 설정: 외톨이줄 보호·다음 문단과 함께·문단 보호(쪽 나누기), 한 줄로 입력, 간격 자동 조절, 세로 정렬
-2. 글머리표·문단 번호, 스타일
+2. 스타일
 3. 표/셀 속성 (안 여백, 제목 줄 반복, 글자처럼 취급), 셀 안의 표
 4. 글상자·머리말·각주 안의 글 편집, 그림 붙이기
 
@@ -123,17 +164,17 @@
 - 따로 받지 않아도 되는 시험 문서: `ThirdParty/rhwp/samples/hwpx/aift.hwpx`(74쪽, 표 많음), `ThirdParty/rhwp/template/111111.hwp`.
 - 시험 문서: `https://raw.githubusercontent.com/edwardkim/rhwp/v0.9.0/samples/` 의 `exam_kor.hwp`(편집 빠름), `form-01.hwp`, `SO-SUEOP.hwpx`(편집 느림).
 - 편집이 되는 범위: 본문 문단과 표 칸 안 문단. 글상자·머리말·각주 안은 아직 커서를 둘 수 없다.
-- 지금 `ThirdParty/RhwpNative` 는 배포용(release) 엔진이다 (2027-01-01, 모양 판 패치까지). 시험용(release-test)으로 바꿔 쓴 뒤에는
+- 지금 `ThirdParty/RhwpNative` 는 배포용(release) 엔진이다 (2027-01-01, 목록 패치까지). 시험용(release-test)으로 바꿔 쓴 뒤에는
   배포하기 전에 `./scripts/build-rhwp.sh` 로 다시 만든다.
 - rhwp 패치는 `patches/rhwp/0001-native-core-command.patch` 하나에 누적한다(엔진 명령 통로 + 찾기/바꾸기 + 표 칸 편집 + 조판 부호).
-  새 파일(`core_command.rs`, `table_command.rs`, `slots.rs`, `format_command.rs`)은 `git add -N` 한 뒤에 뽑는다:
-  `git -C ThirdParty/rhwp add -N src/native_host/{core_command,table_command,slots,format_command}.rs && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch && git -C ThirdParty/rhwp reset -q src/native_host/{core_command,table_command,slots,format_command}.rs`
+  새 파일은 `git add -N` 한 뒤에 뽑는다:
+  `F=(src/native_host/{core_command,table_command,slots,format_command,list_command}.rs src/document_core/commands/html_import/lists.rs); git -C ThirdParty/rhwp add -N $F && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch; git -C ThirdParty/rhwp reset -q $F`
 - 엔진의 줄 정보를 직접 찍어 보려면 `ThirdParty/rhwp/bindings/Native/examples/<이름>.rs` 에 작은 프로그램을 두고
   `cargo run --profile release-test … --example <이름>` (라이브러리가 이미 빌드되어 있으면 몇 초). 패치에는 넣지 않는다.
 - 엔진 시험 프로그램: `tools/engine-probes/run.sh cellprobe <문서> [찾을 글자]` (표 셀 안 편집), `clipprobe`(서식 유지 붙이기), `layoutprobe <문서> [갈래,…]`(조판 부호),
   `tableprobe`(새 문서에서 표 기능 전부) · `tableprobe <문서> - 1 <n>`(문서의 n 번째 표에 명령마다 실행하고 되돌리기), `undoprobe [단계] [시드]`(무작위로 섞은 실행 취소).
   큰 문서는 표마다 나눠 동시에 돌린다. 다른 라이브러리로 시험할 때는 `RHWP_NATIVE=<폴더>`.
-- 화면 시험 프로그램: `tools/ui-probe/run.sh <그림 폴더> [edit|keys|clipboard|saving|panels|shape|문서…]`. 문서 창을 화면 밖에 띄워 실제 마우스·키 이벤트를 보내고
+- 화면 시험 프로그램: `tools/ui-probe/run.sh <그림 폴더> [edit|keys|clipboard|saving|panels|shape|list|문서…]`. 문서 창을 화면 밖에 띄워 실제 마우스·키 이벤트를 보내고
   그림을 남긴다. 화면이 잠겨 있어도 되고 사용자의 클립보드·설정을 건드리지 않는다. `UIPROBE_DARK=1` 이면 어두운 모드.
   시험 문서는 `exam_kor.hwp`(표 칸 84개), `SO-SUEOP.hwpx` — rhwp v0.9.0 samples 에서 받는다.
 - 앱을 백그라운드로 자동 조작할 때: 문서 창이 여러 개면 메뉴 명령이 다른 창으로 간다. 시험 문서 창 하나만 남기고 한다.

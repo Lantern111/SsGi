@@ -58,6 +58,12 @@ final class Desk {
         revision = try session.setSelection(selection, revision: revision).revision
     }
 
+    /// 그 자리에 커서를 두고, 문단의 글머리표나 번호를 읽는다.
+    func list(at position: TextPosition) throws -> ListState {
+        try select(.caret(at: position))
+        return try session.formatState(block: nil, revision: revision).list
+    }
+
     /// 문단의 글을 통째로 읽는다. 엔진은 커서 둘레 4096칸씩만 준다.
     func line(at position: TextPosition) throws -> Line {
         var position = position
@@ -198,14 +204,25 @@ try EngineThread.shared.sync {
                 desk.take(try desk.session.replaceSelection(with: text, revision: desk.revision))
             case 7:
                 name = "문단 나누기"
-                lines.replaceSubrange(paragraph...paragraph, with: [Array(line[..<slot]), Array(line[slot...])])
-                expected = place.at(paragraph + 1, 0)
+                if line.isEmpty, try desk.list(at: here).isInList {
+                    // 빈 목록 문단에서는 나누지 않고 목록에서 나온다.
+                    expected = here
+                } else {
+                    lines.replaceSubrange(paragraph...paragraph, with: [Array(line[..<slot]), Array(line[slot...])])
+                    expected = place.at(paragraph + 1, 0)
+                }
                 try desk.select(.caret(at: here))
                 desk.take(try desk.session.execute(.splitParagraph, preferredX: nil, revision: desk.revision).outcome)
             case 8:
                 name = "문단 합치기"
                 guard paragraph > 0 else { continue }
-                try desk.select(.caret(at: place.at(paragraph, 0)))
+                let start = place.at(paragraph, 0)
+                if try desk.list(at: start).isInList {
+                    // 첫 번째 ⌫ 은 글머리표나 번호만 뗀다.
+                    desk.take(try desk.session.execute(.deleteBackward, preferredX: nil, revision: desk.revision).outcome)
+                    if try desk.list(at: start).isInList || desk.line(at: start) != line { fail("글머리표가 안 떨어짐", start.place) }
+                }
+                try desk.select(.caret(at: start))
                 let result = try desk.session.execute(.deleteBackward, preferredX: nil, revision: desk.revision)
                 desk.take(result.outcome)
                 if result.effect == .fieldRemoved {
@@ -258,12 +275,18 @@ try EngineThread.shared.sync {
                 let last = min(old.count - 1, paragraph + Int.random(in: 0...2, using: &random))
                 let end = last == paragraph ? Int.random(in: slot...line.count, using: &random) : Int.random(in: 0...old[last].count, using: &random)
                 guard last > paragraph || end > slot else { continue }
+                // 여러 문단을 복사하면 다른 앱을 위한 글에 글머리표와 번호가 따라간다.
+                let markers = try (paragraph...last).map { index in
+                    if last == paragraph || (index == paragraph && slot > 0) { return "" }
+                    let list = try desk.list(at: place.at(index, 0))
+                    return (list.marker ?? list.bullet).map { $0 + " " } ?? ""
+                }
                 try desk.select(TextSelection(anchor: here, focus: place.at(last, end)))
                 let content = try desk.session.copySelection(revision: desk.revision)
                 var copied = Array(old[paragraph...last])
                 copied[copied.count - 1] = Array(copied[copied.count - 1][..<end])
                 copied[0] = Array(copied[0][slot...])
-                let plain = copied.map { String(String.UnicodeScalarView($0.filter { $0 != object })) }.joined(separator: "\n")
+                let plain = zip(markers, copied).map { $0 + String(String.UnicodeScalarView($1.filter { $0 != object })) }.joined(separator: "\n")
                 if content.plain != plain { fail("복사: 글이 다름", "\(here.place)\n      기대 \(plain.debugDescription)\n      실제 \(content.plain.debugDescription)") }
                 let target = old.indices.randomElement(using: &random)!
                 let at = Int.random(in: 0...old[target].count, using: &random)

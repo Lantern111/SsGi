@@ -4,6 +4,64 @@ import SwiftUI
 // 모양 판에 쓰는 칸들. 값이 nil 이면 고른 곳에 여러 값이 섞여 있다는 뜻이다.
 // 편집은 엔진에서 차례로 처리되므로, 바꾼 값이 돌아올 때까지는 여기서 들고 있는 값을 보인다.
 
+/// 값을 치고 있는 칸. Return 없이 문서를 눌러도, 커서가 옮겨 가기 전에 반영해서 고르고 있던 글에 적용되게 한다.
+@Observable
+final class OpenField {
+    /// 보낸 편집이 모두 처리될 때마다 올라간다. 칸은 들고 있던 값을 놓고 문서의 값을 보인다.
+    private(set) var settled = 0
+    @ObservationIgnored private var submit: (() -> Void)?
+
+    func open(_ submit: @escaping () -> Void) { self.submit = submit }
+    func close() { submit = nil }
+    func settle() { settled += 1 }
+
+    func commit() {
+        let submit = submit
+        close()
+        submit?()
+    }
+}
+
+/// 글자로 고치는 칸. Return 을 누르거나 칸을 떠나면 반영한다.
+struct CommitField: View {
+    let title: String
+    /// 지금 문서의 값.
+    let value: String
+    var prompt: String?
+    /// 친 글을 반영하고, 칸에 보일 글을 돌려준다. 쓸 수 없는 글이면 nil.
+    let commit: (String) -> String?
+
+    @Environment(OpenField.self) private var openField: OpenField?
+    @State private var text = ""
+    /// 보냈지만 아직 돌아오지 않은 값.
+    @State private var sent: String?
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField(title, text: $text, prompt: prompt.map { Text($0) })
+            .focused($isFocused)
+            .onSubmit(submit)
+            .onChange(of: value, initial: true, showValue)
+            .onChange(of: openField?.settled) { if sent != nil { showValue() } }
+            .onChange(of: text) { if text != sent ?? value { openField?.open(submit) } }
+            .onChange(of: isFocused) { if !isFocused { submit() } }
+            .onDisappear { openField?.close() }
+    }
+
+    private func showValue() {
+        sent = nil
+        text = value
+    }
+
+    private func submit() {
+        openField?.close()
+        // 칸을 떠나기만 해도 불리므로 그대로면 아무것도 하지 않는다. 보이는 것보다 자세한 값이 지워지면 안 된다.
+        guard text != sent ?? value else { return }
+        sent = commit(text)
+        text = sent ?? value
+    }
+}
+
 /// 숫자 칸과 위아래 화살표.
 struct NumberField: View {
     let title: String
@@ -17,22 +75,21 @@ struct NumberField: View {
     var changeEach: ((Double) -> Void)?
     let change: (Double) -> Void
 
-    @State private var text = ""
+    @Environment(OpenField.self) private var openField: OpenField?
     /// 보냈지만 아직 돌아오지 않은 값.
     @State private var sent: Double?
-    @FocusState private var isFocused: Bool
 
     var body: some View {
         LabeledContent(title) {
             HStack(spacing: 4) {
-                TextField(title, text: $text, prompt: Text(value == nil ? "여러 값" : "0"))
-                    .labelsHidden()
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 58)
-                    .focused($isFocused)
-                    .onSubmit(submit)
-                    .onKeyPress(.upArrow) { nudge(by: step) }
-                    .onKeyPress(.downArrow) { nudge(by: -step) }
+                CommitField(title: title, value: (sent ?? value).map(Self.text) ?? "", prompt: value == nil ? "여러 값" : "0") { typed in
+                    Double(typed.filter { $0.isNumber || $0 == "." || $0 == "-" }).map { Self.text(send($0)) }
+                }
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+                .frame(width: 58)
+                .onKeyPress(.upArrow) { nudge(by: step) }
+                .onKeyPress(.downArrow) { nudge(by: -step) }
                 Text(unit)
                     .foregroundStyle(.secondary)
                     .frame(width: 18, alignment: .leading)
@@ -40,19 +97,8 @@ struct NumberField: View {
                     .labelsHidden()
             }
         }
-        .onChange(of: value, initial: true) {
-            sent = nil
-            text = value.map(Self.text) ?? ""
-        }
-        .onChange(of: isFocused) { if !isFocused { submit() } }
-    }
-
-    private func submit() {
-        // 칸을 떠나기만 해도 불리므로 그대로면 아무것도 하지 않는다. 보이는 것보다 자세한 값이 지워지면 안 된다.
-        let shown = (sent ?? value).map(Self.text) ?? ""
-        guard text != shown else { return }
-        let digits = text.filter { $0.isNumber || $0 == "." || $0 == "-" }
-        if let number = Double(digits) { send(number) } else { text = shown }
+        .onChange(of: value) { sent = nil }
+        .onChange(of: openField?.settled) { sent = nil }
     }
 
     @discardableResult
@@ -65,11 +111,12 @@ struct NumberField: View {
         return .handled
     }
 
-    private func send(_ number: Double) {
+    @discardableResult
+    private func send(_ number: Double) -> Double {
         let number = min(max(number, range.lowerBound), range.upperBound)
         sent = number
-        text = Self.text(number)
         change(number)
+        return number
     }
 
     nonisolated static func text(_ number: Double) -> String {

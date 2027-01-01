@@ -28,7 +28,7 @@ final class DocumentEditor {
     /// 커서·선택 위치의 서식 (서식 도구 모음 표시용).
     private(set) var formatState: FormatState?
     /// 잠깐 보여줄 안내 (예: 글자를 먼저 선택하세요).
-    private(set) var notice: String?
+    private(set) var notice: EditorNotice?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     /// 문서 전체를 고치는 명령이 정말 끝났을 때 보여줄 안내. 실패하면 버린다.
     @ObservationIgnored private var noticeAfterEdit: String?
@@ -261,7 +261,15 @@ final class DocumentEditor {
 
     func setMarkedText(_ text: String) { enqueue(.mark(text)) }
     func unmarkText() { enqueue(.unmark) }
-    func perform(_ command: EditCommand) { enqueue(.command(command)) }
+    func perform(_ command: EditCommand) {
+        if command == .deleteBackward, isAutoListFresh, pending.isEmpty, !isComposing {
+            // 방금 저절로 목록이 되었으면 친 글자로 되돌린다.
+            isAutoListFresh = false
+            undoManager?.undo()
+            return
+        }
+        enqueue(.command(command))
+    }
     func copy() { enqueue(.copy) }
     func cut() { enqueue(.cut) }
 
@@ -406,24 +414,8 @@ final class DocumentEditor {
         if table?.block != nil { enqueue(.cellBlock(.clear)) }
     }
 
-    /// Tab: 표 안이면 다음 셀(⇧Tab 은 앞 셀)의 처음으로 간다. 표 밖에서는 탭 문자를 넣는다.
-    func tabKey(forward: Bool) {
-        guard let focus = selection?.focus, let leaf = focus.cellPath.last else {
-            if forward { insertText("\t") }
-            return
-        }
-        let cell = Int(leaf.cell) + (forward ? 1 : -1)
-        guard cell >= 0 else {
-            show(notice: "첫 셀이에요")
-            return
-        }
-        var target = focus
-        target.cellPath[target.cellPath.count - 1] = CellPathEntry(
-            control: leaf.control, cell: UInt32(cell), paragraph: 0
-        )
-        target.scalarOffset = 0
-        enqueue(.moveToCell(target))
-    }
+    /// Tab: 표에서는 다음 셀(⇧Tab 은 앞 셀)로 가고, 목록의 첫머리에서는 수준을 바꾼다. 그 밖에는 탭 문자를 넣는다.
+    func tabKey(forward: Bool) { enqueue(.tab(forward: forward)) }
 
     // MARK: 쪽 이동
 
@@ -440,6 +432,9 @@ final class DocumentEditor {
 
     private func enqueue(_ intent: EditIntent) {
         guard isReady else { return }
+        isAutoListFresh = false
+        // 안내에 붙은 단추는 방금 한 일에 대한 것이라, 다른 일을 시작하면 거둔다.
+        if notice?.choice != nil { notice = nil }
         switch intent {
         case .insert, .mark, .unmark: break
         default: canvas?.finishComposition()
@@ -448,7 +443,8 @@ final class DocumentEditor {
         case let .insert(text):
             // 확정된 글자가 오면 그 전의 조합 상태는 보낼 필요가 없다.
             while case .mark? = pending.last { pending.removeLast() }
-            if case let .insert(previous)? = pending.last {
+            // 빈칸은 "1. " 이 목록이 되는 때라서 따로 보낸다.
+            if case let .insert(previous)? = pending.last, text != " ", previous != " " {
                 pending[pending.count - 1] = .insert(previous + text)
             } else {
                 pending.append(intent)
@@ -485,6 +481,14 @@ final class DocumentEditor {
             } else {
                 pending.append(intent)
             }
+        case let .list(change):
+            if case let .list(previous)? = pending.last, !change.adjustedKeys.isEmpty,
+               previous.adjustedKeys == change.adjustedKeys
+            {
+                pending[pending.count - 1] = intent
+            } else {
+                pending.append(intent)
+            }
         default:
             pending.append(intent)
         }
@@ -505,10 +509,14 @@ final class DocumentEditor {
                 do {
                     let snapshot = try await EngineThread.shared.run { try editing.perform(intent) }
                     apply(snapshot, for: intent)
-                    if let message = snapshot.notice { show(notice: message, beep: false) }
+                    if let notice = snapshot.notice { show(notice: notice, beep: false) }
                     if intent.isDocumentWide, let message = noticeAfterEdit {
                         noticeAfterEdit = nil
-                        show(notice: message, beep: false)
+                        show(notice: EditorNotice(message), beep: false)
+                    }
+                    if let auto = snapshot.autoList, isAutoListEnabled {
+                        // 그 뒤에 친 글자가 벌써 기다리고 있어도 목록으로 바꾸는 것이 먼저다. 벌써 지우고 있으면 그만둔다.
+                        if case .command(.deleteBackward)? = pending.first {} else { pending.insert(.autoList(auto), at: 0) }
                     }
                 } catch {
                     if intent.isDocumentWide { noticeAfterEdit = nil }
@@ -518,6 +526,7 @@ final class DocumentEditor {
             busyTimer.cancel()
             isBusy = false
             isPumping = false
+            openField.settle()
         }
     }
 
@@ -528,9 +537,9 @@ final class DocumentEditor {
         let kind = intent.map { String(String(describing: $0).prefix { $0 != "(" }) } ?? "-"
         Self.logger.error("편집 실패 \(kind, privacy: .public): \(String(describing: error), privacy: .public)")
         if let notice = error as? EditNotice {
-            show(notice: notice.message)
+            show(notice: EditorNotice(notice.message))
         } else if let message = (error as? RhwpError)?.userNotice {
-            show(notice: message)
+            show(notice: EditorNotice(message))
         } else {
             NSSound.beep()
         }
@@ -572,10 +581,12 @@ final class DocumentEditor {
                 scheduleSearch(delay: .milliseconds(50))
             }
         }
-        if let intent, intent.isUndoable, snapshot.historyEntries > 0 {
+        if let intent, intent.isUndoable || snapshot.undoName != nil, snapshot.historyEntries > 0 {
+            if case .autoList = intent { splitUndoGroup() }
             // ⌘Z 한 번이 이 편집으로 쌓인 엔진 기록을 모두 되돌린다 (모양 붙이기 = 글자 + 문단).
-            registerUndo(actionName: intent.undoActionName, steps: snapshot.historyEntries)
+            registerUndo(actionName: snapshot.undoName ?? intent.undoActionName, steps: snapshot.historyEntries)
         }
+        if case .autoList? = intent { isAutoListFresh = snapshot.historyEntries > 0 }
         if let content = snapshot.clipboard {
             pasteboard.clearContents()
             pasteboard.setString(content.plain, forType: .string)
@@ -611,15 +622,31 @@ final class DocumentEditor {
         undoManager.setActionName(actionName)
     }
 
+    /// 앞의 일과 따로 되돌아가게 한다. 한 이벤트 안에서 등록한 것은 한 묶음이 되기 때문이다.
+    private func splitUndoGroup() {
+        guard let undoManager, undoManager.groupsByEvent, undoManager.groupingLevel == 1 else { return }
+        undoManager.endUndoGrouping()
+        // 이벤트가 끝나면 저절로 닫힌다.
+        undoManager.beginUndoGrouping()
+    }
+
     // MARK: - 서식
 
     /// 창 오른쪽의 모양 판.
     var isShapePanelVisible = false
     var shapeTab = ShapeTab.char
 
+    /// 도구 모음과 모양 판에서 값을 치고 있는 칸.
+    @ObservationIgnored let openField = OpenField()
+
     /// 모양 판을 연다. 이미 그 쪽이 보이면 닫는다.
     func showShapePanel(_ tab: ShapeTab) {
         isShapePanelVisible = !(isShapePanelVisible && shapeTab == tab)
+        shapeTab = tab
+    }
+
+    func openShapePanel(_ tab: ShapeTab) {
+        isShapePanelVisible = true
         shapeTab = tab
     }
 
@@ -645,15 +672,63 @@ final class DocumentEditor {
 
     func setFontSize(_ points: Double) { format(CharFormat(fontSize: Length(min(max(points, 1), 4096)))) }
 
-    private func show(notice message: String, beep: Bool = true) {
+    private func show(notice new: EditorNotice, beep: Bool = true) {
         if beep { NSSound.beep() }
-        notice = message
+        notice = new
         noticeTask?.cancel()
         noticeTask = Task {
-            try? await Task.sleep(for: .seconds(2.5))
+            try? await Task.sleep(for: .seconds(new.choice == nil ? 2.5 : 8))
             guard !Task.isCancelled else { return }
             notice = nil
         }
+    }
+
+    // MARK: - 목록
+
+    /// 문단 첫머리에 "1. " 이나 "- " 를 치면 목록으로 바꾼다.
+    var isAutoListEnabled = ListDefaults.isAutomatic {
+        didSet { ListDefaults.isAutomatic = isAutoListEnabled }
+    }
+
+    /// 방금 "1. " 같은 글이 저절로 목록이 되었다. 바로 ⌫ 를 누르면 친 글자로 되돌린다.
+    @ObservationIgnored private var isAutoListFresh = false
+
+    /// 글머리표·번호 명령. 고른 문단들에, 커서만 있으면 그 문단에 실행한다.
+    func list(_ action: ListAction) { format(with: .list(action)) }
+
+    /// 글머리표를 붙이거나 뗀다. 붙일 때는 마지막에 고른 것을 쓴다.
+    func toggleBullets() {
+        let isOn = formatState?.list.kind == .bullet && formatState?.list.checked == nil
+        list(isOn ? .clear : .bullet(ListDefaults.bullet))
+    }
+
+    func toggleNumbers() {
+        list(formatState?.list.isNumbered == true ? .clear : .number(ListDefaults.numbers.levels))
+    }
+
+    func toggleToDo() {
+        list(formatState?.list.checked != nil ? .clear : .bullet(BulletChoice.toDo))
+    }
+
+    func chooseBullet(_ character: String) {
+        if character != BulletChoice.toDo { ListDefaults.bullet = character }
+        list(.bullet(character))
+    }
+
+    /// 번호 모양을 고른다. 아래 수준의 문단에서는 고른 모양이 그 수준에 오게 한다.
+    func chooseNumbers(_ preset: NumberPreset) {
+        ListDefaults.numbers = preset
+        let state = formatState?.list ?? ListState()
+        let current = state.isNumbered ? state.levels ?? [] : []
+        list(.number(preset.levels.shifted(to: current.isEmpty ? 0 : state.level ?? 0, keeping: current)))
+    }
+
+    /// 안내에 붙은 단추를 눌렀다.
+    func take(_ choice: EditorNotice.Choice) {
+        notice = nil
+        if choice.replacesLast { undoManager?.undo() }
+        list(choice.action)
+        canvas?.focusDocument()
     }
 
     // MARK: - 찾기·바꾸기

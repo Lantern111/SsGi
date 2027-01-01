@@ -56,7 +56,7 @@ private struct EditorScreen: View {
                     Divider()
                 }
                 DocumentCanvas(editor: editor)
-                    .overlay(alignment: .bottom) { NoticeToast(text: editor.notice) }
+                    .overlay(alignment: .bottom) { NoticeToast(notice: editor.notice) { editor.take($0) } }
                 Divider()
                 StatusBar(editor: editor)
             }
@@ -65,6 +65,7 @@ private struct EditorScreen: View {
                 ShapePanel(editor: editor)
                     .inspectorColumnWidth(min: ShapePanel.width.lowerBound, ideal: 280, max: ShapePanel.width.upperBound)
             }
+            .environment(editor.openField)
             .sheet(isPresented: Bindable(editor).isLayoutCodesPresented) {
                 LayoutCodesSheet(editor: editor)
             }

@@ -3,7 +3,7 @@ import ScreenCaptureKit
 import SwiftUI
 
 // 앱의 문서 창을 화면 밖에 띄우고 실제 마우스·키 이벤트를 보내 편집을 확인한다.
-// 사용법: uiprobe <그림 폴더> <edit | keys | clipboard | saving | panels | shape | 문서 경로> (run.sh 가 갈래마다 따로 띄워 동시에 돌린다)
+// 사용법: uiprobe <그림 폴더> <edit | keys | clipboard | saving | panels | shape | list | 문서 경로> (run.sh 가 갈래마다 따로 띄워 동시에 돌린다)
 
 setvbuf(stdout, nil, _IONBF, 0)
 let pictures = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -102,7 +102,15 @@ final class Stage {
     }
 
     /// 입력 하나를 보내고 반영을 기다린다. 그동안의 편집은 실행 취소 한 번에 묶인다.
+    /// 편집기가 스스로 되돌리는 기능을 볼 때는 `undo.groupsByEvent` 를 켜서 앱처럼 이벤트마다 묶이게 한다 (열린 묶음 안에서는 되돌릴 수 없다).
     private func step(_ work: () async -> Void) async {
+        guard !undo.groupsByEvent else {
+            await work()
+            // 묶음은 앱이 이벤트 하나를 처리하고 나면 닫힌다. 편집은 그 뒤에 반영되어 다음 이벤트까지 열린 묶음에 든다.
+            NSApp.postEvent(NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                               context: nil, subtype: 0, data1: 0, data2: 0)!, atStart: false)
+            return await settle()
+        }
         undo.beginUndoGrouping()
         await work()
         await settle()
@@ -237,13 +245,25 @@ final class Stage {
     }
 
     /// 글자 칸에 값을 치고 Return 을 누른다.
-    func fill(_ field: NSTextField, _ text: String) async {
+    func fill(_ field: NSTextField, _ text: String, submits: Bool = true) async {
         await step {
             window.makeFirstResponder(field)
             guard let input = field.currentEditor() as? NSTextView else { return }
             input.selectAll(nil)
             input.insertText(text, replacementRange: input.selectedRange())
-            input.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            if submits { input.doCommand(by: #selector(NSResponder.insertNewline(_:))) }
+        }
+    }
+
+    /// 글자 칸에 커서를 둔 채 화살표를 누른다.
+    func arrow(_ key: NSEvent.SpecialKey, in field: NSTextField) async {
+        let characters = String(Character(key.unicodeScalar))
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .numericPad], timestamp: 0,
+                                     windowNumber: window.windowNumber, context: nil, characters: characters,
+                                     charactersIgnoringModifiers: characters, isARepeat: false, keyCode: key == .upArrow ? 126 : 125)!
+        await step {
+            window.makeFirstResponder(field)
+            window.sendEvent(event)
         }
     }
 
@@ -433,7 +453,7 @@ func tableEditing() async {
     await stage.picture("03-합치기와 테두리")
     await stage.click(stage.center(3, 3))
     await stage.key(#selector(NSResponder.insertTab(_:)))
-    check("마지막 셀에서 Tab → 줄 추가와 안내", editor.table?.info.rowCount == 5 && editor.notice != nil, editor.notice ?? "안내 없음")
+    check("마지막 셀에서 Tab → 줄 추가와 안내", editor.table?.info.rowCount == 5 && editor.notice != nil, editor.notice?.text ?? "안내 없음")
 
     print("— 실행 취소")
     let undo = stage.undo
@@ -456,6 +476,10 @@ func tableEditing() async {
     stage.window.setContentSize(CGSize(width: 640, height: 560))
     await stage.settle()
     await stage.picture("06-좁은 창")
+    // 막대가 넘치면 가운데를 맞춘 채 양쪽이 잘린다.
+    let sizeField = stage.controls(NSTextField.self).first { $0.isEditable }
+    let left = sizeField.map { $0.convert($0.bounds, to: nil).minX } ?? 0
+    check("좁은 창에서도 서식 도구 모음이 잘리지 않음", left > 145, "크기 칸의 왼쪽 \(left)")
     stage.close()
 }
 
@@ -700,7 +724,7 @@ func saving() async {
     let reopened = await Stage(data: data ?? Data())
     reopened.editor.isFindBarVisible = true
     reopened.editor.findText = "저장 시험"
-    try? await Task.sleep(for: .milliseconds(600))
+    for _ in 0..<50 where reopened.editor.findTotal == 0 { try? await Task.sleep(for: .milliseconds(100)) }
     check("저장본에 밀려 있던 입력이 모두 들어 있음", reopened.editor.findTotal == 1, "\(reopened.editor.findTotal)")
     reopened.close()
     stage.close()
@@ -771,6 +795,8 @@ func panels() async {
         ("09-배경", AnyView(TableFillPicker(editor: stage.editor))),
         ("10-테두리", AnyView(TableBorderPicker(editor: stage.editor))),
         ("11-도구 막대", AnyView(TableToolbar(editor: stage.editor).padding(10))),
+        ("12-글머리표", AnyView(BulletGallery(current: "□") { _ in }.padding(12).frame(width: 252))),
+        ("13-번호", AnyView(NumberGallery(current: .standard) { _ in }.padding(12).frame(width: 348))),
     ] {
         let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
         let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -6000, y: -4000), size: host.fittingSize),
@@ -783,6 +809,32 @@ func panels() async {
         await stage.picture(name, of: host)
         window.close()
     }
+    stage.close()
+}
+
+/// 첫 실행 안내의 카드들. 글이 카드를 넘치지 않는지 그림으로 본다.
+func cards() async {
+    print("— 사용법 카드")
+    let stage = await Stage()
+    let host = NSHostingView(rootView: OnboardingView {}.background(Color(nsColor: .windowBackgroundColor)))
+    let size = host.fittingSize
+    let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -6000, y: -4000), size: size), styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.appearance = appearance
+    window.contentView = host
+    window.orderBack(nil)
+    for page in 1...5 {
+        await stage.settle()
+        await stage.picture("40-사용법 \(page)", of: host)
+        // 오른쪽 아래의 "다음".
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            window.sendEvent(NSEvent.mouseEvent(with: type, location: CGPoint(x: size.width - 45, y: 36), modifierFlags: [],
+                                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+        }
+        try? await Task.sleep(for: .milliseconds(400))
+    }
+    window.close()
     stage.close()
 }
 
@@ -815,6 +867,11 @@ func shape() async {
     check("크기 칸에 20 넣고 Return", char().fontSize == 20, "\(String(describing: char().fontSize))")
     check("  문서로 돌아와 바로 쓸 수 있음", stage.window.firstResponder === stage.pages, "\(String(describing: stage.window.firstResponder))")
     check("  선택은 그대로", editor.selection?.isCollapsed == false)
+    await stage.arrow(.upArrow, in: fields()[0])
+    check("크기 칸에서 ↑: 21pt", char().fontSize == 21 && fields()[0].stringValue == "21", "\(String(describing: char().fontSize))")
+    await stage.arrow(.downArrow, in: fields()[0])
+    await stage.fill(fields()[0], "가나")
+    check("숫자가 아니면 원래 값으로", char().fontSize == 20 && fields()[0].stringValue == "20", fields()[0].stringValue)
     let spacing = stage.controls(NSStepper.self)[1]
     // 자간 막대: 화살표 줄 바로 아래. 가운데(0)에서 오른쪽으로 끈다.
     let row = spacing.convert(spacing.bounds, to: nil)
@@ -848,6 +905,21 @@ func shape() async {
     check("넣은 크기로 써짐", char().fontSize == 12, "\(String(describing: char().fontSize))")
     await stage.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
     check("앞 글자는 그대로", char().fontSize == 21)
+
+    print("— Return 없이 칸을 떠나기")
+    await stage.key(#selector(NSResponder.moveToEndOfDocument(_:)))
+    await stage.key(#selector(NSResponder.insertNewline(_:)))
+    await stage.type("둘째 줄")
+    let second = editor.caret!
+    await stage.click(stage.point(150, 160, page: 0), count: 3)
+    await stage.fill(fields()[0], "18", submits: false)
+    await stage.click(stage.point(second.x, second.y + second.height / 2, page: 0))
+    check("누른 줄의 값이 보임", char().fontSize == 12 && fields()[0].stringValue == "12", "\(String(describing: char().fontSize)) \(fields()[0].stringValue)")
+    await stage.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    check("고르고 있던 줄에 적용", char().fontSize == 18, "\(String(describing: char().fontSize))")
+    for _ in 0..<3 { await stage.undoEdit() }
+    await stage.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    check("  되돌림", char().fontSize == 21, "\(String(describing: char().fontSize))")
 
     print("— 단축키")
     let bar = NSMenu(), item = NSMenuItem()
@@ -899,6 +971,139 @@ func shape() async {
     var count = 0
     while undo.canUndo, count < 60 { await stage.undoOnce(); count += 1 }
     check("모두 되돌리면 빈 문서 (\(count)번)", editor.selection?.focus.scalarOffset == 0 && char().fontSize == 10, "\(String(describing: char().fontSize))")
+    stage.close()
+}
+
+/// 목록: 자판과 판, 안내의 단추, 할 일을 실제 입력으로.
+func list() async {
+    print("— 목록")
+    let stage = await Stage(size: CGSize(width: 1180, height: 900))
+    let editor = stage.editor
+    stage.undo.groupsByEvent = true
+    // 앞서 돌린 시험에서 고른 모양이 남아 있지 않게.
+    ListDefaults.bullet = "●"
+    ListDefaults.numbers = .standard
+    editor.isAutoListEnabled = true
+    func state() -> ListState { editor.formatState?.list ?? ListState() }
+    func type(_ text: String) async { for character in text { await stage.type(String(character)) } }
+    let enter = #selector(NSResponder.insertNewline(_:)), tab = #selector(NSResponder.insertTab(_:))
+    let backtab = #selector(NSResponder.insertBacktab(_:)), delete = #selector(NSResponder.deleteBackward(_:))
+    await stage.click(stage.point(200, 160, page: 0))
+
+    print("— 자동 목록")
+    await type("1. ")
+    check("\"1. \" 을 치면 번호", state().marker == "1." && state().kind == .number, "\(state())")
+    check("  알려 줌", editor.notice?.text.contains("목록으로") == true, "\(String(describing: editor.notice))")
+    await stage.key(delete)
+    check("바로 ⌫ 이면 친 글자로", state().kind == ListState.Kind.none && stage.pages.inputText.text == "1. ", "\(state()) \(stage.pages.inputText.text)")
+    await type("x")
+    check("  이어서 쳐도 그대로", stage.pages.inputText.text == "1. x" && state().kind == ListState.Kind.none)
+    for _ in 0..<4 { await stage.key(delete) }
+    await stage.run { editor.isAutoListEnabled = false }
+    await type("1. ")
+    check("꺼 두면 바꾸지 않음", state().kind == ListState.Kind.none)
+    await stage.run { editor.isAutoListEnabled = true }
+    for _ in 0..<3 { await stage.key(delete) }
+
+    // 엔진이 따라오기 전에 몰아서 쳤을 때.
+    let burst = { (text: String) in
+        for character in text { stage.pages.insertText(String(character), replacementRange: NSRange(location: NSNotFound, length: 0)) }
+    }
+    await stage.run { burst("1. 빨리 친 글") }
+    check("몰아서 쳐도 번호", state().marker == "1." && stage.pages.inputText.text == "빨리 친 글", "\(state().marker ?? "없음") \(stage.pages.inputText.text)")
+    await stage.run { editor.perform(.deleteToLineStart) }
+    await stage.key(delete)
+    await stage.run { burst("1. "); stage.pages.doCommand(by: delete) }
+    check("친 것을 바로 지우는 중이면 그대로 둠", state().kind == ListState.Kind.none && stage.pages.inputText.text == "1.", stage.pages.inputText.text)
+    for _ in 0..<2 { await stage.key(delete) }
+
+    print("— 자판")
+    await type("1. ")
+    await stage.type("추진 배경")
+    await stage.key(enter)
+    await stage.type("현황")
+    await stage.key(enter)
+    await stage.key(tab)
+    check("Tab 이면 가.", state().marker == "가.", "\(state())")
+    // 한글 입력기로 조합하는 중에도.
+    for step in ["ㅈ", "자", "잘"] { await stage.mark(step) }
+    await stage.type("잘")
+    await stage.type(" 된 점")
+    await stage.key(enter)
+    await stage.type("아쉬운 점")
+    await stage.key(enter)
+    await stage.key(backtab)
+    check("⇧Tab 이면 3.", state().marker == "3.", "\(state())")
+    await stage.type("계획")
+    await stage.key(enter)
+    await stage.key(enter)
+    check("빈 번호에서 Return 이면 끝", state().kind == ListState.Kind.none)
+    await stage.type("보통 글")
+    await stage.key(enter)
+
+    print("— 도구 모음과 안내")
+    await stage.run { editor.toggleNumbers() }
+    check("글 뒤에서는 새 목록", state().marker == "1." && editor.notice?.choice?.action == .continuePrevious, "\(state()) \(String(describing: editor.notice))")
+    await stage.picture("17-목록과 안내")
+    if let choice = editor.notice?.choice { await stage.run { editor.take(choice) } }
+    check("안내의 단추로 앞 목록에 이음", state().marker == "4.", "\(state())")
+    check("  단추를 누르면 안내가 사라짐", editor.notice == nil)
+    await stage.type("넷째")
+    await stage.run { editor.chooseNumbers(NumberPreset.all[3]) }
+    check("모양을 고르면 그 문단만", state().marker == "①", "\(state())")
+    if let choice = editor.notice?.choice { await stage.run { editor.take(choice) } }
+    check("안내의 단추로 목록 전체", state().marker == "④", "\(state())")
+    await stage.run { editor.toggleNumbers() }
+    check("다시 누르면 뗌", state().kind == ListState.Kind.none)
+    await stage.run { editor.toggleBullets() }
+    check("글머리표", state().bullet == ListDefaults.bullet, "\(state())")
+
+    print("— 할 일")
+    await stage.run { editor.toggleToDo() }
+    check("할 일", state().checked == false, "\(state())")
+    if let caret = editor.caret {
+        await stage.key(#selector(NSResponder.moveToBeginningOfParagraph(_:)))
+        let left = editor.caret ?? caret
+        await stage.click(stage.point(left.x - left.height * 0.8, left.y + left.height / 2, page: left.page))
+        check("네모를 누르면 체크", state().checked == true, "\(state())")
+        check("  되돌리기 이름", stage.undo.undoActionName == "할 일 체크", stage.undo.undoActionName)
+        await stage.undoOnce()
+        check("  되돌리면 풀림", state().checked == false, "\(state())")
+    }
+
+    print("— 모양 판")
+    await stage.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    await stage.run { editor.showShapePanel(.list) }
+    try? await Task.sleep(for: .milliseconds(400))
+    func fields() -> [NSTextField] {
+        stage.controls(NSTextField.self).filter { $0.isEditable && $0.convert($0.bounds, to: nil).minX > 850 }
+    }
+    await stage.picture("18-목록 판")
+    check("번호 칸에 지금 번호", fields().first?.stringValue == "1", "\(fields().map(\.stringValue))")
+    if let field = fields().first { await stage.fill(field, "5") }
+    check("번호 칸에 5", state().marker == "⑤", "\(state())")
+    if fields().count > 2 {
+        await stage.fill(fields()[1], "(")
+        check("앞에 붙일 글", state().marker == "(⑤", "\(state().marker ?? "없음") \(fields().map(\.stringValue))")
+        await stage.fill(fields()[2], ")")
+    }
+    check("뒤에 붙일 글", state().marker == "(⑤)", "\(state().marker ?? "없음") \(fields().map(\.stringValue))")
+    stage.window.setContentSize(CGSize(width: 1180, height: 1500))
+    await stage.settle()
+    await stage.picture("19-목록 판에서 고침")
+    stage.window.setContentSize(CGSize(width: 1180, height: 900))
+    await stage.settle()
+    await stage.run { editor.showShapePanel(.list) }
+
+    print("— 오른쪽 메뉴")
+    let menu = ContextMenuBuilder(editor: editor).menu()
+    let items = menu.items.first { $0.title == "목록" }?.submenu.map(titles) ?? []
+    check("목록 메뉴", items.contains("번호 매기기✓") && items.contains("1번부터 다시 시작"), "\(items)")
+
+    var count = 0
+    while stage.undo.canUndo, count < 120 { await stage.undoOnce(); count += 1 }
+    let left = await stage.wholeText()
+    check("모두 되돌리면 빈 문서 (\(count)번)", left.isEmpty, left)
     stage.close()
 }
 
@@ -954,7 +1159,9 @@ Task {
     case "panels":
         await picker()
         await panels()
+        await cards()
     case "shape": await shape()
+    case "list": await list()
     default: await openDocument(URL(fileURLWithPath: section))
     }
     print(failures == 0 ? "모두 통과" : "실패 \(failures)개")

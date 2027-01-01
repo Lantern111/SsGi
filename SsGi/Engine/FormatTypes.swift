@@ -275,6 +275,10 @@ nonisolated struct ParaFormat: FormatValues {
     var autoSpaceKrNum: Bool?
     /// 줄 간격을 지금 값에서 몇 % 바꿀지.
     var lineSpacingDelta: Int?
+    /// 모양 복사로 옮길 목록: 종류와 수준, 가리키는 번호·글머리표 정의. 목록 명령은 `ListAction` 을 쓴다.
+    var headType: String?
+    var paraLevel: Int?
+    var numberingId: Int?
 
     /// 줄 간격 값 (종류에 따라 % 나 pt).
     var lineSpacingValue: Double? {
@@ -297,4 +301,5 @@ nonisolated struct ParaFormat: FormatValues {
 nonisolated struct FormatState: Codable, Sendable, Equatable {
     var char = CharFormat()
     var para = ParaFormat()
+    var list = ListState()
 }

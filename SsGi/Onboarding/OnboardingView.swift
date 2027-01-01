@@ -168,6 +168,7 @@ private struct OnboardingPage {
             message: "글을 누르면 그 자리에 커서가 놓여요.\n글꼴·정렬은 위쪽 도구 모음에서, 저장 형식은 별도 저장…에서 골라요.",
             tips: [
                 Tip(key: "⌘Z", text: "마음에 안 들면 되돌리기"),
+                Tip(key: "1.", text: "문단 첫머리에 치고 한 칸 띄우면 번호 목록이 돼요"),
                 Tip(key: "⌘F", text: "찾기 · 바꾸기는 ⌥⌘F"),
             ]
         ),

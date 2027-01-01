@@ -169,6 +169,19 @@ index 6aacb5f..6fb62aa 100644
                  Request::SelectionRects { selection } => Ok(json!({"ok":true,"rects":session.document().native_selection_rects(&selection)?})),
                  Request::MoveVertical { position, direction, preferred_x } => Ok(json!({"ok":true,"movement":session.document().native_move_vertical(&position,direction,preferred_x)?})),
                  Request::FontState {} => Ok(json!({"ok":true,"state":session.font_state(),"fontGeneration":session.font_generation()})),
+diff --git a/src/document_core/commands/bullet_create.rs b/src/document_core/commands/bullet_create.rs
+index e301f6a..98ba20c 100644
+--- a/src/document_core/commands/bullet_create.rs
++++ b/src/document_core/commands/bullet_create.rs
+@@ -128,7 +128,7 @@ impl DocumentCore {
+     /// 문단 머리(번호 수준·글머리표)가 가리킬 글자 모양 ID. `json`은 applyCharFormat의 글자 속성과
+     /// 바탕 글자 모양 `baseCharShapeId`(없으면 0)다. 머리 모양의 0은 '참조 없음'으로 읽히므로
+     /// 0번과 같은 모양은 0이 아닌 번호로 둔다.
+-    pub(super) fn head_char_shape_id(&mut self, json: &str) -> u32 {
++    pub(crate) fn head_char_shape_id(&mut self, json: &str) -> u32 {
+         let base = json_i32(json, "baseCharShapeId")
+             .and_then(|id| u32::try_from(id).ok())
+             .filter(|id| (*id as usize) < self.document.doc_info.char_shapes.len())
 diff --git a/src/document_core/commands/cell_format_origin.rs b/src/document_core/commands/cell_format_origin.rs
 index d5d0835..8a3b1bd 100644
 --- a/src/document_core/commands/cell_format_origin.rs
@@ -221,7 +234,7 @@ index 1245903..3e1c432 100644
          }
  
 diff --git a/src/document_core/commands/document.rs b/src/document_core/commands/document.rs
-index 30208a0..90712e4 100644
+index 30208a0..0c8301a 100644
 --- a/src/document_core/commands/document.rs
 +++ b/src/document_core/commands/document.rs
 @@ -389,6 +389,19 @@ impl DocumentCore {
@@ -244,7 +257,7 @@ index 30208a0..90712e4 100644
          // 캡션의 표시 여부·문서 계보와 별개로 글자모양은 실제 줄 상자를 정의한다.
          // 예약과 배치가 같은 구성 결과를 쓰도록 없는 캡션 줄만 보완한다.
          for section in &mut document.sections {
-@@ -727,6 +740,53 @@ impl DocumentCore {
+@@ -727,6 +740,51 @@ impl DocumentCore {
          }
      }
  
@@ -265,11 +278,9 @@ index 30208a0..90712e4 100644
 +            };
 +            let metrics = Self::table_cell_reflow_metrics(table);
 +            for (cell, (width, left, right)) in table.cells.iter_mut().zip(metrics) {
-+                let available = crate::renderer::hwpunit_to_px(
-+                    width - i32::from(left) - i32::from(right),
-+                    dpi,
-+                )
-+                .max(0.0);
++                let available =
++                    crate::renderer::hwpunit_to_px(width - i32::from(left) - i32::from(right), dpi)
++                        .max(0.0);
 +                let mut first_changed = None;
 +                for (index, paragraph) in cell.paragraphs.iter_mut().enumerate() {
 +                    Self::reflow_omitted_cell_lines(paragraph, styles, dpi, is_hwp3_variant);
@@ -299,7 +310,7 @@ index 30208a0..90712e4 100644
      ///
      /// HWPX 파일에서 `<hp:lineSegArray>`가 누락된 문단은 모든 LineSeg 필드가 0으로
 diff --git a/src/document_core/commands/foreign_paste.rs b/src/document_core/commands/foreign_paste.rs
-index eeefe22..1dbc376 100755
+index eeefe22..e0a725a 100755
 --- a/src/document_core/commands/foreign_paste.rs
 +++ b/src/document_core/commands/foreign_paste.rs
 @@ -261,6 +261,42 @@ impl crate::document_core::DocumentCore {
@@ -345,14 +356,15 @@ index eeefe22..1dbc376 100755
  // ───────────────────────────── 서식표 대응 ─────────────────────────────
  
  /// 외부 DocInfo 항목을 현재 표에서 찾을 때 쓰는 **구조 동등성 열쇠**.
-@@ -447,6 +483,15 @@ impl BinPool {
+@@ -447,6 +483,16 @@ impl BinPool {
              self.map.insert(old, 0);
              return 0;
          };
 +        // 이미 있는 그림이면 그것을 쓴다 (SsGi 패치). 붙일 때마다 문서가 커지지 않는다.
-+        let own = self.content.iter().position(|own| {
-+            own.extension == src.extension && is_same_data(&own.data, &src.data)
-+        });
++        let own = self
++            .content
++            .iter()
++            .position(|own| own.extension == src.extension && is_same_data(&own.data, &src.data));
 +        if let Some(index) = own.filter(|&index| index < self.list.len()) {
 +            let id = u16::try_from(index + 1).unwrap_or(0);
 +            self.map.insert(old, id);
@@ -361,7 +373,7 @@ index eeefe22..1dbc376 100755
          let new_id = u16::try_from(self.content.len().max(self.list.len()) + 1).unwrap_or(0);
          if new_id == 0 {
              self.map.insert(old, 0);
-@@ -478,6 +523,28 @@ impl BinPool {
+@@ -478,6 +524,28 @@ impl BinPool {
      }
  }
  
@@ -390,6 +402,280 @@ index eeefe22..1dbc376 100755
  /// 외부 문서에서 1-based 참조로 바이너리를 찾는다(`find_bin_data_index` 와 같은 규칙).
  fn find_foreign_bin_content(foreign: &Document, id: u16) -> Option<&BinDataContent> {
      if id == 0 {
+diff --git a/src/document_core/commands/html_import.rs b/src/document_core/commands/html_import.rs
+index 1c61b2b..28d96cb 100644
+--- a/src/document_core/commands/html_import.rs
++++ b/src/document_core/commands/html_import.rs
+@@ -5,6 +5,7 @@ use super::clipboard::text_to_split_logical_offset;
+ 
+ mod cell_flow;
+ mod inline_content;
++mod lists;
+ use crate::document_core::DocumentCore;
+ use crate::error::HwpError;
+ use crate::model::control::Control;
+@@ -884,8 +885,14 @@ impl DocumentCore {
+                     } else {
+                         "ol"
+                     };
+-                    let list_content_start = tag_end + 1;
+                     let list_end = find_closing_tag_chars(&chars, pos, list_tag_name);
++                    let list: String = chars[pos..list_end.min(len)].iter().collect();
++                    if !list.to_lowercase().contains("<table") {
++                        paragraphs.extend(self.parse_html_list(&list));
++                        pos = list_end;
++                        continue;
++                    }
++                    let list_content_start = tag_end + 1;
+                     let list_inner: String = chars[list_content_start..list_end.min(len)]
+                         .iter()
+                         .collect();
+diff --git a/src/document_core/commands/html_import/lists.rs b/src/document_core/commands/html_import/lists.rs
+new file mode 100644
+index 0000000..7157a3f
+--- /dev/null
++++ b/src/document_core/commands/html_import/lists.rs
+@@ -0,0 +1,240 @@
++//! `<ul>`·`<ol>` 을 글머리표·번호 문단으로 읽는다 (SsGi 패치).
++//!
++//! 종전에는 항목마다 "• " 글자를 붙였고, 안쪽 목록은 바깥 항목의 글에 이어 붙었다.
++
++use super::*;
++use crate::model::style::{Bullet, HeadType, Numbering, NumberingHead, NUMBERING_LEVELS};
++
++/// 문단 머리 정보 속성: 번호 너비를 자릿수에 맞춤, 자동으로 내어쓰기.
++const WIDTH_BY_DIGITS: u32 = 1 << 2;
++const AUTO_INDENT: u32 = 1 << 3;
++/// 수준마다의 왼쪽 여백 (10pt).
++const LEVEL_MARGIN: i32 = 2000;
++
++/// 열려 있는 목록 하나.
++#[derive(Clone, Copy)]
++enum List {
++    Bullets(char),
++    /// 번호 정의의 번호 (1부터).
++    Numbers(u16),
++    /// 머리를 보이지 않는 목록 (`list-style-type: none`).
++    Plain,
++}
++
++/// 읽고 있는 항목.
++#[derive(Default)]
++struct Item {
++    html: String,
++    style: String,
++    /// 첫 문단을 이미 만들었다. 한 항목의 둘째 문단부터는 머리가 없다.
++    is_continued: bool,
++}
++
++impl DocumentCore {
++    /// `html` 은 바깥 `<ul>`·`<ol>` 태그부터다.
++    pub(super) fn parse_html_list(&mut self, html: &str) -> Vec<Paragraph> {
++        let chars: Vec<char> = html.chars().collect();
++        let mut paragraphs = Vec::new();
++        let mut lists: Vec<List> = Vec::new();
++        let mut item = Item::default();
++        let mut pos = 0;
++        while pos < chars.len() {
++            if chars[pos] != '<' {
++                // 웹 문서의 줄바꿈과 이어진 빈칸은 빈칸 하나다.
++                let ch = chars[pos];
++                let is_space = matches!(ch, ' ' | '\n' | '\r' | '\t');
++                if !is_space {
++                    item.html.push(ch);
++                } else if !item.html.ends_with(' ') {
++                    item.html.push(' ');
++                }
++                pos += 1;
++                continue;
++            }
++            let end = find_char(&chars, pos, '>');
++            if end >= chars.len() {
++                break;
++            }
++            let tag: String = chars[pos..=end].iter().collect();
++            pos = end + 1;
++            let lower = tag.to_lowercase();
++            let is_closing = lower.starts_with("</");
++            let name: String = lower
++                .trim_start_matches(['<', '/'])
++                .chars()
++                .take_while(char::is_ascii_alphanumeric)
++                .collect();
++            match name.as_str() {
++                "ul" | "ol" => {
++                    self.finish_list_item(&mut item, &lists, &mut paragraphs);
++                    if is_closing {
++                        lists.pop();
++                    } else {
++                        let list = self.open_html_list(&lower, name == "ol", &lists);
++                        lists.push(list);
++                    }
++                }
++                "li" => {
++                    self.finish_list_item(&mut item, &lists, &mut paragraphs);
++                    item = Item::default();
++                    if !is_closing {
++                        item.style = parse_inline_style(&tag);
++                    }
++                }
++                "p" | "div" => {
++                    self.finish_list_item(&mut item, &lists, &mut paragraphs);
++                    if !is_closing {
++                        item.style = format!("{};{}", parse_inline_style(&tag), item.style);
++                    }
++                }
++                _ => item.html.push_str(&tag),
++            }
++        }
++        self.finish_list_item(&mut item, &lists, &mut paragraphs);
++        paragraphs
++    }
++
++    fn open_html_list(&mut self, tag: &str, is_ordered: bool, outer: &[List]) -> List {
++        let css = parse_inline_style(tag);
++        let attribute = crate::document_core::html_table_import::extract_html_attr(tag, "type");
++        let kind = parse_css_value(&css, "list-style-type")
++            .or_else(|| parse_css_value(&css, "list-style"))
++            .or(attribute)
++            .unwrap_or_default();
++        let level = outer.len().min(NUMBERING_LEVELS - 1);
++        if kind == "none" {
++            return List::Plain;
++        }
++        if !is_ordered {
++            let char = match kind.as_str() {
++                "disc" => '●',
++                "circle" => '○',
++                "square" => '■',
++                _ => ['●', '○', '■'][level % 3],
++            };
++            return List::Bullets(char);
++        }
++        // HTML 의 type 은 대소문자로 나뉘지만 여기서는 소문자로 바뀐 태그만 보인다.
++        let style = match kind.as_str() {
++            "lower-alpha" | "lower-latin" | "a" => 5,
++            "upper-alpha" | "upper-latin" => 4,
++            "lower-roman" | "i" => 3,
++            "upper-roman" => 2,
++            "hangul" => 8,
++            "hangul-consonant" => 10,
++            "korean-hangul-formal" => 12,
++            "cjk-decimal" | "cjk-ideographic" | "korean-hanja-informal" => 13,
++            _ => 0,
++        };
++        let start = crate::document_core::html_table_import::extract_html_attr(tag, "start")
++            .and_then(|start| start.trim().parse::<u32>().ok())
++            .filter(|start| (1..10_000).contains(start));
++        let numberings = &mut self.document.doc_info.numberings;
++        // 번호 목록 바로 안의 번호 목록은 같은 정의의 다음 수준이라야 위 항목마다 1번부터 다시 센다.
++        let id = match outer.last() {
++            Some(&List::Numbers(id)) => id,
++            _ => {
++                let mut numbering = Numbering {
++                    start_number: 1,
++                    level_start_numbers: [1; NUMBERING_LEVELS],
++                    ..Default::default()
++                };
++                for (index, head) in numbering.heads.iter_mut().enumerate() {
++                    *head = NumberingHead {
++                        attr: WIDTH_BY_DIGITS | AUTO_INDENT,
++                        text_distance: 50,
++                        char_shape_id: u32::MAX,
++                        ..Default::default()
++                    };
++                    let code = char::from(b'1' + index as u8);
++                    numbering.level_formats[index] = format!("^{code}.");
++                }
++                numberings.push(numbering);
++                numberings.len() as u16
++            }
++        };
++        if let Some(numbering) = numberings.get_mut(usize::from(id).wrapping_sub(1)) {
++            let head = &mut numbering.heads[level];
++            head.number_format = style;
++            head.attr = (head.attr & !(0x1f << 5)) | (u32::from(style) << 5);
++            if let Some(start) = start {
++                numbering.level_start_numbers[level] = start;
++            }
++        }
++        self.document.doc_info.raw_stream_dirty = true;
++        List::Numbers(id)
++    }
++
++    fn finish_list_item(
++        &mut self,
++        item: &mut Item,
++        lists: &[List],
++        paragraphs: &mut Vec<Paragraph>,
++    ) {
++        let html = std::mem::take(&mut item.html);
++        let text = html_strip_tags(&html);
++        if text.trim().is_empty() && !html.contains("<img") {
++            return;
++        }
++        let mut paragraph = Paragraph::default();
++        self.parse_inline_content(&mut paragraph, html.trim(), &item.style);
++        let level = lists.len().saturating_sub(1).min(NUMBERING_LEVELS - 1);
++        let base = self.css_to_para_shape_id(&item.style);
++        let mut shape = self
++            .document
++            .doc_info
++            .para_shapes
++            .get(usize::from(base))
++            .cloned()
++            .unwrap_or_default();
++        shape.raw_data = None;
++        shape.margin_left = LEVEL_MARGIN * level as i32;
++        let (head, id) = match lists.last() {
++            _ if item.is_continued => (HeadType::None, 0),
++            Some(&List::Bullets(char)) => (HeadType::Bullet, self.html_bullet(char)),
++            Some(&List::Numbers(id)) => (HeadType::Number, id),
++            _ => (HeadType::None, 0),
++        };
++        let level = if head == HeadType::None {
++            0
++        } else {
++            level as u8
++        };
++        (shape.head_type, shape.numbering_id, shape.para_level) = (head, id, level);
++        let bits = ((head as u32) << 23) | (u32::from(level.min(6)) << 25);
++        shape.attr1 = (shape.attr1 & !(0b11111 << 23)) | bits;
++        let shapes = &mut self.document.doc_info.para_shapes;
++        let index = shapes.iter().position(|other| *other == shape);
++        let index = index.unwrap_or_else(|| {
++            shapes.push(shape);
++            shapes.len() - 1
++        });
++        paragraph.para_shape_id = index as u16;
++        self.document.doc_info.raw_stream_dirty = true;
++        paragraphs.push(paragraph);
++        item.is_continued = true;
++    }
++
++    fn html_bullet(&mut self, char: char) -> u16 {
++        let bullets = &mut self.document.doc_info.bullets;
++        let is_same = |bullet: &Bullet| {
++            bullet.bullet_char == char
++                && (bullet.attr, bullet.width_adjust, bullet.text_distance) == (AUTO_INDENT, 0, 50)
++                && bullet.char_shape_id == u32::MAX
++                && bullet.image_bullet == 0
++                && bullet.check_bullet_char == '\0'
++        };
++        let index = bullets.iter().position(is_same).unwrap_or_else(|| {
++            bullets.push(Bullet {
++                attr: AUTO_INDENT,
++                text_distance: 50,
++                char_shape_id: u32::MAX,
++                bullet_char: char,
++                ..Default::default()
++            });
++            bullets.len() - 1
++        });
++        self.document.doc_info.bullet_count = self.document.doc_info.bullets.len() as u32;
++        index as u16 + 1
++    }
++}
 diff --git a/src/document_core/commands/text_editing.rs b/src/document_core/commands/text_editing.rs
 index 38c0834..26c6d28 100644
 --- a/src/document_core/commands/text_editing.rs
@@ -862,7 +1148,7 @@ index 9d7ce47..9d595cd 100644
          }
          Ok(paragraph)
 diff --git a/src/document_core/queries/cursor_nav.rs b/src/document_core/queries/cursor_nav.rs
-index 4f1b71b..0308c59 100644
+index 4f1b71b..46708cc 100644
 --- a/src/document_core/queries/cursor_nav.rs
 +++ b/src/document_core/queries/cursor_nav.rs
 @@ -2511,10 +2511,14 @@ impl DocumentCore {
@@ -884,11 +1170,40 @@ index 4f1b71b..0308c59 100644
              {
                  for (_, tree) in &tree_cache {
                      collect_rendered_line_starts(
+@@ -2534,6 +2538,8 @@ impl DocumentCore {
+             } else {
+                 rendered_starts.len()
+             };
++            let is_list_item =
++                crate::renderer::layout::list_marker_geometry(para, &self.styles).is_some();
+ 
+             for line_idx in 0..line_count {
+                 let (line_char_start, line_char_end) = if rendered_starts.is_empty() {
+@@ -2624,8 +2630,9 @@ impl DocumentCore {
+                     };
+ 
+                     // y/h는 항상 left_hit 기준 (right_hit가 다음 줄에 있을 수 있음)
++                    // SsGi 패치: 번호·글머리표는 글이 아니라서 선택한 것처럼 칠하지 않는다.
+                     let (page_idx, rect_x, rect_y, rect_h) =
+-                        if !partial_start && cell_target.is_none() {
++                        if !partial_start && cell_target.is_none() && !is_list_item {
+                             (lh.page, area_left, lh.y, lh.h)
+                         } else {
+                             (lh.page, lh.x, lh.y, lh.h)
+@@ -2633,7 +2640,7 @@ impl DocumentCore {
+ 
+                     let width = if selection_continues {
+                         (area_right - rect_x).max(0.0)
+-                    } else if !partial_start && cell_target.is_none() {
++                    } else if !partial_start && cell_target.is_none() && !is_list_item {
+                         (rh.x - rect_x).max(0.0)
+                     } else {
+                         (rh.x - lh.x).abs()
 diff --git a/src/document_core/queries/cursor_rect.rs b/src/document_core/queries/cursor_rect.rs
-index 5054752..35a9b04 100644
+index 5054752..2f56bfa 100644
 --- a/src/document_core/queries/cursor_rect.rs
 +++ b/src/document_core/queries/cursor_rect.rs
-@@ -1310,7 +1310,14 @@ impl DocumentCore {
+@@ -1310,7 +1310,11 @@ impl DocumentCore {
              styles: &crate::renderer::style_resolver::ResolvedStyleSet,
          ) -> Option<ParaLineHit> {
              if let RenderNodeType::TextLine(ref line) = node.node_type {
@@ -897,13 +1212,33 @@ index 5054752..35a9b04 100644
 +                let is_in_box = node.children.iter().any(|child| {
 +                    matches!(&child.node_type, RenderNodeType::TextRun(run) if run.cell_context.is_some())
 +                });
-+                if !is_in_box
-+                    && line.section_index == Some(sec)
-+                    && line.para_index == Some(para)
-+                {
++                if !is_in_box && line.section_index == Some(sec) && line.para_index == Some(para) {
                      let mut hit = ParaLineHit {
                          line_x: node.bbox.x,
                          y: node.bbox.y,
+diff --git a/src/document_core/queries/navigation.rs b/src/document_core/queries/navigation.rs
+index 76e93a6..8d10727 100644
+--- a/src/document_core/queries/navigation.rs
++++ b/src/document_core/queries/navigation.rs
+@@ -113,11 +113,13 @@ fn advance_paragraph_number(
+         None => return None,
+     };
+ 
+-    let counters = numbering_state.advance(
+-        numbering_id,
+-        para_shape.para_level,
+-        paragraph.numbering_restart,
+-    );
++    let (level, restart) = (para_shape.para_level, paragraph.numbering_restart);
++    let counters = if para_shape.head_type == HeadType::Outline {
++        let continues = numbering.start_number == 0;
++        numbering_state.advance_outline(numbering_id, level, restart, continues)
++    } else {
++        numbering_state.advance(numbering_id, level, restart)
++    };
+     let level_index =
+         (para_shape.para_level as usize).min(crate::model::style::NUMBERING_LEVELS - 1);
+     let format = &numbering.level_formats[level_index];
 diff --git a/src/model/paragraph.rs b/src/model/paragraph.rs
 index 743cfd6..0e9a127 100644
 --- a/src/model/paragraph.rs
@@ -923,11 +1258,49 @@ index 743cfd6..0e9a127 100644
                      && Some(ci) != kept_number
              })
              .collect();
+diff --git a/src/model/paragraph/marker_head.rs b/src/model/paragraph/marker_head.rs
+index 7d5e828..996966d 100644
+--- a/src/model/paragraph/marker_head.rs
++++ b/src/model/paragraph/marker_head.rs
+@@ -12,9 +12,8 @@ pub struct MarkerHead {
+     pub text_distance: i16,
+     /// 마커 글자 모양. `u32::MAX`는 참조 없이 문단 글자 모양을 따른다.
+     pub char_shape_id: u32,
+-    /// 내장 기본 개요 `^N`의 참조 형식 폭(em). 한 자리 숫자와 마침표의 예약 칸은
+-    /// 수준당 1em이며 실제 번호 글리프의 전진폭과 구분한다. 파일의 명시적 정의나
+-    /// 글머리표에는 이 합성 값을 부여하지 않는다. bit2가 켜지면 실제 폭을 사용한다.
+-    pub reference_width_em: Option<u8>,
++    /// 번호 너비를 자릿수에 맞추지 않을 때(bit2 꺼짐) 번호가 차지하는 칸(1/2em). 번호 서식에서
++    /// 한 자리 번호와 반각 글자는 1, 전각 글자는 2로 센다. 글머리표에는 없다.
++    pub reference_half_ems: Option<u16>,
+ }
+ crate::storage::clone_copy!(MarkerHead);
+diff --git a/src/model/style.rs b/src/model/style.rs
+index ca1e5e2..e00d522 100644
+--- a/src/model/style.rs
++++ b/src/model/style.rs
+@@ -387,6 +387,8 @@ pub struct ParaShape {
+     /// KEEP_WORD. 값이 3가지라 attr1 비트 인코딩 대신 원문 보존으로 무손실 방출.
+     /// 꼬리말·표셀 등 재계산 경로에서 줄나눔이 달라져 레이아웃이 갈리는 것을 막는다.
+     pub break_latin_word: Option<String>,
++    /// 확인용 글머리표에 체크했는지 (HWPX `paraPr@checked`). HWP5 에는 이 값의 자리가 없다.
++    pub checked: bool,
+ }
+ 
+ /// [#6875] 문단 줄바꿈 방식("한 줄로 입력") — HWP5 ParaShape `attr2` bits 0-1 ↔
+@@ -436,6 +438,7 @@ impl PartialEq for ParaShape {
+             && self.head_type == other.head_type
+             && self.para_level == other.para_level
+             && self.break_latin_word == other.break_latin_word
++            && self.checked == other.checked
+     }
+ }
+ 
 diff --git a/src/native_host/clipboard.rs b/src/native_host/clipboard.rs
-index 42ad490..d382f43 100644
+index 42ad490..6160183 100644
 --- a/src/native_host/clipboard.rs
 +++ b/src/native_host/clipboard.rs
-@@ -1,41 +1,66 @@
+@@ -1,41 +1,67 @@
  //! Bounded body-text clipboard adapters; the OS clipboard belongs to the host.
  //!
  //! HTML uses the core's existing formatting importer/exporter, not a browser or
@@ -959,6 +1332,7 @@ index 42ad490..d382f43 100644
 +    join_into_previous, leaf_index, settle_cell, split_at_caret, CaretSideKind, NativeEditOutcome,
 +    NativeEditor,
 +};
++use super::list_command::{item_level, marker_text};
 +use super::slots::{self, Beyond, OBJECT};
 +use super::table_command::batched;
  use super::NativeHostError;
@@ -1008,7 +1382,7 @@ index 42ad490..d382f43 100644
  }
  
  impl NativeEditor {
-@@ -47,38 +72,51 @@ impl NativeEditor {
+@@ -47,38 +73,23 @@ impl NativeEditor {
      ) -> Result<NativeClipboardPayload, NativeHostError> {
          self.check_edit_ready(expected_revision)?;
          let selection = self.selection();
@@ -1025,45 +1399,19 @@ index 42ad490..d382f43 100644
 -        Self::check_body_text_span(self.session().document(), selection)?;
 -        let plain_text = self.selected_text(selection);
 -        check_text_controls(&plain_text)?;
-+        let core = self.session().document();
-+        check_selection_size(core, selection)?;
-+        let plain_text = self.selected_text(selection).replace(OBJECT, "");
-         let (start, end) = Self::ordered(selection);
+-        let (start, end) = Self::ordered(selection);
 -        let html = if empty_fragment {
 -            None
 -        } else {
 -            let exported = self.session().document().export_selection_html_native(
-+        let paragraphs = container_paragraphs(core, start)?;
-+        let index = |position: &NativeTextPosition| {
-+            slots::text_point(
-+                &paragraphs[leaf_index(position) as usize],
-+                position.scalar_offset as usize,
-+            )
-+            .index
-+        };
-+        let exported = if start.cell_path.is_empty() {
-+            core.export_selection_html_native(
-                 start.section as usize,
-                 start.paragraph as usize,
+-                start.section as usize,
+-                start.paragraph as usize,
 -                start.scalar_offset as usize,
-+                index(start),
-                 end.paragraph as usize,
+-                end.paragraph as usize,
 -                end.scalar_offset as usize,
 -            )?;
 -            Some(compact_exported_html(&exported)?.into_owned())
-+                index(end),
-+            )?
-+        } else {
-+            core.export_selection_in_cell_html_by_path_native(
-+                start.section as usize,
-+                start.paragraph as usize,
-+                &core_path(start),
-+                leaf_index(start) as usize,
-+                index(start),
-+                leaf_index(end) as usize,
-+                index(end),
-+            )?
-         };
+-        };
 -        if plain_text
 -            .len()
 -            .checked_add(html.as_ref().map_or(0, String::len))
@@ -1072,6 +1420,9 @@ index 42ad490..d382f43 100644
 -            return Err(clipboard_limit());
 -        }
 -        Ok(NativeClipboardPayload { plain_text, html })
++        let core = self.session().document();
++        check_selection_size(core, selection)?;
++        let (plain_text, exported) = exported_selection(core, selection)?;
 +        let html = compact_exported_html(&exported)?;
 +        Ok(NativeClipboardPayload {
 +            html: (!plain_text.is_empty() && html.len() <= MAX_CLIPBOARD_BYTES)
@@ -1082,7 +1433,7 @@ index 42ad490..d382f43 100644
      }
  
      /// Payload construction completes before deletion, so export/limit failures
-@@ -99,70 +137,44 @@ impl NativeEditor {
+@@ -99,70 +110,44 @@ impl NativeEditor {
      ) -> Result<NativeEditOutcome, NativeHostError> {
          self.check_edit_ready(expected_revision)?;
          check_input_size(text)?;
@@ -1178,7 +1529,7 @@ index 42ad490..d382f43 100644
          })
      }
  
-@@ -174,94 +186,73 @@ impl NativeEditor {
+@@ -174,94 +159,73 @@ impl NativeEditor {
          self.check_edit_ready(expected_revision)?;
          check_input_size(html)?;
          let html = prepare_body_html(html)?;
@@ -1331,13 +1682,65 @@ index 42ad490..d382f43 100644
                  self.set_selection(expected_revision, selection)
              }
              result => result,
-@@ -269,33 +260,174 @@ impl NativeEditor {
+@@ -269,33 +233,233 @@ impl NativeEditor {
      }
  }
  
 -fn check_input_size(text: &str) -> Result<(), NativeHostError> {
 -    if text.len() > MAX_CLIPBOARD_BYTES {
 -        Err(clipboard_limit())
++/// The selection as plain text and as HTML. Bullets and numbers are not part of the
++/// text here, but other apps need them: whole list items of a longer selection carry
++/// them as text.
++fn exported_selection(
++    core: &DocumentCore,
++    selection: &NativeTextSelection,
++) -> Result<(String, String), NativeHostError> {
++    let (start, end) = NativeEditor::ordered(selection);
++    let (first, last) = (leaf_index(start), leaf_index(end));
++    let paragraphs = container_paragraphs(core, start)?;
++    let mut plain = Vec::new();
++    let mut html = String::from("<html><body>\n<!--StartFragment-->\n");
++    for leaf in first..=last {
++        let Some(paragraph) = paragraphs.get(leaf as usize) else {
++            continue;
++        };
++        let from = if leaf == first {
++            start.scalar_offset
++        } else {
++            0
++        } as usize;
++        let to = (leaf == last).then_some(end.scalar_offset as usize);
++        let text = slots::slot_text(paragraph);
++        let text = text.chars().take(to.unwrap_or(usize::MAX)).skip(from);
++        let mut text: String = text.filter(|&ch| ch != OBJECT).collect();
++        let index = |slot: usize| slots::text_point(paragraph, slot).index;
++        let (from_index, to_index) = ((from > 0).then(|| index(from)), to.map(index));
++        let mut exported = if start.cell_path.is_empty() {
++            core.paragraph_to_html(paragraph, from_index, to_index)
++        } else {
++            core.cell_paragraph_to_html(paragraph, from_index, to_index, start.cell_path.len())
++        };
++        let marker = (first != last && from == 0)
++            .then(|| marker_text(core, paragraph))
++            .flatten();
++        if let Some(marker) = marker {
++            text.insert_str(0, &format!("{marker} "));
++            if let Some(tag) = exported.find('>') {
++                let shape = paragraph.char_shapes.last();
++                let css = core.char_style_to_css(shape.map_or(0, |shape| shape.char_shape_id));
++                let marker = crate::document_core::helpers::clipboard_escape_html(&marker);
++                let marker = format!("<span style=\"{css}\">{marker} </span>");
++                exported.insert_str(tag + 1, &marker);
++            }
++        }
++        plain.push(text);
++        html.push_str(&exported);
++    }
++    html.push_str("<!--EndFragment-->\n</body></html>");
++    Ok((plain.join("\n"), html))
++}
++
 +/// Put `paragraphs` at the caret and return where they end. Text that fits into
 +/// one paragraph joins the caret's paragraph. More paragraphs split it there: the
 +/// text before the caret goes on with the first one, the last one with the text
@@ -1387,6 +1790,13 @@ index 42ad490..d382f43 100644
 +    }
 +    let added = right..right + paragraphs.len();
 +    target.splice(right..right, paragraphs);
++    if added.clone().any(|index| {
++        let position = at_leaf(at, index as u32, 0);
++        item_level(core, &position).is_some()
++    }) {
++        // The lines of a numbered paragraph depend on the width of its number.
++        core.rebuild_resolved_styles();
++    }
 +    if at.cell_path.is_empty() {
 +        settle_body(core, at.section as usize, added)?;
      } else {
@@ -1522,7 +1932,7 @@ index 42ad490..d382f43 100644
  /// Preserve ordinary spaces and attribute values, and leave external HTML alone.
  fn compact_exported_html(html: &str) -> Result<Cow<'_, str>, NativeHostError> {
      let mut reader = Reader::from_str(html);
-@@ -397,71 +529,23 @@ fn prepare_body_html(html: &str) -> Result<Cow<'_, str>, NativeHostError> {
+@@ -397,71 +561,23 @@ fn prepare_body_html(html: &str) -> Result<Cow<'_, str>, NativeHostError> {
      }
  }
  
@@ -1605,10 +2015,10 @@ index 42ad490..d382f43 100644
      Ok(())
  }
 diff --git a/src/native_host/commands.rs b/src/native_host/commands.rs
-index c0e3ac5..053f755 100644
+index c0e3ac5..f0ed8b8 100644
 --- a/src/native_host/commands.rs
 +++ b/src/native_host/commands.rs
-@@ -1,18 +1,30 @@
+@@ -1,18 +1,31 @@
 -//! Body editing commands over scalar addresses and extended Unicode graphemes.
 +//! Editing commands over caret slots and extended Unicode graphemes.
  //!
@@ -1640,11 +2050,12 @@ index c0e3ac5..053f755 100644
 +    at_leaf, container_paragraphs, edit_paragraph, join_into_previous, leaf_index, split_at_caret,
 +    CaretSideKind, NativeEditOutcome, NativeEditor,
 +};
++use super::list_command::{is_empty_item, item_level, uncheck_new_item, NativeListAction};
 +use super::slots::{self, Line, OBJECT};
  use super::NativeHostError;
  
  #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-@@ -31,14 +43,42 @@ pub enum NativeEditCommand {
+@@ -31,14 +44,42 @@ pub enum NativeEditCommand {
          #[serde(default)]
          extend_selection: bool,
      },
@@ -1687,7 +2098,7 @@ index c0e3ac5..053f755 100644
      MoveUp {
          #[serde(default)]
          extend_selection: bool,
-@@ -55,6 +95,16 @@ pub enum NativeEditCommand {
+@@ -55,6 +96,16 @@ pub enum NativeEditCommand {
      /// Delete the scalar selection, or one complete grapheme at a caret.
      /// At the paragraph end, join with the following body paragraph.
      DeleteForward {},
@@ -1704,7 +2115,7 @@ index c0e3ac5..053f755 100644
      /// Replace the scalar selection with a paragraph boundary as one action.
      SplitParagraph {},
      /// Join the focus paragraph into its predecessor. Requires a collapsed
-@@ -64,6 +114,50 @@ pub enum NativeEditCommand {
+@@ -64,6 +115,50 @@ pub enum NativeEditCommand {
      SelectAll {},
  }
  
@@ -1755,7 +2166,7 @@ index c0e3ac5..053f755 100644
  #[derive(Clone, Debug, PartialEq, Serialize)]
  #[serde(rename_all = "camelCase")]
  pub struct NativeCommandOutcome {
-@@ -71,6 +165,17 @@ pub struct NativeCommandOutcome {
+@@ -71,6 +166,17 @@ pub struct NativeCommandOutcome {
      /// Carry this into the next vertical command to keep the preferred column.
      /// Other commands return None, so the host can reset its vertical sequence.
      pub preferred_x: Option<f64>,
@@ -1773,7 +2184,7 @@ index c0e3ac5..053f755 100644
  }
  
  impl NativeEditor {
-@@ -81,23 +186,80 @@ impl NativeEditor {
+@@ -81,23 +187,80 @@ impl NativeEditor {
      ) -> Result<NativeCommandOutcome, NativeHostError> {
          self.check_edit_ready(expected_revision)?;
          let mut preferred_x = None;
@@ -1859,7 +2270,7 @@ index c0e3ac5..053f755 100644
                  self.move_focus(expected_revision, target, extend_selection)?
              }
              NativeEditCommand::MoveUp {
-@@ -113,19 +275,75 @@ impl NativeEditor {
+@@ -113,19 +276,75 @@ impl NativeEditor {
                  } else {
                      NativeVerticalDirection::Down
                  };
@@ -1944,7 +2355,7 @@ index c0e3ac5..053f755 100644
              }
              NativeEditCommand::SplitParagraph {} => self.split_selection(expected_revision)?,
              NativeEditCommand::JoinPreviousParagraph {} => {
-@@ -134,20 +352,16 @@ impl NativeEditor {
+@@ -134,20 +353,16 @@ impl NativeEditor {
                          "joinPreviousParagraph requires a collapsed selection".into(),
                      ));
                  }
@@ -1973,7 +2384,7 @@ index c0e3ac5..053f755 100644
                  self.set_selection(
                      expected_revision,
                      NativeTextSelection {
-@@ -160,6 +374,20 @@ impl NativeEditor {
+@@ -160,6 +375,20 @@ impl NativeEditor {
          Ok(NativeCommandOutcome {
              outcome,
              preferred_x,
@@ -1994,7 +2405,7 @@ index c0e3ac5..053f755 100644
          })
      }
  
-@@ -177,10 +405,183 @@ impl NativeEditor {
+@@ -177,10 +406,183 @@ impl NativeEditor {
          self.set_selection(revision, NativeTextSelection { anchor, focus })
      }
  
@@ -2182,7 +2593,7 @@ index c0e3ac5..053f755 100644
      }
  
      fn horizontal_target(
-@@ -194,83 +595,138 @@ impl NativeEditor {
+@@ -194,83 +596,152 @@ impl NativeEditor {
          }
          let mut target = self.selection().focus.clone();
          let text = self.command_text(&target);
@@ -2292,6 +2703,10 @@ index c0e3ac5..053f755 100644
 +        let leaf = leaf_index(&focus);
          if backward && focus.scalar_offset == 0 {
 -            return self.join_at(revision, focus.paragraph);
++            if item_level(self.session().document(), &focus).is_some() {
++                // The marker stands before the caret: it goes first.
++                return self.change_list(revision, vec![focus], NativeListAction::Clear {});
++            }
 +            return self.join_at(revision, leaf);
          }
          if !backward && focus.scalar_offset == length {
@@ -2346,6 +2761,15 @@ index c0e3ac5..053f755 100644
          let (start, end) = Self::ordered(&selection);
 -        let mut after = start.clone();
 -        after.paragraph = after.paragraph.checked_add(1).ok_or_else(|| {
++        let document = self.session().document();
++        if start == end && is_empty_item(document, start) {
++            // Return in a list item without text goes up one level, and ends the list there.
++            let action = match item_level(document, start) {
++                Some(level) if level > 0 => NativeListAction::ShiftLevel { by: -1 },
++                _ => NativeListAction::Clear {},
++            };
++            return self.change_list(revision, vec![at_leaf(start, leaf_index(start), 0)], action);
++        }
 +        let next = leaf_index(start).checked_add(1).ok_or_else(|| {
              NativeHostError::LimitExceeded("paragraph address range exhausted".into())
          })?;
@@ -2363,10 +2787,11 @@ index c0e3ac5..053f755 100644
 -                None,
 -            )?;
 +            split_at_caret(core, start)?;
++            uncheck_new_item(core, &after)?;
              Ok(NativeTextSelection {
                  anchor: after.clone(),
                  focus: after,
-@@ -278,6 +734,7 @@ impl NativeEditor {
+@@ -278,6 +749,7 @@ impl NativeEditor {
          })
      }
  
@@ -2374,7 +2799,7 @@ index c0e3ac5..053f755 100644
      fn join_at(
          &mut self,
          revision: u64,
-@@ -286,22 +743,11 @@ impl NativeEditor {
+@@ -286,22 +758,11 @@ impl NativeEditor {
          if paragraph == 0 {
              return self.set_selection(revision, self.selection().clone());
          }
@@ -2401,7 +2826,7 @@ index c0e3ac5..053f755 100644
              Ok(NativeTextSelection {
                  anchor: previous.clone(),
                  focus: previous,
-@@ -316,6 +762,43 @@ fn scalar_len(text: &str) -> Result<u32, NativeHostError> {
+@@ -316,6 +777,43 @@ fn scalar_len(text: &str) -> Result<u32, NativeHostError> {
      })
  }
  
@@ -2445,7 +2870,7 @@ index c0e3ac5..053f755 100644
  /// Called only after scalar_len proved that the paragraph fits the public range.
  fn grapheme_span(text: &str, offset: u32, backward: bool) -> (u32, u32) {
      let mut start = 0;
-@@ -354,20 +837,21 @@ impl NativeEditor {
+@@ -354,20 +852,21 @@ impl NativeEditor {
          let selection = self.selection();
          Self::validate_selection(self.session().document(), selection)?;
          let focus = &selection.focus;
@@ -2474,7 +2899,7 @@ index c0e3ac5..053f755 100644
              && (anchor.scalar_offset as usize) >= start
              && (anchor.scalar_offset as usize) <= end)
              .then(|| anchor.scalar_offset - start as u32);
-@@ -375,8 +859,9 @@ impl NativeEditor {
+@@ -375,8 +874,9 @@ impl NativeEditor {
          let mut selected = String::new();
          let mut count = 0usize;
          let mut truncated = false;
@@ -2486,7 +2911,7 @@ index c0e3ac5..053f755 100644
                  if count == NATIVE_IME_CONTEXT_SCALARS {
                      truncated = true;
                      break;
-@@ -384,13 +869,15 @@ impl NativeEditor {
+@@ -384,13 +884,15 @@ impl NativeEditor {
                  selected.push('\n');
                  count += 1;
              }
@@ -2507,10 +2932,10 @@ index c0e3ac5..053f755 100644
                  text.chars().count()
 diff --git a/src/native_host/core_command.rs b/src/native_host/core_command.rs
 new file mode 100644
-index 0000000..0901461
+index 0000000..aef4277
 --- /dev/null
 +++ b/src/native_host/core_command.rs
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,511 @@
 +//! 네이티브 호스트의 문서 코어 명령.
 +//!
 +//! 찾아 바꾸기처럼 문서 코어에 이미 있는 편집 기능을 네이티브 편집기의
@@ -2531,6 +2956,7 @@ index 0000000..0901461
 +    format_characters, formatted, has_no_characters, props_object, target_spans,
 +    without_trailing_empty,
 +};
++use super::list_command::NativeListAction;
 +use super::slots;
 +use super::table_command::{
 +    batched, cell_texts, table_geometry, table_info, NativeCellBlock, NativeTableAction,
@@ -2564,6 +2990,12 @@ index 0000000..0901461
 +    /// 표 만들기·편집. 커서가 든 표에서 `block` 셀들에, 없으면 커서가 든 셀에 실행한다.
 +    Table {
 +        action: NativeTableAction,
++        #[serde(default)]
++        block: Option<NativeCellBlock>,
++    },
++    /// 글머리표와 문단 번호. 고른 문단들에, `block` 을 주면 그 셀들의 문단에 실행한다.
++    List {
++        action: NativeListAction,
 +        #[serde(default)]
 +        block: Option<NativeCellBlock>,
 +    },
@@ -2668,6 +3100,9 @@ index 0000000..0901461
 +        match command {
 +            NativeCoreCommand::Table { action, block } => {
 +                self.apply_table_action(expected_revision, action, block)
++            }
++            NativeCoreCommand::List { action, block } => {
++                self.apply_list_action(expected_revision, action, block)
 +            }
 +            NativeCoreCommand::ApplyCharFormat { props, block } => {
 +                let props = props_object(props)?;
@@ -3013,10 +3448,10 @@ index 0000000..0901461
 +    Ok(Value::Array(matches))
 +}
 diff --git a/src/native_host/editor.rs b/src/native_host/editor.rs
-index 4da0072..9dabe3c 100644
+index 4da0072..e9330a8 100644
 --- a/src/native_host/editor.rs
 +++ b/src/native_host/editor.rs
-@@ -1,23 +1,39 @@
+@@ -1,23 +1,40 @@
  //! Opt-in native editor state. The document engine itself remains history-free.
  //!
 -//! This first surface edits body text only. Offsets are Unicode scalar indices;
@@ -3044,6 +3479,7 @@ index 4da0072..9dabe3c 100644
 +    format_characters, format_paragraphs, format_summary, format_typed, formatted, merge_typing,
 +    target_spans,
 +};
++use super::list_command::{list_state, marker_lengths, relay_renumbered};
 +use super::slots::{self, Beyond};
 +use super::table_command::{batched, NativeCellBlock};
  use super::{NativeDocumentSession, NativeHostError};
@@ -3060,7 +3496,7 @@ index 4da0072..9dabe3c 100644
  
  /// The host must choose what losing input focus does to an active composition.
  #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
-@@ -39,6 +55,9 @@ pub struct NativeEditOutcome {
+@@ -39,6 +56,9 @@ pub struct NativeEditOutcome {
      /// Pass this identifier back with IME events to reject late events from a
      /// previous composition even when the document revision has not changed.
      pub composition_id: Option<u64>,
@@ -3070,7 +3506,7 @@ index 4da0072..9dabe3c 100644
  }
  
  struct HistoryEntry {
-@@ -58,6 +77,34 @@ struct Composition {
+@@ -58,6 +78,34 @@ struct Composition {
      original_text: String,
      preview_text: Option<String>,
      changed: bool,
@@ -3105,7 +3541,7 @@ index 4da0072..9dabe3c 100644
  }
  
  /// A single owner of document edits, selection, composition and bounded history.
-@@ -74,6 +121,10 @@ pub struct NativeEditor {
+@@ -74,6 +122,10 @@ pub struct NativeEditor {
      undo: VecDeque<HistoryEntry>,
      redo: Vec<HistoryEntry>,
      history_capacity: usize,
@@ -3116,7 +3552,7 @@ index 4da0072..9dabe3c 100644
      composition: Option<Composition>,
      next_composition_id: u64,
  }
-@@ -142,6 +193,9 @@ impl NativeEditor {
+@@ -142,6 +194,9 @@ impl NativeEditor {
              undo: VecDeque::new(),
              redo: Vec::new(),
              history_capacity,
@@ -3126,7 +3562,7 @@ index 4da0072..9dabe3c 100644
              composition: None,
              next_composition_id: 1,
          })
-@@ -151,6 +205,11 @@ impl NativeEditor {
+@@ -151,6 +206,11 @@ impl NativeEditor {
          &self.session
      }
  
@@ -3138,7 +3574,7 @@ index 4da0072..9dabe3c 100644
      /// Keep history and selection while replacing fonts; finish IME first.
      pub fn set_font_sources(
          &mut self,
-@@ -171,6 +230,11 @@ impl NativeEditor {
+@@ -171,6 +231,11 @@ impl NativeEditor {
      ) -> Result<super::save::PreparedSave, NativeHostError> {
          self.require_no_composition()?;
          match format {
@@ -3150,7 +3586,7 @@ index 4da0072..9dabe3c 100644
              super::save::NativeSaveFormat::Hwp => self
                  .session
                  .prepare_save_with_caret(format, &self.selection.focus),
-@@ -196,6 +260,22 @@ impl NativeEditor {
+@@ -196,6 +261,22 @@ impl NativeEditor {
          &self.selection
      }
  
@@ -3173,7 +3609,7 @@ index 4da0072..9dabe3c 100644
      pub fn can_undo(&self) -> bool {
          self.composition.is_none() && !self.undo.is_empty()
      }
-@@ -231,12 +311,45 @@ impl NativeEditor {
+@@ -231,12 +312,45 @@ impl NativeEditor {
          self.require_no_composition()?;
          Self::validate_selection(&self.session.core, &selection)?;
          self.selection = selection;
@@ -3182,9 +3618,9 @@ index 4da0072..9dabe3c 100644
 +            // The caret left the place the format was chosen for.
 +            self.typing = None;
 +        }
-         Ok(self.outcome(false, false))
-     }
- 
++        Ok(self.outcome(false, false))
++    }
++
 +    /// SsGi patch: like [`Self::set_selection`]. With `line_end` a focus where a
 +    /// line wraps stands at the end of that line.
 +    pub fn set_selection_on_line(
@@ -3197,9 +3633,9 @@ index 4da0072..9dabe3c 100644
 +        if line_end {
 +            self.stand_at_line_end();
 +        }
-+        Ok(self.outcome(false, false))
-+    }
-+
+         Ok(self.outcome(false, false))
+     }
+ 
 +    /// Draw the focus at the end of its line if a line wraps there.
 +    pub(super) fn stand_at_line_end(&mut self) {
 +        let focus = &self.selection.focus;
@@ -3221,7 +3657,7 @@ index 4da0072..9dabe3c 100644
      pub fn replace_selection(
          &mut self,
          expected_revision: u64,
-@@ -262,12 +375,112 @@ impl NativeEditor {
+@@ -262,32 +376,150 @@ impl NativeEditor {
              self.selection = selection_after;
              return Ok(self.outcome(false, false));
          }
@@ -3235,7 +3671,7 @@ index 4da0072..9dabe3c 100644
      }
  
 +    /// The format chosen for text typed at the caret, while the caret stays there.
-+    fn typing_format(&self) -> Option<&Map<String, Value>> {
++    pub(super) fn typing_format(&self) -> Option<&Map<String, Value>> {
 +        self.typing
 +            .as_ref()
 +            .filter(|typing| {
@@ -3293,7 +3729,7 @@ index 4da0072..9dabe3c 100644
 +        Ok(outcome)
 +    }
 +
-+    fn set_typing_format(&mut self, props: Option<Map<String, Value>>) {
++    pub(super) fn set_typing_format(&mut self, props: Option<Map<String, Value>>) {
 +        self.typing = props.map(|props| TypingFormat {
 +            revision: self.session.revision(),
 +            position: self.selection.focus.clone(),
@@ -3311,7 +3747,10 @@ index 4da0072..9dabe3c 100644
 +        self.session.check_revision(expected_revision)?;
 +        let spans = target_spans(&self.session.core, &self.selection, block)?;
 +        let typing = self.typing_format().filter(|_| block.is_none());
-+        format_summary(&self.session.core, &spans, typing)
++        let mut summary = format_summary(&self.session.core, &spans, typing)?;
++        let targets: Vec<_> = spans.into_iter().map(|span| span.at).collect();
++        summary["list"] = list_state(&self.session.core, &targets)?;
++        Ok(summary)
 +    }
 +
 +    /// Replace text and give what was typed the format chosen for it.
@@ -3335,8 +3774,35 @@ index 4da0072..9dabe3c 100644
      pub(super) fn check_edit_ready(&self, expected_revision: u64) -> Result<(), NativeHostError> {
          self.session.check_revision(expected_revision)?;
          self.require_no_composition()?;
-@@ -283,11 +496,10 @@ impl NativeEditor {
+         Self::validate_selection(&self.session.core, &self.selection)
+     }
+ 
+-    /// Commit one known-changing action. The closure can mutate only the core;
+-    /// editor selection/history are published after every fallible step succeeds.
+-    /// This does not rewind the core's already-emitted event log on rollback.
++    /// Commit one known-changing action. Later list items whose numbers became
++    /// longer or shorter get new lines.
+     pub(super) fn edit_transaction(
+         &mut self,
+         expected_revision: u64,
          edit: impl FnOnce(&mut DocumentCore) -> Result<NativeTextSelection, NativeHostError>,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        let start = Self::ordered(&self.selection).0.clone();
++        let numbers = marker_lengths(&self.session.core);
++        self.transaction(expected_revision, |core| {
++            let selection = edit(core)?;
++            relay_renumbered(core, &numbers, &start, &selection.focus)?;
++            Ok(selection)
++        })
++    }
++
++    /// The closure can mutate only the core; editor selection/history are published
++    /// after every fallible step succeeds.
++    /// This does not rewind the core's already-emitted event log on rollback.
++    pub(super) fn transaction(
++        &mut self,
++        expected_revision: u64,
++        edit: impl FnOnce(&mut DocumentCore) -> Result<NativeTextSelection, NativeHostError>,
      ) -> Result<NativeEditOutcome, NativeHostError> {
          self.check_edit_ready(expected_revision)?;
 -        Self::check_body_text_span(&self.session.core, &self.selection)?;
@@ -3348,7 +3814,7 @@ index 4da0072..9dabe3c 100644
          let result = edit(&mut self.session.core).and_then(|selection| {
              Self::validate_selection(&self.session.core, &selection)?;
              Ok(selection)
-@@ -323,6 +535,8 @@ impl NativeEditor {
+@@ -323,6 +555,8 @@ impl NativeEditor {
          })?;
          let original_text = self.selected_text(&self.selection);
          let before = self.session.core.save_snapshot_native();
@@ -3357,7 +3823,7 @@ index 4da0072..9dabe3c 100644
          self.composition = Some(Composition {
              id: self.next_composition_id,
              before,
-@@ -331,6 +545,8 @@ impl NativeEditor {
+@@ -331,6 +565,8 @@ impl NativeEditor {
              original_text,
              preview_text: None,
              changed: false,
@@ -3366,7 +3832,7 @@ index 4da0072..9dabe3c 100644
          });
          self.next_composition_id = next_id;
          Ok(self.outcome(false, false))
-@@ -353,6 +569,8 @@ impl NativeEditor {
+@@ -353,6 +589,8 @@ impl NativeEditor {
          let selection_before = composition.replacement_range.clone();
          let selection_after = Self::replacement_end(&selection_before, text)?;
          let before = composition.before;
@@ -3375,22 +3841,36 @@ index 4da0072..9dabe3c 100644
          let changed = text != composition.original_text;
          let needs_mutation = changed || composition.changed;
          if needs_mutation {
-@@ -366,7 +584,13 @@ impl NativeEditor {
+@@ -365,11 +603,24 @@ impl NativeEditor {
+                 .restore_snapshot_native(before)
                  .map_err(NativeHostError::from)
                  .and_then(|_| {
-                     if changed {
+-                    if changed {
 -                        Self::apply_replacement(&mut self.session.core, &selection_before, text)
-+                        Self::apply_typed(
-+                            &mut self.session.core,
-+                            &selection_before,
-+                            text,
-+                            exited_field,
-+                            typing.as_ref(),
-+                        )
-                     } else {
-                         Ok(())
+-                    } else {
+-                        Ok(())
++                    if !changed {
++                        return Ok(());
                      }
-@@ -429,6 +653,7 @@ impl NativeEditor {
++                    let core = &mut self.session.core;
++                    let (start, end) = Self::ordered(&selection_before);
++                    // Replacing several paragraphs changes the numbers behind them.
++                    let numbers =
++                        (leaf_index(start) != leaf_index(end)).then(|| marker_lengths(core));
++                    Self::apply_typed(
++                        core,
++                        &selection_before,
++                        text,
++                        exited_field,
++                        typing.as_ref(),
++                    )?;
++                    numbers.map_or(Ok(()), |numbers| {
++                        relay_renumbered(core, &numbers, start, &selection_after.focus)
++                    })
+                 })
+                 .and_then(|_| self.session.did_mutate().map(|_| ()));
+             if let Err(error) = result {
+@@ -429,6 +680,7 @@ impl NativeEditor {
          }
          let composition = self.composition.take().expect("validated composition");
          self.selection = composition.selection_before;
@@ -3398,7 +3878,7 @@ index 4da0072..9dabe3c 100644
          self.session.core.discard_snapshot_native(before);
          Ok(self.outcome(changed, false))
      }
-@@ -460,6 +685,7 @@ impl NativeEditor {
+@@ -460,6 +712,7 @@ impl NativeEditor {
          self.session.core.restore_snapshot_native(entry.before)?;
          self.session.did_mutate()?;
          let entry = self.undo.pop_back().expect("checked history entry");
@@ -3406,7 +3886,7 @@ index 4da0072..9dabe3c 100644
          self.selection = entry.selection_before.clone();
          self.redo.push(entry);
          Ok(self.outcome(true, true))
-@@ -475,11 +701,32 @@ impl NativeEditor {
+@@ -475,11 +728,32 @@ impl NativeEditor {
          self.session.core.restore_snapshot_native(entry.after)?;
          self.session.did_mutate()?;
          let entry = self.redo.pop().expect("checked history entry");
@@ -3439,7 +3919,7 @@ index 4da0072..9dabe3c 100644
      pub fn clear_history(
          &mut self,
          expected_revision: u64,
-@@ -538,10 +785,13 @@ impl NativeEditor {
+@@ -538,10 +812,13 @@ impl NativeEditor {
              })
      }
  
@@ -3456,7 +3936,7 @@ index 4da0072..9dabe3c 100644
              ));
          }
          Ok(())
-@@ -551,12 +801,7 @@ impl NativeEditor {
+@@ -551,12 +828,7 @@ impl NativeEditor {
          core: &DocumentCore,
          selection: &NativeTextSelection,
      ) -> Result<(), NativeHostError> {
@@ -3470,7 +3950,7 @@ index 4da0072..9dabe3c 100644
          for position in [&selection.anchor, &selection.focus] {
              core.validate_native_text_position(position)
                  .map_err(|error| NativeHostError::InvalidArgument(error.to_string()))?;
-@@ -566,24 +811,22 @@ impl NativeEditor {
+@@ -566,24 +838,22 @@ impl NativeEditor {
                  "cross-section text replacement is not supported".into(),
              ));
          }
@@ -3504,7 +3984,7 @@ index 4da0072..9dabe3c 100644
          {
              (&selection.anchor, &selection.focus)
          } else {
-@@ -591,34 +834,6 @@ impl NativeEditor {
+@@ -591,34 +861,6 @@ impl NativeEditor {
          }
      }
  
@@ -3539,7 +4019,7 @@ index 4da0072..9dabe3c 100644
      fn replacement_end(
          selection: &NativeTextSelection,
          text: &str,
-@@ -637,72 +852,99 @@ impl NativeEditor {
+@@ -637,72 +879,99 @@ impl NativeEditor {
          })
      }
  
@@ -3683,7 +4163,7 @@ index 4da0072..9dabe3c 100644
      }
  
      fn rollback_and_discard(
-@@ -711,7 +953,7 @@ impl NativeEditor {
+@@ -711,7 +980,7 @@ impl NativeEditor {
          original_error: NativeHostError,
      ) -> NativeHostError {
          let restored = self.session.core.restore_snapshot_native(snapshot);
@@ -3692,7 +4172,7 @@ index 4da0072..9dabe3c 100644
          match restored {
              Ok(_) => original_error,
              Err(error) => NativeHostError::Core(error),
-@@ -719,19 +961,66 @@ impl NativeEditor {
+@@ -719,19 +988,66 @@ impl NativeEditor {
      }
  
      fn record(&mut self, entry: HistoryEntry) {
@@ -3763,7 +4243,7 @@ index 4da0072..9dabe3c 100644
      }
  
      fn discard_history(&mut self) {
-@@ -743,13 +1032,341 @@ impl NativeEditor {
+@@ -743,13 +1059,341 @@ impl NativeEditor {
          }
      }
  
@@ -3780,9 +4260,9 @@ index 4da0072..9dabe3c 100644
              history_changed,
              composition_id: self.composition_id(),
 +            at_line_end: self.caret_is(CaretSideKind::LineEnd),
-+        }
-+    }
-+}
+         }
+     }
+ }
 +
 +// --- Containers (SsGi patch) -------------------------------------------------
 +//
@@ -3903,7 +4383,7 @@ index 4da0072..9dabe3c 100644
 +                    && a_leaf.cell == b_leaf.cell
 +            }
 +            _ => false,
-         }
++        }
 +}
 +
 +fn outside_document() -> NativeHostError {
@@ -4103,15 +4583,15 @@ index 4da0072..9dabe3c 100644
 +            Some(cell),
 +            true,
 +        )?;
-     }
++    }
 +    Ok(())
- }
++}
 diff --git a/src/native_host/format_command.rs b/src/native_host/format_command.rs
 new file mode 100644
-index 0000000..8a58b90
+index 0000000..9ba02dc
 --- /dev/null
 +++ b/src/native_host/format_command.rs
-@@ -0,0 +1,757 @@
+@@ -0,0 +1,819 @@
 +//! 글자·문단 모양 바꾸기와 읽기 (SsGi 패치).
 +//!
 +//! 문서 코어의 서식 함수는 문단 하나마다 문서의 모든 모양을 다시 해석해서, 셀이 수백 개인 표에는
@@ -4159,9 +4639,20 @@ index 0000000..8a58b90
 +/// 문단 하나에서 모양을 바꿀 글자 구간. 문서 코어처럼 글자 번호로 센다.
 +pub(super) struct Span {
 +    /// 문단의 자리 (칸은 0).
-+    at: NativeTextPosition,
++    pub at: NativeTextPosition,
 +    start: usize,
 +    end: usize,
++}
++
++impl Span {
++    /// 글자는 고르지 않고 문단만 가리킨다.
++    pub(super) fn paragraph(at: NativeTextPosition) -> Self {
++        Self {
++            at,
++            start: 0,
++            end: 0,
++        }
++    }
 +}
 +
 +/// 모양을 바꿀 구간: 셀 블록이 있으면 그 셀들의 문단 전체, 없으면 선택 영역.
@@ -4219,8 +4710,15 @@ index 0000000..8a58b90
 +}
 +
 +fn paragraph<'a>(core: &'a DocumentCore, span: &Span) -> Result<&'a Paragraph, NativeHostError> {
-+    container_paragraphs(core, &span.at)?
-+        .get(leaf_index(&span.at) as usize)
++    paragraph_at(core, &span.at)
++}
++
++pub(super) fn paragraph_at<'a>(
++    core: &'a DocumentCore,
++    at: &NativeTextPosition,
++) -> Result<&'a Paragraph, NativeHostError> {
++    container_paragraphs(core, at)?
++        .get(leaf_index(at) as usize)
 +        .ok_or_else(|| NativeHostError::InvalidArgument("paragraph is outside the document".into()))
 +}
 +
@@ -4465,7 +4963,17 @@ index 0000000..8a58b90
 +        .remove("lineSpacingDelta")
 +        .and_then(|value| value.as_i64())
 +        .map_or(0, |value| value.clamp(-500, 500) as i32);
-+    let mods = parse_para_shape_mods(&Value::Object(props).to_string());
++    let mut mods = parse_para_shape_mods(&Value::Object(props).to_string());
++    let info = &core.document().doc_info;
++    let definitions = match mods.head_type {
++        Some(HeadType::Number) => info.numberings.len(),
++        Some(HeadType::Bullet) => info.bullets.len(),
++        _ => usize::from(u16::MAX),
++    };
++    if usize::from(mods.numbering_id.unwrap_or(0)) > definitions {
++        // 모양을 복사한 뒤 되돌려서 그 번호 정의가 사라졌다.
++        (mods.head_type, mods.numbering_id, mods.para_level) = (None, None, None);
++    }
 +    let change = |base: &ParaShape| {
 +        let mut shape = mods.apply_to(base);
 +        if spacing_delta != 0 && shape.line_spacing_type == LineSpacingType::Percent {
@@ -4485,44 +4993,15 @@ index 0000000..8a58b90
 +    let mut ids: HashMap<u16, u16> = HashMap::new();
 +    for span in spans {
 +        let base = paragraph(core, span)?.para_shape_id;
-+        let shapes = &mut core.document.doc_info.para_shapes;
 +        let new = match ids.get(&base) {
 +            Some(&new) => new,
 +            None => {
-+                let shape = change(
-+                    shapes
-+                        .get(usize::from(base))
-+                        .unwrap_or(&ParaShape::default()),
-+                );
-+                let new = shapes.iter().position(|other| *other == shape);
-+                let new = new.unwrap_or_else(|| {
-+                    shapes.push(shape);
-+                    shapes.len() - 1
-+                });
-+                let new = u16::try_from(new).map_err(|_| {
-+                    NativeHostError::LimitExceeded(
-+                        "the document has too many paragraph shapes".into(),
-+                    )
-+                })?;
++                let new = add_para_shape(core, change(&para_shape(core, base)))?;
 +                ids.insert(base, new);
 +                new
 +            }
 +        };
-+        let indent = |id: u16| shapes.get(usize::from(id)).map_or(0, |shape| shape.indent);
-+        let (old_indent, new_indent) = (indent(base), indent(new));
-+        if !span.at.cell_path.is_empty() {
-+            // 쪽에 걸쳐 나뉜 셀은 첫 줄의 저장 위치에 문단 앞 간격이 들어 있다.
-+            core.restamp_cell_format_origin_by_path(
-+                span.at.section as usize,
-+                span.at.paragraph as usize,
-+                &core_path(&span.at),
-+                base,
-+                new,
-+            )?;
-+        }
-+        let paragraph = paragraph_mut(core, span)?;
-+        paragraph.para_shape_id = new;
-+        restamp_indentation(&mut paragraph.line_segs, old_indent, new_indent);
++        set_para_shape(core, span, new)?;
 +    }
 +    core.document.doc_info.raw_stream_dirty = true;
 +    let changes_lines = spacing_delta != 0
@@ -4541,6 +5020,58 @@ index 0000000..8a58b90
 +    lay_out(core, spans, changes_lines, moves)
 +}
 +
++pub(super) fn para_shape(core: &DocumentCore, id: u16) -> ParaShape {
++    let shapes = &core.document().doc_info.para_shapes;
++    shapes.get(usize::from(id)).cloned().unwrap_or_default()
++}
++
++/// 문서에 있는 같은 모양의 번호. 없으면 넣는다.
++pub(super) fn add_para_shape(
++    core: &mut DocumentCore,
++    shape: ParaShape,
++) -> Result<u16, NativeHostError> {
++    let shapes = &mut core.document.doc_info.para_shapes;
++    let index = match shapes.iter().position(|other| *other == shape) {
++        Some(index) => index,
++        None => {
++            shapes.push(shape);
++            shapes.len() - 1
++        }
++    };
++    u16::try_from(index).map_err(|_| {
++        NativeHostError::LimitExceeded("the document has too many paragraph shapes".into())
++    })
++}
++
++/// 문단의 모양을 바꾼다. 줄은 부르는 쪽이 [`lay_out`] 이나 [`reflow`] 로 다시 짠다.
++pub(super) fn set_para_shape(
++    core: &mut DocumentCore,
++    span: &Span,
++    new: u16,
++) -> Result<(), NativeHostError> {
++    let base = paragraph(core, span)?.para_shape_id;
++    let (old, shape) = (para_shape(core, base), para_shape(core, new));
++    if !span.at.cell_path.is_empty() {
++        // 쪽에 걸쳐 나뉜 셀은 첫 줄의 저장 위치에 문단 앞 간격이 들어 있다.
++        core.restamp_cell_format_origin_by_path(
++            span.at.section as usize,
++            span.at.paragraph as usize,
++            &core_path(&span.at),
++            base,
++            new,
++        )?;
++    }
++    let paragraph = paragraph_mut(core, span)?;
++    paragraph.para_shape_id = new;
++    restamp_indentation(&mut paragraph.line_segs, old.indent, shape.indent);
++    let head = |shape: &ParaShape| (shape.head_type, shape.numbering_id, shape.para_level);
++    if head(&old) != head(&shape) {
++        // 저장된 줄은 번호가 차지하는 자리를 모른다.
++        paragraph.invalidate_layout_inputs();
++    }
++    Ok(())
++}
++
 +// ───────────────────────────── 다시 짜기 ─────────────────────────────
 +
 +/// 모양을 바꾼 문단들을 다시 짠다. 쪽 나누기는 부르는 쪽이 `batched` 로 묶어 한 번만 한다.
@@ -4551,6 +5082,16 @@ index 0000000..8a58b90
 +    moves: bool,
 +) -> Result<(), NativeHostError> {
 +    core.rebuild_resolved_styles();
++    reflow(core, spans, changes_lines, moves)
++}
++
++/// 모양을 다시 해석한 뒤에, 문단들의 줄을 다시 짠다.
++pub(super) fn reflow(
++    core: &mut DocumentCore,
++    spans: &[Span],
++    changes_lines: bool,
++    moves: bool,
++) -> Result<(), NativeHostError> {
 +    let hwp3_layout = core.document.layout_profile().hwp3_layout();
 +    for span in spans {
 +        let (section, body) = (span.at.section as usize, span.at.paragraph as usize);
@@ -4664,7 +5205,7 @@ index 0000000..8a58b90
 +}
 +
 +/// 모두에게 같은 값만 남긴다.
-+fn common(mut values: impl Iterator<Item = Map<String, Value>>) -> Map<String, Value> {
++pub(super) fn common(mut values: impl Iterator<Item = Map<String, Value>>) -> Map<String, Value> {
 +    let Some(mut result) = values.next() else {
 +        return Map::new();
 +    };
@@ -4675,7 +5216,7 @@ index 0000000..8a58b90
 +}
 +
 +/// [`CharChange`] 가 받는 이름과 단위로 적은 글자 모양.
-+fn char_values(core: &DocumentCore, shape: &CharShape) -> Map<String, Value> {
++pub(super) fn char_values(core: &DocumentCore, shape: &CharShape) -> Map<String, Value> {
 +    let font = |language: usize| {
 +        core.document()
 +            .doc_info
@@ -4780,6 +5321,7 @@ index 0000000..8a58b90
 +        "autoSpaceKrNum": bit(shape.attr2, 5),
 +        "headType": head,
 +        "paraLevel": shape.para_level,
++        "numberingId": shape.numbering_id,
 +    });
 +    match values {
 +        Value::Object(values) => values,
@@ -4929,21 +5471,1567 @@ index 682b5dc..8cb46c5 100644
              .checked_sub(expected.context.text.chars().count())
              .and_then(|value| value.checked_add(result.chars().count()))
              .ok_or_else(|| limit("IME paragraph length overflow"))?;
+diff --git a/src/native_host/list_command.rs b/src/native_host/list_command.rs
+new file mode 100644
+index 0000000..2cd3f93
+--- /dev/null
++++ b/src/native_host/list_command.rs
+@@ -0,0 +1,1533 @@
++//! 글머리표와 문단 번호 (SsGi 패치).
++//!
++//! 목록은 따로 저장되지 않는다. 문단 모양이 글머리표나 번호 정의를 가리키고, 같은 번호 정의를 가리키는
++//! 문단들이 문서 순서로 이어서 세는 한 목록이다. 그래서 "새 번호로 시작"은 정의를 하나 더 만들어 그
++//! 문단과 뒤의 문단들이 그것을 가리키게 하는 일이다. 한글도 이렇게 저장한다.
++//!
++//! 정의의 기본값(속성, 본문과의 간격 50%)은 한글이 저장한 문서에서 가져왔다.
++
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Map, Value};
++
++use crate::document_core::native_interaction::{NativeCellPathEntry, NativeTextPosition};
++use crate::model::control::Control;
++use crate::model::paragraph::{NumberingMarker, Paragraph};
++use crate::model::style::{
++    Bullet, HeadType, Numbering, NumberingHead, ParaShape, NUMBERING_LEVELS,
++};
++use crate::renderer::layout::{
++    expand_numbering_format, map_pua_bullet_char, resolve_numbering_id, NumberingState,
++};
++use crate::DocumentCore;
++
++use super::editor::{
++    at_leaf, container_paragraphs, container_paragraphs_mut, leaf_index, same_container,
++    NativeEditOutcome, NativeEditor,
++};
++use super::format_command::{
++    add_para_shape, char_values, common, para_shape, paragraph_at, reflow, set_para_shape,
++    target_spans, Span,
++};
++use super::table_command::{batched, NativeCellBlock};
++use super::NativeHostError;
++
++/// 문단 머리 정보의 속성 비트.
++const ALIGN: u32 = 0b11;
++const WIDTH_BY_DIGITS: u32 = 1 << 2;
++const AUTO_INDENT: u32 = 1 << 3;
++const DISTANCE_IN_HWPUNIT: u32 = 1 << 4;
++/// 본문과의 간격 (글자 크기에 대한 %).
++const DISTANCE: i16 = 50;
++/// 글자 모양을 따로 정하지 않음: 문단 끝 글자를 따른다.
++const FOLLOWS_TEXT: u32 = u32::MAX;
++/// 한 수준마다 들이는 왼쪽 여백 (10pt). 한글의 개요 1~7 스타일과 같다.
++const LEVEL_MARGIN: i32 = 2000;
++/// 글자 단위(홀수)로 적힌 여백의 한 수준.
++const LEVEL_MARGIN_IN_CHARS: i32 = 400;
++/// 모양이 같은 번호인지 볼 때 견주는 수준. 한글이 만든 문서는 8수준부터 비어 있기도 하다.
++const COMPARED_LEVELS: usize = 7;
++
++/// 수준마다 쓰는 글머리표. 수준을 바꾸면 같은 묶음에서 그 수준의 것을 고른다.
++const BULLET_SETS: [&str; 7] = ["●○■□◆◇", "□○-·", "■●-·", "◆◇-·", "▶▷-·", "•◦▪▫", "-·"];
++
++/// 번호 한 수준의 모양.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct NativeNumberLevel {
++    /// 번호 서식. `^1` 자리에 1수준 번호가 들어간다 (`^1.`, `제^1장`, `^1.^2.`). 10수준은 `^:` 이다.
++    pub format: String,
++    /// 번호 종류 (한글문서파일형식 표 41: 0 아라비아 숫자, 1 원 숫자, 8 가나다 …).
++    pub style: u8,
++}
++
++#[derive(Clone, Debug, PartialEq, Deserialize)]
++#[serde(
++    tag = "type",
++    rename_all = "camelCase",
++    rename_all_fields = "camelCase",
++    deny_unknown_fields
++)]
++pub enum NativeListAction {
++    /// 고른 문단에 글머리표를 붙인다.
++    Bullet { char: char },
++    /// 고른 문단에 번호를 매긴다. `levels` 는 1수준부터다. `whole_list` 면 커서가 든 목록 전체의
++    /// 번호 모양을 바꾼다.
++    Number {
++        levels: Vec<NativeNumberLevel>,
++        #[serde(default)]
++        whole_list: bool,
++    },
++    /// 고른 문단을 목록에서 뺀다.
++    Clear {},
++    /// 수준을 `by` 만큼 내린다(음수면 올린다). 목록이 아닌 문단은 왼쪽 여백만 그만큼 옮긴다.
++    ShiftLevel { by: i8 },
++    /// 첫 문단부터 새 목록을 `start` 번으로 시작한다. 뒤에 이어지던 문단들도 따라온다.
++    Restart { start: u32 },
++    /// 첫 문단과 뒤에 이어지는 문단들을 앞 목록에 잇는다.
++    Continue {},
++    /// 첫 문단이 든 목록의 모양을 그 문단의 수준에서 바꾼다.
++    Customize(NativeListStyle),
++    /// 할 일 글머리표에 체크하거나 뺀다.
++    Check { on: bool },
++}
++
++/// 목록의 한 수준에서 바꿀 것. 비운 항목은 그대로 둔다.
++#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
++pub struct NativeListStyle {
++    /// 번호 서식과 종류 (번호 목록만).
++    pub format: Option<String>,
++    pub style: Option<u8>,
++    /// 본문과의 간격 (글자 크기에 대한 %).
++    pub distance: Option<i16>,
++    /// 번호가 놓이는 칸 안의 정렬: 0 왼쪽, 1 가운데, 2 오른쪽.
++    pub align: Option<u8>,
++    /// 번호가 놓이는 칸을 넓힐 너비 (HWPUNIT).
++    pub width_adjust: Option<i16>,
++    /// 번호나 글머리표의 글자 모양에서 바꿀 것. 크기를 정하지 않으면 본문 크기를 따른다.
++    pub char: Option<Map<String, Value>>,
++    /// 글자 모양을 따로 정하지 않고 본문을 따르게 한다.
++    pub follows_text: bool,
++}
++
++// ───────────────────────────── 목록 문단 ─────────────────────────────
++
++/// 번호나 글머리표가 붙은 문단.
++struct Item {
++    at: NativeTextPosition,
++    head: HeadType,
++    /// 가리키는 정의의 번호 (1부터). 개요는 구역의 개요 번호다.
++    id: u16,
++    level: u8,
++    /// 번호를 세는가. 표만 든 빈 문단처럼 번호가 없는 것은 건너뛴다.
++    is_counted: bool,
++}
++
++/// 문단이 목록에서 차지하는 자리.
++#[derive(Clone, Copy, PartialEq)]
++struct Place {
++    head: HeadType,
++    id: u16,
++    level: u8,
++}
++
++const NO_PLACE: Place = Place {
++    head: HeadType::None,
++    id: 0,
++    level: 0,
++};
++
++fn place_of(core: &DocumentCore, paragraph: &Paragraph) -> Place {
++    let shapes = &core.document().doc_info.para_shapes;
++    shapes
++        .get(usize::from(paragraph.para_shape_id))
++        .filter(|shape| shape.head_type != HeadType::None)
++        .map_or(NO_PLACE, |shape| Place {
++            head: shape.head_type,
++            id: shape.numbering_id,
++            level: shape.para_level,
++        })
++}
++
++/// 본문과 표의 셀 문단을 번호를 세는 순서로 본다.
++fn walk<'a>(
++    core: &'a DocumentCore,
++    visit: &mut dyn FnMut(&'a Paragraph, &dyn Fn() -> NativeTextPosition),
++) {
++    fn cells<'a>(
++        paragraph: &'a Paragraph,
++        (section, body): (u32, u32),
++        path: &mut Vec<NativeCellPathEntry>,
++        visit: &mut dyn FnMut(&'a Paragraph, &dyn Fn() -> NativeTextPosition),
++    ) {
++        visit(paragraph, &|| NativeTextPosition {
++            section,
++            paragraph: body,
++            scalar_offset: 0,
++            cell_path: path.clone(),
++        });
++        for (control, table) in paragraph.controls.iter().enumerate() {
++            let Control::Table(table) = table else {
++                continue;
++            };
++            for (cell, content) in table.cells.iter().enumerate() {
++                for (index, paragraph) in content.paragraphs.iter().enumerate() {
++                    path.push(NativeCellPathEntry {
++                        control: control as u32,
++                        cell: cell as u32,
++                        paragraph: index as u32,
++                    });
++                    cells(paragraph, (section, body), path, visit);
++                    path.pop();
++                }
++            }
++        }
++    }
++    for (section, content) in core.document().sections.iter().enumerate() {
++        for (body, paragraph) in content.paragraphs.iter().enumerate() {
++            cells(
++                paragraph,
++                (section as u32, body as u32),
++                &mut Vec::new(),
++                visit,
++            );
++        }
++    }
++}
++
++/// 문서의 목록 문단들.
++fn items(core: &DocumentCore) -> Vec<Item> {
++    let sections = &core.document().sections;
++    let mut items = Vec::new();
++    walk(core, &mut |paragraph, position| {
++        let place = place_of(core, paragraph);
++        if place.head == HeadType::None {
++            return;
++        }
++        let at = position();
++        let outline = sections[at.section as usize]
++            .section_def
++            .outline_numbering_id;
++        items.push(Item {
++            at,
++            head: place.head,
++            id: resolve_numbering_id(place.head, place.id, outline),
++            level: place.level,
++            is_counted: matches!(paragraph.numbering_marker, NumberingMarker::Text(..)),
++        });
++    });
++    items
++}
++
++fn is_outline_definition(core: &DocumentCore, id: u16) -> bool {
++    let sections = &core.document().sections;
++    sections
++        .iter()
++        .any(|section| section.section_def.outline_numbering_id == id)
++}
++
++fn numbering(core: &DocumentCore, id: u16) -> Option<&Numbering> {
++    let numberings = &core.document().doc_info.numberings;
++    numberings.get(usize::from(id).checked_sub(1)?)
++}
++
++fn bullet(core: &DocumentCore, id: u16) -> Option<&Bullet> {
++    let bullets = &core.document().doc_info.bullets;
++    bullets.get(usize::from(id).checked_sub(1)?)
++}
++
++/// `index` 번째 문단이 그 목록에서 받은 번호들 (수준마다).
++fn numbers_at(core: &DocumentCore, items: &[Item], index: usize) -> [u32; NUMBERING_LEVELS] {
++    let mut state = NumberingState::default();
++    let mut counters = [0; NUMBERING_LEVELS];
++    for item in items[..=index].iter().filter(|item| item.is_counted) {
++        counters = match item.head {
++            HeadType::Number => state.advance(item.id, item.level, None),
++            HeadType::Outline => {
++                let continues = numbering(core, item.id).is_some_and(|n| n.start_number == 0);
++                state.advance_outline(item.id, item.level, None, continues)
++            }
++            _ => continue,
++        };
++    }
++    let starts = numbering(core, items[index].id).map_or([1; NUMBERING_LEVELS], |numbering| {
++        numbering.level_start_numbers
++    });
++    std::array::from_fn(|level| (starts[level] + counters[level]).saturating_sub(1))
++}
++
++// ───────────────────────────── 정의 ─────────────────────────────
++
++fn checked_levels(levels: &[NativeNumberLevel]) -> Result<(), NativeHostError> {
++    let fits = |level: &NativeNumberLevel| level.style <= 16 && is_format(&level.format);
++    if levels.is_empty() || levels.len() > NUMBERING_LEVELS || !levels.iter().all(fits) {
++        return Err(NativeHostError::InvalidArgument(
++            "a numbering needs 1 to 10 levels with short formats".into(),
++        ));
++    }
++    Ok(())
++}
++
++fn is_format(format: &str) -> bool {
++    format.chars().count() <= 60 && !format.contains(char::is_control)
++}
++
++fn new_numbering(levels: &[NativeNumberLevel]) -> Numbering {
++    let mut numbering = Numbering {
++        start_number: 1,
++        level_start_numbers: [1; NUMBERING_LEVELS],
++        ..Default::default()
++    };
++    for head in &mut numbering.heads {
++        *head = NumberingHead {
++            attr: WIDTH_BY_DIGITS | AUTO_INDENT,
++            text_distance: DISTANCE,
++            char_shape_id: FOLLOWS_TEXT,
++            ..Default::default()
++        };
++    }
++    set_levels(&mut numbering, levels);
++    numbering
++}
++
++fn set_levels(numbering: &mut Numbering, levels: &[NativeNumberLevel]) {
++    for (index, level) in levels.iter().enumerate() {
++        numbering.level_formats[index] = level.format.clone();
++        set_number_style(&mut numbering.heads[index], level.style);
++    }
++    forget_source(numbering);
++}
++
++fn set_number_style(head: &mut NumberingHead, style: u8) {
++    head.number_format = style;
++    head.attr = (head.attr & !(0x1f << 5)) | (u32::from(style) << 5);
++}
++
++/// 고친 정의는 원본 그대로 저장할 수 없다.
++fn forget_source(numbering: &mut Numbering) {
++    numbering.raw_data = None;
++    numbering.raw_para_heads = None;
++}
++
++fn looks_like(numbering: &Numbering, levels: &[NativeNumberLevel]) -> bool {
++    levels
++        .iter()
++        .take(COMPARED_LEVELS)
++        .enumerate()
++        .all(|(index, level)| {
++            numbering.level_formats[index] == level.format
++                && numbering.heads[index].number_format == level.style
++        })
++}
++
++/// 새 목록이 쓸 번호 정의를 문서에 넣는다. 아무도 쓰지 않는 같은 정의가 있으면 그것을 쓴다.
++fn add_numbering(
++    core: &mut DocumentCore,
++    items: &[Item],
++    numbering: Numbering,
++) -> Result<u16, NativeHostError> {
++    let same = |other: &Numbering| {
++        other.start_number == numbering.start_number
++            && other.level_start_numbers == numbering.level_start_numbers
++            && other.level_formats == numbering.level_formats
++            && (other.heads.iter().zip(&numbering.heads)).all(|(a, b)| {
++                (a.attr, a.width_adjust, a.text_distance, a.char_shape_id)
++                    == (b.attr, b.width_adjust, b.text_distance, b.char_shape_id)
++            })
++    };
++    let info = &core.document().doc_info;
++    let in_styles = |id: u16| {
++        info.styles.iter().any(|style| {
++            let shape = info.para_shapes.get(usize::from(style.para_shape_id));
++            shape.is_some_and(|shape| shape.numbering_id == id)
++        })
++    };
++    let is_free = |id: u16| {
++        !items
++            .iter()
++            .any(|item| item.head != HeadType::Bullet && item.id == id)
++            && !is_outline_definition(core, id)
++            && !in_styles(id)
++    };
++    let found = info
++        .numberings
++        .iter()
++        .enumerate()
++        .find_map(|(index, other)| {
++            let id = index as u16 + 1;
++            (same(other) && is_free(id)).then_some(id)
++        });
++    if let Some(id) = found {
++        return Ok(id);
++    }
++    let numberings = &mut core.document.doc_info.numberings;
++    numberings.push(numbering);
++    definition_id(numberings.len())
++}
++
++fn definition_id(count: usize) -> Result<u16, NativeHostError> {
++    u16::try_from(count).map_err(|_| {
++        NativeHostError::LimitExceeded("the document has too many list definitions".into())
++    })
++}
++
++fn plain_bullet(char: char) -> Bullet {
++    Bullet {
++        attr: AUTO_INDENT,
++        text_distance: DISTANCE,
++        char_shape_id: FOLLOWS_TEXT,
++        bullet_char: char,
++        ..Default::default()
++    }
++}
++
++/// 글머리표는 세지 않으므로 같은 정의를 얼마든지 함께 쓴다.
++fn add_bullet(core: &mut DocumentCore, bullet: Bullet) -> Result<u16, NativeHostError> {
++    let key = |bullet: &Bullet| {
++        (
++            (bullet.attr, bullet.width_adjust, bullet.text_distance),
++            (
++                bullet.char_shape_id,
++                bullet.bullet_char,
++                bullet.check_bullet_char,
++            ),
++            (bullet.image_bullet, bullet.image_data),
++        )
++    };
++    let bullets = &mut core.document.doc_info.bullets;
++    if let Some(index) = bullets.iter().position(|other| key(other) == key(&bullet)) {
++        return definition_id(index + 1);
++    }
++    bullets.push(bullet);
++    let count = bullets.len();
++    core.document.doc_info.bullet_count = count as u32;
++    definition_id(count)
++}
++
++/// 할 일 글머리표. 한글에서도 그대로 보이도록 체크 상태마다 다른 글자를 쓴다.
++const TO_DO: [char; 2] = ['☐', '☑'];
++
++/// `from` 수준의 글머리표를 `to` 수준으로 옮겼을 때 쓸 글자. 여러 묶음에 든 글자면 `around` 의
++/// (수준, 글머리표)와 가장 많이 맞는 묶음을 따른다.
++fn bullet_char_at(char: char, from: u8, to: u8, around: &[(u8, char)]) -> char {
++    let at = |set: &str, level: u8| {
++        let count = set.chars().count();
++        set.chars().nth(usize::from(level) % count)
++    };
++    let fits = |set: &str| {
++        let same = |&&(level, char): &&(u8, char)| at(set, level) == Some(char);
++        around.iter().filter(same).count()
++    };
++    let mut best: Option<&str> = None;
++    for set in BULLET_SETS {
++        let is_better = best.is_none_or(|best| fits(set) > fits(best));
++        if at(set, from) == Some(char) && is_better {
++            best = Some(set);
++        }
++    }
++    best.and_then(|set| at(set, to)).unwrap_or(char)
++}
++
++// ───────────────────────────── 문단 바꾸기 ─────────────────────────────
++
++/// 번호마다의 글자 수. 이것이 달라지면 번호가 차지하는 자리가 달라져 줄을 다시 짜야 한다.
++pub(super) fn marker_lengths(core: &DocumentCore) -> Vec<usize> {
++    let mut lengths = Vec::new();
++    walk(core, &mut |paragraph, _| {
++        let marker = paragraph.numbering_marker.text();
++        lengths.push(marker.map_or(0, |text| text.chars().count()));
++    });
++    lengths
++}
++
++/// 글을 고쳐서 뒤 문단들의 번호가 길어지거나 짧아졌으면(9. → 10.) 그 줄을 다시 짠다.
++/// `before` 는 고치기 전의 번호 길이, `start` 와 `end` 는 고친 첫 문단과 마지막 문단이다.
++pub(super) fn relay_renumbered(
++    core: &mut DocumentCore,
++    before: &[usize],
++    start: &NativeTextPosition,
++    end: &NativeTextPosition,
++) -> Result<(), NativeHostError> {
++    let after = marker_lengths(core);
++    if after == before || after.iter().all(|&length| length == 0) {
++        return Ok(());
++    }
++    let (start, end) = (
++        at_leaf(start, leaf_index(start), 0),
++        at_leaf(end, leaf_index(end), 0),
++    );
++    let mut positions = Vec::with_capacity(after.len());
++    walk(core, &mut |_, position| positions.push(position()));
++    let find = |at: &NativeTextPosition| positions.iter().position(|position| position == at);
++    let Some(last) = find(&end) else {
++        return Ok(());
++    };
++    let first = find(&start).map_or(last, |first| first.min(last));
++    let is_moved = |index: usize| {
++        let length = after[index];
++        if index <= last {
++            // 나눈 문단은 앞 문단의 번호로 줄을 짰다.
++            return length > 0 && before.get(first) != Some(&length);
++        }
++        // 고친 곳보다 뒤는 끝에서부터 맞춰 본다.
++        let old = before.len().checked_sub(after.len() - index);
++        old.is_some_and(|old| before[old] != length)
++    };
++    let moved = (first..after.len()).filter(|&index| is_moved(index));
++    let spans: Vec<_> = moved
++        .map(|index| Span::paragraph(positions[index].clone()))
++        .collect();
++    if spans.is_empty() {
++        return Ok(());
++    }
++    batched(core, |core| reflow(core, &spans, true, true))
++}
++
++/// 번호를 다시 매기고, 바꾼 문단과 번호의 길이가 달라진 문단을 다시 짠다.
++fn settle(
++    core: &mut DocumentCore,
++    mut changed: Vec<NativeTextPosition>,
++    before: &[usize],
++) -> Result<(), NativeHostError> {
++    core.document.doc_info.raw_stream_dirty = true;
++    core.rebuild_resolved_styles();
++    let after = marker_lengths(core);
++    let mut moved = Vec::new();
++    let mut index = 0;
++    walk(core, &mut |_, position| {
++        if before.get(index) != after.get(index) {
++            moved.push(position());
++        }
++        index += 1;
++    });
++    moved.retain(|at| !changed.contains(at));
++    changed.append(&mut moved);
++    let spans: Vec<_> = changed.into_iter().map(Span::paragraph).collect();
++    reflow(core, &spans, true, true)
++}
++
++/// 문단들을 목록의 새 자리에 놓는다. 수준이 달라지면 왼쪽 여백도 따라간다.
++fn put(
++    core: &mut DocumentCore,
++    places: Vec<(NativeTextPosition, Place)>,
++) -> Result<(), NativeHostError> {
++    let before = marker_lengths(core);
++    let mut known: Vec<(u16, Place, u16)> = Vec::new();
++    for (at, place) in &places {
++        let paragraph = paragraph_at(core, at)?;
++        let (base, style) = (paragraph.para_shape_id, paragraph.style_id);
++        let found = known.iter().find(|(id, to, _)| (*id, to) == (base, place));
++        let new = match found {
++            Some(&(_, _, new)) => new,
++            None => {
++                let new = add_para_shape(core, placed(&para_shape(core, base), *place))?;
++                known.push((base, *place, new));
++                new
++            }
++        };
++        let span = Span::paragraph(at.clone());
++        set_para_shape(core, &span, new)?;
++        follow_outline_style(core, at, usize::from(style), *place)?;
++    }
++    settle(
++        core,
++        places.into_iter().map(|(at, _)| at).collect(),
++        &before,
++    )
++}
++
++fn placed(base: &ParaShape, place: Place) -> ParaShape {
++    let mut shape = base.clone();
++    shape.raw_data = None;
++    let old = if base.head_type == HeadType::None {
++        0
++    } else {
++        i32::from(base.para_level)
++    };
++    shape.margin_left = shifted_margin(base.margin_left, i32::from(place.level) - old);
++    shape.head_type = place.head;
++    shape.numbering_id = place.id;
++    shape.para_level = place.level;
++    shape.checked &= place.head == HeadType::Bullet;
++    let (head, level) = (place.head as u32, u32::from(place.level.min(6)));
++    shape.attr1 = (shape.attr1 & !(0b11111 << 23)) | (head << 23) | (level << 25);
++    shape
++}
++
++fn shifted_margin(margin: i32, levels: i32) -> i32 {
++    // 홀수는 글자 단위다 (`para_margin_hwpunit`).
++    let step = if margin & 1 == 1 {
++        LEVEL_MARGIN_IN_CHARS
++    } else {
++        LEVEL_MARGIN
++    };
++    let moved = margin + step * levels;
++    if levels < 0 {
++        moved.max(margin.min(0))
++    } else {
++        moved
++    }
++}
++
++/// "개요 N" 스타일의 문단은 수준을 바꾸면 그 수준의 스타일로, 목록에서 빼면 바탕글로 바꾼다.
++fn follow_outline_style(
++    core: &mut DocumentCore,
++    at: &NativeTextPosition,
++    style: usize,
++    place: Place,
++) -> Result<(), NativeHostError> {
++    let styles = &core.document().doc_info.styles;
++    let is_outline = |index: usize, level: Option<u8>| {
++        styles.get(index).is_some_and(|style| {
++            let number = style.local_name.strip_prefix("개요").map(str::trim);
++            number
++                .and_then(|number| number.parse::<u8>().ok())
++                .is_some_and(|number| level.is_none_or(|level| number == level + 1))
++        })
++    };
++    if !is_outline(style, None) {
++        return Ok(());
++    }
++    let new = match place.head {
++        HeadType::None => 0,
++        _ => match (0..styles.len()).find(|&index| is_outline(index, Some(place.level))) {
++            Some(index) => index,
++            None => return Ok(()),
++        },
++    };
++    let paragraphs = container_paragraphs_mut(core, at)?;
++    if let Some(paragraph) = paragraphs.get_mut(leaf_index(at) as usize) {
++        paragraph.style_id = new as u8;
++    }
++    Ok(())
++}
++
++// ───────────────────────────── 명령 ─────────────────────────────
++
++/// 목록 명령을 실행한다. 바뀐 것이 없으면 false.
++pub(super) fn run(
++    core: &mut DocumentCore,
++    targets: &[NativeTextPosition],
++    action: NativeListAction,
++) -> Result<bool, NativeHostError> {
++    let Some(first) = targets.first() else {
++        return Ok(false);
++    };
++    match action {
++        NativeListAction::Bullet { char } => put_bullets(core, targets, char),
++        NativeListAction::Number { levels, whole_list } => {
++            checked_levels(&levels)?;
++            if whole_list {
++                restyle_list(core, first, &levels)
++            } else {
++                put_numbers(core, targets, &levels)
++            }
++        }
++        NativeListAction::Clear {} => clear(core, targets),
++        NativeListAction::ShiftLevel { by } => shift_level(core, targets, i32::from(by)),
++        NativeListAction::Restart { start } => restart(core, first, start.clamp(1, 9999)),
++        NativeListAction::Continue {} => continue_previous(core, first),
++        NativeListAction::Customize(style) => customize(core, first, style),
++        NativeListAction::Check { on } => check(core, targets, on),
++    }
++}
++
++fn current(core: &DocumentCore, at: &NativeTextPosition) -> Result<Place, NativeHostError> {
++    Ok(place_of(core, paragraph_at(core, at)?))
++}
++
++/// 놓을 자리가 지금과 다른 문단만 옮긴다.
++fn put_changed(
++    core: &mut DocumentCore,
++    places: Vec<(NativeTextPosition, Place)>,
++) -> Result<bool, NativeHostError> {
++    let mut changes = Vec::new();
++    for (at, place) in places {
++        if current(core, &at)? != place {
++            changes.push((at, place));
++        }
++    }
++    let changed = !changes.is_empty();
++    if changed {
++        put(core, changes)?;
++    }
++    Ok(changed)
++}
++
++fn put_bullets(
++    core: &mut DocumentCore,
++    targets: &[NativeTextPosition],
++    char: char,
++) -> Result<bool, NativeHostError> {
++    if char.is_control() || u32::from(char) > 0xffff {
++        return Err(NativeHostError::InvalidArgument(
++            "a bullet must be one character of the basic plane".into(),
++        ));
++    }
++    let mut places = Vec::new();
++    for at in targets {
++        let place = current(core, at)?;
++        // 이미 글머리표면 간격이나 색 같은 꾸밈은 두고 글자만 바꾼다.
++        let old = bullet(core, place.id).filter(|_| place.head == HeadType::Bullet);
++        let new = old.map_or_else(|| plain_bullet(char), |old| with_char(old, char));
++        places.push((
++            at.clone(),
++            Place {
++                head: HeadType::Bullet,
++                id: add_bullet(core, new)?,
++                level: place.level,
++            },
++        ));
++    }
++    put_changed(core, places)
++}
++
++fn with_char(bullet: &Bullet, char: char) -> Bullet {
++    Bullet {
++        bullet_char: char,
++        check_bullet_char: '\0',
++        image_bullet: 0,
++        image_data: [0; 4],
++        hwpx_image_without_ref: false,
++        ..detached(bullet)
++    }
++}
++
++/// 원본 그대로 저장할 수 없게 고칠 글머리표. HWPX 에서 읽은 그림은 번호를 그림 데이터로 옮긴다.
++fn detached(bullet: &Bullet) -> Bullet {
++    let mut copy = bullet.clone();
++    if let (Some(_), Some(image)) = (&bullet.raw_para_head, bullet.image_reference()) {
++        copy.image_bullet = 1;
++        copy.image_data[3] = image.min(255) as u8;
++    }
++    copy.raw_data = None;
++    copy.raw_para_head = None;
++    copy
++}
++
++fn put_numbers(
++    core: &mut DocumentCore,
++    targets: &[NativeTextPosition],
++    levels: &[NativeNumberLevel],
++) -> Result<bool, NativeHostError> {
++    let list = items(core);
++    let is_target = |at: &NativeTextPosition| targets.contains(at);
++    // 이미 이 모양으로 센 문단들이면 그대로 둔다.
++    let mut all_same = true;
++    for at in targets {
++        let place = current(core, at)?;
++        all_same &= place.head == HeadType::Number
++            && numbering(core, place.id).is_some_and(|n| looks_like(n, levels));
++    }
++    if all_same {
++        return Ok(false);
++    }
++    let others: Vec<_> = list.iter().filter(|item| !is_target(&item.at)).collect();
++    let id = match list_to_join(core, &others, targets, levels)? {
++        Some(id) => id,
++        None => {
++            // 다른 모양으로 세던 목록의 꾸밈은 새 목록에도 남긴다.
++            let place = current(core, &targets[0])?;
++            let old = numbering(core, place.id).filter(|_| place.head == HeadType::Number);
++            let mut new = new_numbering(levels);
++            if let Some(old) = old {
++                let heads = old.heads;
++                for (head, old) in new.heads.iter_mut().zip(heads) {
++                    let style = head.number_format;
++                    *head = old;
++                    set_number_style(head, style);
++                }
++            }
++            add_numbering(core, &list, new)?
++        }
++    };
++    let mut places = Vec::new();
++    for at in targets {
++        let level = current(core, at)?.level;
++        let head = HeadType::Number;
++        places.push((at.clone(), Place { head, id, level }));
++    }
++    put_changed(core, places)
++}
++
++/// 새로 번호를 매길 문단이 이어서 셀 목록.
++///
++/// 모양이 같은 앞 목록이 바로 이어져 있으면 그 목록이다. 사이에 보통 문단이 끼었으면, 제목처럼 띄엄띄엄
++/// 번호를 매기던 목록일 때만 잇는다. "1. 2. 3." 뒤에 글이 있고 다시 번호를 매기면 새 목록이다.
++fn list_to_join(
++    core: &DocumentCore,
++    others: &[&Item],
++    targets: &[NativeTextPosition],
++    levels: &[NativeNumberLevel],
++) -> Result<Option<u16>, NativeHostError> {
++    let (first, last) = (&targets[0], &targets[targets.len() - 1]);
++    let fits = |item: &&&Item| {
++        item.head == HeadType::Number
++            && numbering(core, item.id).is_some_and(|n| looks_like(n, levels))
++    };
++    let paragraphs = container_paragraphs(core, first)?;
++    let place = |leaf: u32| {
++        let paragraph = paragraphs.get(leaf as usize);
++        paragraph.map_or(NO_PLACE, |paragraph| place_of(core, paragraph))
++    };
++    let in_list = |leaf: u32, id: u16| {
++        let place = place(leaf);
++        place.head == HeadType::Number && place.id == id
++    };
++    let leaf = leaf_index(first);
++    let previous = others
++        .iter()
++        .rev()
++        .filter(|item| same_container(&item.at, first) && leaf_index(&item.at) < leaf)
++        .find(fits);
++    if let Some(previous) = previous {
++        let at = leaf_index(&previous.at);
++        let is_adjacent = (at + 1..leaf).all(|between| place(between).head != HeadType::None);
++        let stands_alone = at == 0 || !in_list(at - 1, previous.id);
++        if is_adjacent || stands_alone {
++            return Ok(Some(previous.id));
++        }
++    }
++    let next = at_leaf(last, leaf_index(last) + 1, 0);
++    let next = others.iter().find(|item| item.at == next).filter(fits);
++    Ok(next.map(|item| item.id))
++}
++
++/// 커서가 든 목록 전체의 번호 모양을 바꾼다.
++fn restyle_list(
++    core: &mut DocumentCore,
++    at: &NativeTextPosition,
++    levels: &[NativeNumberLevel],
++) -> Result<bool, NativeHostError> {
++    let id = own_numbering(core, at)?;
++    change_numbering(core, id, |numbering| set_levels(numbering, levels))?;
++    Ok(true)
++}
++
++/// 번호 목록이 구역의 개요와 정의를 함께 쓰면 떼어 낸다. 그래야 목록을 고칠 때 개요가 따라 바뀌지 않는다.
++fn own_numbering(core: &mut DocumentCore, at: &NativeTextPosition) -> Result<u16, NativeHostError> {
++    let items = items(core);
++    let (index, id) = numbered_item(core, &items, at)?;
++    if items[index].head == HeadType::Outline || !is_outline_definition(core, id) {
++        return Ok(id);
++    }
++    let mut own = numbering(core, id).cloned().ok_or_else(not_numbered)?;
++    forget_source(&mut own);
++    own.start_number = own.start_number.max(1);
++    let new = add_numbering(core, &items, own)?;
++    let is_member = |&index: &usize| items[index].head == HeadType::Number && items[index].id == id;
++    let members: Vec<_> = (0..items.len()).filter(is_member).collect();
++    relink(core, &items, &members, new)?;
++    Ok(new)
++}
++
++/// 번호 정의를 고치고 그 번호를 쓰는 문단들을 다시 짠다.
++fn change_numbering(
++    core: &mut DocumentCore,
++    id: u16,
++    change: impl FnOnce(&mut Numbering),
++) -> Result<(), NativeHostError> {
++    let before = marker_lengths(core);
++    let index = usize::from(id).wrapping_sub(1);
++    let numbering = core.document.doc_info.numberings.get_mut(index);
++    let numbering = numbering.ok_or_else(not_numbered)?;
++    change(numbering);
++    forget_source(numbering);
++    let users = items(core)
++        .into_iter()
++        .filter(|item| item.head != HeadType::Bullet && item.id == id)
++        .map(|item| item.at)
++        .collect();
++    settle(core, users, &before)
++}
++
++fn not_numbered() -> NativeHostError {
++    NativeHostError::InvalidArgument("the paragraph is not in a numbered list".into())
++}
++
++/// 번호가 매겨진 문단의 순서와 정의 번호.
++fn numbered_item(
++    core: &DocumentCore,
++    items: &[Item],
++    at: &NativeTextPosition,
++) -> Result<(usize, u16), NativeHostError> {
++    let at = at_leaf(at, leaf_index(at), 0);
++    items
++        .iter()
++        .position(|item| item.at == at && item.head != HeadType::Bullet)
++        .map(|index| (index, items[index].id))
++        .filter(|&(_, id)| numbering(core, id).is_some())
++        .ok_or_else(not_numbered)
++}
++
++fn clear(core: &mut DocumentCore, targets: &[NativeTextPosition]) -> Result<bool, NativeHostError> {
++    let places = targets.iter().map(|at| (at.clone(), NO_PLACE)).collect();
++    put_changed(core, places)
++}
++
++fn shift_level(
++    core: &mut DocumentCore,
++    targets: &[NativeTextPosition],
++    by: i32,
++) -> Result<bool, NativeHostError> {
++    let list = items(core);
++    let mut places = Vec::new();
++    let mut plain = Vec::new();
++    for at in targets {
++        let place = current(core, at)?;
++        if place.head == HeadType::None {
++            plain.push(at.clone());
++            continue;
++        }
++        let level = (i32::from(place.level) + by).clamp(0, NUMBERING_LEVELS as i32 - 1) as u8;
++        let id = match place.head {
++            HeadType::Bullet if level != place.level => {
++                bullet_at_level(core, &list, at, place, level)?
++            }
++            _ => place.id,
++        };
++        places.push((at.clone(), Place { id, level, ..place }));
++    }
++    let moved = put_changed(core, places)?;
++    let margins = shift_margins(core, &plain, by)?;
++    Ok(moved || margins)
++}
++
++/// 글머리표의 수준을 바꿀 때 쓸 정의. 이어진 목록의 그 수준에서 쓰던 것이 있으면 그것을 따른다.
++fn bullet_at_level(
++    core: &mut DocumentCore,
++    items: &[Item],
++    at: &NativeTextPosition,
++    place: Place,
++    level: u8,
++) -> Result<u16, NativeHostError> {
++    let Some(old) = bullet(core, place.id).cloned() else {
++        return Ok(place.id);
++    };
++    let char = map_pua_bullet_char(old.bullet_char);
++    if TO_DO.contains(&char) || old.image_bullet != 0 {
++        return Ok(place.id);
++    }
++    let run = run_of(core, at)?;
++    let leaf = leaf_index(at);
++    let neighbours: Vec<_> = items
++        .iter()
++        .filter(|item| {
++            item.head == HeadType::Bullet
++                && same_container(&item.at, at)
++                && run.contains(&leaf_index(&item.at))
++        })
++        .collect();
++    let used = neighbours.iter().filter(|item| item.level == level);
++    let used = used.min_by_key(|item| {
++        let other = leaf_index(&item.at);
++        (other > leaf, other.abs_diff(leaf))
++    });
++    if let Some(used) = used {
++        return Ok(used.id);
++    }
++    let around: Vec<_> = neighbours
++        .iter()
++        .filter_map(|item| {
++            Some((
++                item.level,
++                map_pua_bullet_char(bullet(core, item.id)?.bullet_char),
++            ))
++        })
++        .collect();
++    let new = bullet_char_at(char, place.level, level, &around);
++    if new == char {
++        return Ok(place.id);
++    }
++    add_bullet(core, with_char(&old, new))
++}
++
++/// 문단이 든, 목록 문단만 이어진 구간 (한 그릇 안의 문단 번호).
++fn run_of(
++    core: &DocumentCore,
++    at: &NativeTextPosition,
++) -> Result<std::ops::RangeInclusive<u32>, NativeHostError> {
++    let paragraphs = container_paragraphs(core, at)?;
++    let is_item = |index: u32| {
++        let paragraph = paragraphs.get(index as usize);
++        paragraph.is_some_and(|paragraph| place_of(core, paragraph).head != HeadType::None)
++    };
++    let (mut first, mut last) = (leaf_index(at), leaf_index(at));
++    while first > 0 && is_item(first - 1) {
++        first -= 1;
++    }
++    while is_item(last + 1) {
++        last += 1;
++    }
++    Ok(first..=last)
++}
++
++fn shift_margins(
++    core: &mut DocumentCore,
++    targets: &[NativeTextPosition],
++    by: i32,
++) -> Result<bool, NativeHostError> {
++    let mut spans = Vec::new();
++    for at in targets {
++        let base = para_shape(core, paragraph_at(core, at)?.para_shape_id);
++        let margin = shifted_margin(base.margin_left, by);
++        if margin == base.margin_left {
++            continue;
++        }
++        let mut shape = base;
++        shape.raw_data = None;
++        shape.margin_left = margin;
++        let new = add_para_shape(core, shape)?;
++        let span = Span::paragraph(at.clone());
++        set_para_shape(core, &span, new)?;
++        spans.push(span);
++    }
++    if spans.is_empty() {
++        return Ok(false);
++    }
++    core.document.doc_info.raw_stream_dirty = true;
++    core.rebuild_resolved_styles();
++    reflow(core, &spans, true, true)?;
++    Ok(true)
++}
++
++/// 그 문단과, 뒤에서 그 번호에 이어지는 문단들. 아래 수준에서 시작하면 위 수준이 나올 때까지다.
++fn followers(items: &[Item], index: usize) -> Vec<usize> {
++    let first = &items[index];
++    items[index..]
++        .iter()
++        .enumerate()
++        .filter(|(_, item)| item.head == first.head && item.id == first.id)
++        .take_while(|(_, item)| item.level >= first.level)
++        .map(|(offset, _)| index + offset)
++        .collect()
++}
++
++fn restart(
++    core: &mut DocumentCore,
++    at: &NativeTextPosition,
++    start: u32,
++) -> Result<bool, NativeHostError> {
++    let id = own_numbering(core, at)?;
++    let items = items(core);
++    let (index, _) = numbered_item(core, &items, at)?;
++    let (head, level) = (items[index].head, usize::from(items[index].level));
++    if head == HeadType::Outline {
++        // 개요는 구역마다 번호 정의가 하나라서 가운데에서 새로 시작할 수 없다.
++        return Err(NativeHostError::Unsupported(
++            "an outline numbering cannot restart".into(),
++        ));
++    }
++    let numbers = numbers_at(core, &items, index);
++    let Some(mut new) = numbering(core, id).cloned() else {
++        return Err(not_numbered());
++    };
++    // 위 수준의 번호를 함께 보이는 모양(1.1)이 그대로 이어지게 한다.
++    new.level_start_numbers[..level].copy_from_slice(&numbers[..level]);
++    new.level_start_numbers[level] = start;
++    new.start_number = new.level_start_numbers[0].min(u32::from(u16::MAX)) as u16;
++    forget_source(&mut new);
++    let members = followers(&items, index);
++    let users = |item: &&Item| item.head == head && item.id == id;
++    let is_whole_list = items.iter().filter(users).count() == members.len();
++    if is_whole_list {
++        let starts = new.level_start_numbers;
++        if numbering(core, id).is_some_and(|old| old.level_start_numbers == starts) {
++            return Ok(false);
++        }
++        change_numbering(core, id, |numbering| *numbering = new)?;
++        return Ok(true);
++    }
++    let id = add_numbering(core, &items, new)?;
++    relink(core, &items, &members, id)
++}
++
++/// 문단들을 수준은 두고 다른 번호 정의로 옮긴다.
++fn relink(
++    core: &mut DocumentCore,
++    items: &[Item],
++    members: &[usize],
++    id: u16,
++) -> Result<bool, NativeHostError> {
++    let places = members.iter().map(|&index| {
++        let Item {
++            at, head, level, ..
++        } = &items[index];
++        let (head, level) = (*head, *level);
++        (at.clone(), Place { head, id, level })
++    });
++    put_changed(core, places.collect())
++}
++
++/// `index` 번째 문단이 이을 수 있는 앞 목록의 마지막 문단. 모양이 같은 목록을 먼저 찾는다.
++fn previous_list(core: &DocumentCore, items: &[Item], index: usize) -> Option<usize> {
++    let item = &items[index];
++    let own = numbering(core, item.id)?;
++    let candidates = || {
++        (0..index).rev().filter(|&other| {
++            let other = &items[other];
++            other.head == HeadType::Number
++                && other.id != item.id
++                && same_container(&other.at, &item.at)
++        })
++    };
++    let is_same = |index: &usize| {
++        numbering(core, items[*index].id).is_some_and(|other| {
++            other.level_formats[..COMPARED_LEVELS] == own.level_formats[..COMPARED_LEVELS]
++                && (other.heads.iter().zip(&own.heads).take(COMPARED_LEVELS))
++                    .all(|(a, b)| a.number_format == b.number_format)
++        })
++    };
++    candidates().find(is_same).or_else(|| candidates().next())
++}
++
++fn continue_previous(
++    core: &mut DocumentCore,
++    at: &NativeTextPosition,
++) -> Result<bool, NativeHostError> {
++    let items = items(core);
++    let (index, _) = numbered_item(core, &items, at)?;
++    let previous = previous_list(core, &items, index)
++        .filter(|_| items[index].head == HeadType::Number)
++        .ok_or_else(|| {
++            NativeHostError::InvalidArgument("there is no list before this one".into())
++        })?;
++    let members = followers(&items, index);
++    relink(core, &items, &members, items[previous].id)
++}
++
++fn customize(
++    core: &mut DocumentCore,
++    at: &NativeTextPosition,
++    style: NativeListStyle,
++) -> Result<bool, NativeHostError> {
++    if style
++        .format
++        .as_deref()
++        .is_some_and(|format| !is_format(format))
++        || style.style.is_some_and(|style| style > 16)
++    {
++        return Err(NativeHostError::InvalidArgument(
++            "the number format is not valid".into(),
++        ));
++    }
++    let place = current(core, at)?;
++    let text_shape = paragraph_at(core, at)?
++        .char_shapes
++        .last()
++        .map_or(0, |shape| shape.char_shape_id);
++    if place.head == HeadType::Bullet {
++        let Some(old) = bullet(core, place.id).cloned() else {
++            return Err(NativeHostError::InvalidArgument(
++                "the paragraph has no bullet".into(),
++            ));
++        };
++        let head = NumberingHead {
++            attr: old.attr,
++            width_adjust: old.width_adjust,
++            text_distance: old.text_distance,
++            char_shape_id: old.char_shape_id,
++            number_format: 0,
++        };
++        let head = styled_head(core, head, &style, text_shape);
++        let new = Bullet {
++            attr: head.attr,
++            width_adjust: head.width_adjust,
++            text_distance: head.text_distance,
++            char_shape_id: head.char_shape_id,
++            ..detached(&old)
++        };
++        let id = add_bullet(core, new)?;
++        // 이어진 목록에서 같은 글머리표를 쓰는 문단들을 함께 바꾼다.
++        let mut places = Vec::new();
++        for leaf in run_of(core, at)? {
++            let at = at_leaf(at, leaf, 0);
++            let other = current(core, &at)?;
++            if (other.head, other.id) == (place.head, place.id) {
++                places.push((at, Place { id, ..other }));
++            }
++        }
++        return put_changed(core, places);
++    }
++    let id = own_numbering(core, at)?;
++    let level = usize::from(place.level).min(NUMBERING_LEVELS - 1);
++    let Some(old) = numbering(core, id).map(|numbering| numbering.heads[level]) else {
++        return Err(not_numbered());
++    };
++    let head = styled_head(core, old, &style, text_shape);
++    change_numbering(core, id, |numbering| {
++        numbering.heads[level] = head;
++        if let Some(format) = style.format {
++            numbering.level_formats[level] = format;
++        }
++    })?;
++    Ok(true)
++}
++
++fn styled_head(
++    core: &mut DocumentCore,
++    mut head: NumberingHead,
++    style: &NativeListStyle,
++    text_shape: u32,
++) -> NumberingHead {
++    if let Some(distance) = style.distance {
++        head.text_distance = distance.clamp(0, 500);
++        head.attr &= !DISTANCE_IN_HWPUNIT;
++    }
++    if let Some(align) = style.align {
++        head.attr = (head.attr & !ALIGN) | u32::from(align.min(2));
++    }
++    if let Some(width) = style.width_adjust {
++        head.width_adjust = width;
++    }
++    if let Some(number) = style.style {
++        set_number_style(&mut head, number);
++    }
++    if style.follows_text {
++        head.char_shape_id = FOLLOWS_TEXT;
++    } else if let Some(change) = &style.char {
++        let mut props = change.clone();
++        let shapes = core.document().doc_info.char_shapes.len();
++        if (head.char_shape_id as usize) < shapes && head.char_shape_id != 0 {
++            props.insert("baseCharShapeId".into(), head.char_shape_id.into());
++        } else {
++            props.insert("baseCharShapeId".into(), text_shape.into());
++            // 크기 0 은 본문 글자 크기를 따른다는 뜻이다.
++            props.entry("fontSize").or_insert(0.into());
++        }
++        head.char_shape_id = core.head_char_shape_id(&Value::Object(props).to_string());
++    }
++    head
++}
++
++fn check(
++    core: &mut DocumentCore,
++    targets: &[NativeTextPosition],
++    on: bool,
++) -> Result<bool, NativeHostError> {
++    let mut places = Vec::new();
++    let mut marked = false;
++    for at in targets {
++        let place = current(core, at)?;
++        let old = bullet(core, place.id).filter(|_| place.head == HeadType::Bullet);
++        let Some(old) = old.filter(|old| is_checkable(old)) else {
++            continue;
++        };
++        if TO_DO.contains(&old.bullet_char) {
++            let new = with_char(old, TO_DO[usize::from(on)]);
++            let id = add_bullet(core, new)?;
++            places.push((at.clone(), Place { id, ..place }));
++            continue;
++        }
++        // 한글의 확인용 글머리표는 문단 모양에 체크 상태가 있다.
++        let base = para_shape(core, paragraph_at(core, at)?.para_shape_id);
++        if base.checked != on {
++            let shape = ParaShape {
++                raw_data: None,
++                checked: on,
++                ..base
++            };
++            let new = add_para_shape(core, shape)?;
++            set_para_shape(core, &Span::paragraph(at.clone()), new)?;
++            marked = true;
++        }
++    }
++    if marked {
++        core.document.doc_info.raw_stream_dirty = true;
++        core.rebuild_resolved_styles();
++        let spans: Vec<_> = targets.iter().cloned().map(Span::paragraph).collect();
++        reflow(core, &spans, false, false)?;
++    }
++    Ok(put_changed(core, places)? || marked)
++}
++
++fn is_checkable(bullet: &Bullet) -> bool {
++    TO_DO.contains(&bullet.bullet_char) || bullet.check_bullet_char != '\0'
++}
++
++// ───────────────────────────── 편집기 ─────────────────────────────
++
++impl NativeEditor {
++    /// 고른 문단(또는 셀 블록의 문단)에 목록 명령을 실행한다.
++    pub(super) fn apply_list_action(
++        &mut self,
++        expected_revision: u64,
++        action: NativeListAction,
++        block: Option<NativeCellBlock>,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        self.check_edit_ready(expected_revision)?;
++        let core = self.session().document();
++        let selection = self.selection();
++        let spans = target_spans(core, selection, block)?;
++        let mut targets: Vec<_> = spans.into_iter().map(|span| span.at).collect();
++        let adds = matches!(
++            action,
++            NativeListAction::Bullet { .. } | NativeListAction::Number { .. }
++        );
++        if adds {
++            let (_, end) = Self::ordered(selection);
++            let ends_at_start = block.is_none() && end.scalar_offset == 0;
++            targets = without_blanks(core, targets, ends_at_start)?;
++        }
++        self.change_list(expected_revision, targets, action)
++    }
++
++    pub(super) fn change_list(
++        &mut self,
++        expected_revision: u64,
++        targets: Vec<NativeTextPosition>,
++        action: NativeListAction,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        let selection = self.selection().clone();
++        let typing = self.typing_format().cloned();
++        let mut is_changed = true;
++        // 번호가 달라진 문단의 줄은 `settle` 이 다시 짠다.
++        let outcome = self.transaction(expected_revision, |core| {
++            is_changed = batched(core, |core| run(core, &targets, action))?;
++            if is_changed {
++                return Ok(selection);
++            }
++            // 바뀐 것이 없으면 실행 취소 기록을 남기지 않는다.
++            Err(NativeHostError::InvalidArgument("nothing to change".into()))
++        });
++        if !is_changed {
++            return Ok(self.outcome(false, false));
++        }
++        let outcome = outcome?;
++        self.set_typing_format(typing);
++        Ok(outcome)
++    }
++}
++
++/// 체크한 할 일에서 Return 으로 만든 새 문단은 체크하지 않은 채 시작한다.
++pub(super) fn uncheck_new_item(
++    core: &mut DocumentCore,
++    at: &NativeTextPosition,
++) -> Result<(), NativeHostError> {
++    let paragraph = paragraph_at(core, at)?;
++    let place = place_of(core, paragraph);
++    let is_checked = place.head == HeadType::Bullet
++        && (para_shape(core, paragraph.para_shape_id).checked
++            || bullet(core, place.id).is_some_and(|bullet| bullet.bullet_char == TO_DO[1]));
++    if is_checked {
++        batched(core, |core| check(core, std::slice::from_ref(at), false))?;
++    }
++    Ok(())
++}
++
++// ───────────────────────────── 읽기 ─────────────────────────────
++
++/// 고른 문단들의 목록 상태. 문단마다 다른 값은 빠진다.
++pub(super) fn list_state(
++    core: &DocumentCore,
++    targets: &[NativeTextPosition],
++) -> Result<Value, NativeHostError> {
++    let mut seen = Vec::new();
++    let mut states = Vec::new();
++    for at in targets {
++        let key = (at.section, paragraph_at(core, at)?.para_shape_id);
++        if !seen.contains(&key) {
++            seen.push(key);
++            states.push(paragraph_state(core, at)?);
++        }
++    }
++    let mut state = common(states.into_iter());
++    let Some(first) = targets.first() else {
++        return Ok(Value::Object(state));
++    };
++    let paragraph = paragraph_at(core, first)?;
++    if let Some(marker) = paragraph.numbering_marker.text() {
++        state.insert("marker".into(), marker.into());
++    }
++    if matches!(
++        place_of(core, paragraph).head,
++        HeadType::Number | HeadType::Outline
++    ) {
++        state.extend(number_state(core, first));
++    }
++    Ok(Value::Object(state))
++}
++
++fn paragraph_state(
++    core: &DocumentCore,
++    at: &NativeTextPosition,
++) -> Result<Map<String, Value>, NativeHostError> {
++    let place = current(core, at)?;
++    let kind = match place.head {
++        HeadType::None => "none",
++        HeadType::Bullet => "bullet",
++        HeadType::Number => "number",
++        HeadType::Outline => "outline",
++    };
++    let mut state = Map::new();
++    state.insert("kind".into(), kind.into());
++    if place.head == HeadType::None {
++        return Ok(state);
++    }
++    state.insert("level".into(), place.level.into());
++    let head = if place.head == HeadType::Bullet {
++        let Some(bullet) = bullet(core, place.id) else {
++            return Ok(state);
++        };
++        if bullet.image_bullet == 0 {
++            let char = map_pua_bullet_char(bullet.bullet_char);
++            state.insert("bullet".into(), char.to_string().into());
++        }
++        if is_checkable(bullet) {
++            let shape = para_shape(core, paragraph_at(core, at)?.para_shape_id);
++            let checked = shape.checked || bullet.bullet_char == TO_DO[1];
++            state.insert("checked".into(), checked.into());
++        }
++        NumberingHead {
++            attr: bullet.attr,
++            width_adjust: bullet.width_adjust,
++            text_distance: bullet.text_distance,
++            char_shape_id: bullet.char_shape_id,
++            number_format: 0,
++        }
++    } else {
++        let outline = &core.document().sections[at.section as usize].section_def;
++        let id = resolve_numbering_id(place.head, place.id, outline.outline_numbering_id);
++        let Some(numbering) = numbering(core, id) else {
++            return Ok(state);
++        };
++        let levels = numbering.level_formats.iter().zip(&numbering.heads);
++        let levels: Vec<_> = levels
++            .map(|(format, head)| json!({ "format": format, "style": head.number_format }))
++            .collect();
++        state.insert("levels".into(), levels.into());
++        numbering.heads[usize::from(place.level).min(NUMBERING_LEVELS - 1)]
++    };
++    if head.attr & DISTANCE_IN_HWPUNIT == 0 {
++        state.insert("distance".into(), head.text_distance.into());
++    }
++    state.insert("align".into(), (head.attr & ALIGN).into());
++    state.insert("widthAdjust".into(), head.width_adjust.into());
++    let shapes = &core.document().doc_info.char_shapes;
++    let shape = shapes
++        .get(head.char_shape_id as usize)
++        .filter(|_| head.char_shape_id != 0);
++    state.insert("followsText".into(), shape.is_none().into());
++    if let Some(shape) = shape {
++        let mut values = char_values(core, shape);
++        if shape.base_size == 0 {
++            values.remove("fontSize");
++        }
++        state.insert("char".into(), values.into());
++    }
++    Ok(state)
++}
++
++/// 번호 문단 하나의 번호와, 앞 목록과의 관계.
++fn number_state(core: &DocumentCore, at: &NativeTextPosition) -> Map<String, Value> {
++    let mut state = Map::new();
++    let items = items(core);
++    let Ok((index, id)) = numbered_item(core, &items, at) else {
++        return state;
++    };
++    let item = &items[index];
++    let level = usize::from(item.level).min(NUMBERING_LEVELS - 1);
++    state.insert(
++        "number".into(),
++        numbers_at(core, &items, index)[level].into(),
++    );
++    if item.head != HeadType::Number {
++        return state;
++    }
++    let others = items
++        .iter()
++        .filter(|other| other.head == item.head && other.id == id);
++    state.insert("count".into(), others.count().into());
++    let own_previous = (0..index).rev().find(|&other| {
++        let other = &items[other];
++        other.head == item.head && other.id == id && other.level <= item.level
++    });
++    let Some(own_previous) = own_previous else {
++        // 목록의 처음이다. 앞에 다른 목록이 있으면 이어서 셀 수 있다.
++        if let Some(previous) = previous_list(core, &items, index) {
++            let next = next_marker(core, &items, previous, item.level);
++            state.insert("continued".into(), next.into());
++        }
++        return state;
++    };
++    // 보통 문단을 사이에 두고 이어서 세는 중인가.
++    let previous = &items[own_previous].at;
++    let (from, to) = (leaf_index(previous) + 1, leaf_index(&item.at));
++    let skips = same_container(previous, &item.at)
++        && container_paragraphs(core, &item.at).is_ok_and(|paragraphs| {
++            (from..to).any(|leaf| {
++                let paragraph = paragraphs.get(leaf as usize);
++                paragraph.is_some_and(|paragraph| place_of(core, paragraph).head == HeadType::None)
++            })
++        });
++    state.insert("skipsText".into(), skips.into());
++    state
++}
++
++/// `index` 번째 문단 뒤에 `level` 수준의 문단이 이어질 때 붙을 번호.
++fn next_marker(core: &DocumentCore, items: &[Item], index: usize, level: u8) -> Option<String> {
++    let id = items[index].id;
++    let numbering = numbering(core, id)?;
++    let mut state = NumberingState::default();
++    let numbered = |item: &&Item| item.head == HeadType::Number && item.is_counted;
++    for item in items[..=index].iter().filter(numbered) {
++        state.advance(item.id, item.level, None);
++    }
++    let counters = state.advance(id, level, None);
++    let level = usize::from(level).min(NUMBERING_LEVELS - 1);
++    let starts = &numbering.level_start_numbers;
++    let format = &numbering.level_formats[level];
++    Some(expand_numbering_format(
++        format, &counters, numbering, starts, level,
++    ))
++}
++
++/// 고른 문단 가운데 목록으로 만들 것들. 여러 문단을 골랐으면 빈 문단과, 처음까지만 걸친 마지막 문단은 뺀다.
++fn without_blanks(
++    core: &DocumentCore,
++    mut targets: Vec<NativeTextPosition>,
++    ends_at_start: bool,
++) -> Result<Vec<NativeTextPosition>, NativeHostError> {
++    if ends_at_start && targets.len() > 1 {
++        targets.pop();
++    }
++    if targets.len() < 2 {
++        return Ok(targets);
++    }
++    let mut filled = Vec::new();
++    for at in &targets {
++        if !is_blank(paragraph_at(core, at)?) {
++            filled.push(at.clone());
++        }
++    }
++    Ok(if filled.is_empty() { targets } else { filled })
++}
++
++fn is_blank(paragraph: &Paragraph) -> bool {
++    paragraph.controls.is_empty() && paragraph.text.trim().is_empty()
++}
++
++/// 문단 앞에 보이는 번호나 글머리표.
++pub(super) fn marker_text(core: &DocumentCore, paragraph: &Paragraph) -> Option<String> {
++    let place = place_of(core, paragraph);
++    if place.head != HeadType::Bullet {
++        return paragraph.numbering_marker.text().map(str::to_owned);
++    }
++    let bullet = bullet(core, place.id).filter(|bullet| bullet.image_bullet == 0)?;
++    Some(map_pua_bullet_char(bullet.bullet_char).to_string())
++}
++
++/// 내용 없이 번호나 글머리표만 있는 문단인가.
++pub(super) fn is_empty_item(core: &DocumentCore, at: &NativeTextPosition) -> bool {
++    paragraph_at(core, at).is_ok_and(|paragraph| {
++        place_of(core, paragraph).head != HeadType::None
++            && paragraph.text.is_empty()
++            && paragraph.controls.is_empty()
++    })
++}
++
++/// 번호나 글머리표가 붙은 문단의 수준. 목록이 아니면 None.
++pub(super) fn item_level(core: &DocumentCore, at: &NativeTextPosition) -> Option<u8> {
++    let place = place_of(core, paragraph_at(core, at).ok()?);
++    (place.head != HeadType::None).then_some(place.level)
++}
 diff --git a/src/native_host/mod.rs b/src/native_host/mod.rs
-index 821334f..989b7e2 100644
+index 821334f..26007a1 100644
 --- a/src/native_host/mod.rs
 +++ b/src/native_host/mod.rs
-@@ -6,7 +6,9 @@
+@@ -6,20 +6,25 @@
  pub mod accessibility;
  pub mod clipboard;
  pub mod commands;
 +pub mod core_command;
  pub mod editor;
-+mod format_command;
  pub mod fonts;
++mod format_command;
  #[cfg(all(feature = "native-skia-d3d", target_os = "windows"))]
  pub mod gpu_d3d;
-@@ -20,6 +22,8 @@ pub mod region_cache;
+ #[cfg(all(feature = "native-skia-gl", target_os = "linux"))]
+ pub mod gpu_gl;
+ #[cfg(all(feature = "native-skia-metal", target_os = "macos"))]
+ pub mod gpu_metal;
++pub mod list_command;
+ pub mod presentation;
+ #[cfg(feature = "native-skia")]
+ pub mod region_cache;
  pub mod render_snapshot;
  pub mod runtime;
  pub mod save;
@@ -4952,7 +7040,7 @@ index 821334f..989b7e2 100644
  pub mod view;
  
  use std::marker::PhantomData;
-@@ -116,6 +120,18 @@ pub struct NativeFrame {
+@@ -116,6 +121,18 @@ pub struct NativeFrame {
      pub origin_y: i32,
  }
  
@@ -4971,7 +7059,7 @@ index 821334f..989b7e2 100644
  pub struct NativeDocumentSession {
      pub(super) core: DocumentCore,
      revision: u64,
-@@ -204,6 +220,16 @@ impl NativeDocumentSession {
+@@ -204,6 +221,16 @@ impl NativeDocumentSession {
          self.font_generation
      }
  
@@ -6741,6 +8829,30 @@ index 0000000..dc88df5
 +fn outside_table() -> NativeHostError {
 +    NativeHostError::InvalidArgument("the caret is not inside a table".into())
 +}
+diff --git a/src/parser/doc_info.rs b/src/parser/doc_info.rs
+index d793703..fdb77f3 100644
+--- a/src/parser/doc_info.rs
++++ b/src/parser/doc_info.rs
+@@ -870,6 +870,7 @@ fn parse_para_shape(data: &[u8]) -> Result<ParaShape, DocInfoError> {
+         // HWP5 는 breakLatinWord 를 attr1 비트로 갖지만 HWPX 원문 보존 필드는 미사용
+         // (None → 직렬화 KEEP_WORD 기본, 기존 동작 유지). (#1986)
+         break_latin_word: None,
++        checked: false,
+         // HWP5 원본에는 HWPX 표기 구분이 없다 — switch 형태로 방출한다 (#4898).
+         hwpx_plain_para_margin: false,
+         hwpx_plain_para_margin_physical: false,
+diff --git a/src/parser/hwpx/header.rs b/src/parser/hwpx/header.rs
+index 77c4682..4a29feb 100644
+--- a/src/parser/hwpx/header.rs
++++ b/src/parser/hwpx/header.rs
+@@ -953,6 +953,7 @@ fn parse_para_shape(
+         match attr.key.as_ref().as_bytes() {
+             b"id" => id = Some(parse_u32(&attr) as usize),
+             b"tabPrIDRef" => ps.tab_def_id = parse_u16(&attr),
++            b"checked" => ps.checked = parse_bool(&attr),
+             b"condense" => {
+                 let condense = parse_u32(&attr).min(75);
+                 ps.attr1 = (ps.attr1 & !(0x7f << 9)) | (condense << 9);
 diff --git a/src/renderer/composer/line_breaking.rs b/src/renderer/composer/line_breaking.rs
 index 941e564..05c4a17 100755
 --- a/src/renderer/composer/line_breaking.rs
@@ -6798,11 +8910,529 @@ index 941e564..05c4a17 100755
                      cursor.last_break_token_idx = Some(ti - 1);
                      cursor.last_break_char_idx = *start_idx;
                      cursor.width_at_last_break = cursor.lw;
+diff --git a/src/renderer/layout.rs b/src/renderer/layout.rs
+index abb3f93..f896854 100644
+--- a/src/renderer/layout.rs
++++ b/src/renderer/layout.rs
+@@ -2918,6 +2918,8 @@ pub(crate) struct NumberingState {
+     counters: [u32; crate::model::style::NUMBERING_LEVELS],
+     /// numbering_id별 카운터 히스토리 ("이전 번호 목록에 이어" 지원)
+     history: std::collections::HashMap<u16, [u32; crate::model::style::NUMBERING_LEVELS]>,
++    /// 마지막 개요 문단의 numbering_id (뒤 구역의 개요가 이어 세는 데 쓴다).
++    outline_id: Option<u16>,
+ }
+ 
+ impl NumberingState {
+@@ -2926,6 +2928,32 @@ impl NumberingState {
+         self.current_id = None;
+         self.counters = [0; crate::model::style::NUMBERING_LEVELS];
+         self.history.clear();
++        self.outline_id = None;
++    }
++
++    /// 개요 문단의 번호. 구역마다 개요 번호 정의가 따로일 수 있는데, 시작 번호가 0 인 정의는
++    /// 앞 구역의 번호를 모든 수준에서 이어 센다 (SsGi 패치, 한컴 뷰어 12.31 로 확인).
++    pub(crate) fn advance_outline(
++        &mut self,
++        numbering_id: u16,
++        level: u8,
++        restart: Option<crate::model::paragraph::NumberingRestart>,
++        continues: bool,
++    ) -> [u32; crate::model::style::NUMBERING_LEVELS] {
++        let is_new =
++            self.current_id != Some(numbering_id) && !self.history.contains_key(&numbering_id);
++        if let (true, true, Some(previous)) = (continues, is_new, self.outline_id) {
++            let counters = if self.current_id == Some(previous) {
++                Some(self.counters)
++            } else {
++                self.history.get(&previous).copied()
++            };
++            if let Some(counters) = counters {
++                self.history.insert(numbering_id, counters);
++            }
++        }
++        self.outline_id = Some(numbering_id);
++        self.advance(numbering_id, level, restart)
+     }
+ 
+     /// 번호 문단 처리: 카운터를 갱신하고 현재 수준의 번호를 반환
+@@ -2948,18 +2976,22 @@ impl NumberingState {
+             if let Some(prev_id) = self.current_id {
+                 self.history.insert(prev_id, self.counters);
+             }
+-            if let Some(saved) = self.history.get(&numbering_id).copied() {
+-                // 이전에 사용한 id → 히스토리에서 복원
+-                self.counters = saved;
+-            } else {
+-                // 처음 등장하는 id → 상위 레벨 카운터 상속, 현재 레벨 이하 리셋
+-                let prev = self.counters;
+-                self.counters = [0; crate::model::style::NUMBERING_LEVELS];
+-                self.counters[..level].copy_from_slice(&prev[..level]);
+-            }
++            // 이전에 사용한 id → 히스토리에서 복원. 처음 나온 id 는 앞 목록의 번호를 물려받지
++            // 않는다 (SsGi 패치, 한컴 뷰어 12.31: 1. 2. 3. 뒤의 새 정의 2수준이 "1.1.").
++            self.counters = self
++                .history
++                .get(&numbering_id)
++                .copied()
++                .unwrap_or([0; crate::model::style::NUMBERING_LEVELS]);
+             self.current_id = Some(numbering_id);
+         }
+ 
++        // 위 수준을 거치지 않고 내려왔으면 위 수준은 첫 번호를 쓴 것으로 센다 (같은 뷰어:
++        // 1. → 1.1.1. → 1.2., 2수준부터 시작한 목록의 첫 1수준이 "2.").
++        for upper in &mut self.counters[..level] {
++            *upper = (*upper).max(1);
++        }
++
+         // restart 모드 처리
+         match restart {
+             Some(NumberingRestart::ContinuePrevious) => {
+@@ -3970,8 +4002,8 @@ pub use table_layout::para_relative_float_table_lead;
+ pub(crate) use utils::{
+     default_outline_numbering, drawing_to_line_style, drawing_to_shape_style,
+     expand_numbering_format, find_bin_data, find_bin_data_bytes, find_bin_data_index,
+-    format_page_number, layout_rect_to_bbox, picture_display_size_hu, picture_flow_frame_size_hu,
+-    resolve_numbering_id,
++    format_page_number, layout_rect_to_bbox, numbering_reference_half_ems, picture_display_size_hu,
++    picture_flow_frame_size_hu, resolve_numbering_id,
+ };
+ 
+ #[cfg(test)]
+diff --git a/src/renderer/layout/paragraph_layout.rs b/src/renderer/layout/paragraph_layout.rs
+index 01c9071..a0ef4f4 100755
+--- a/src/renderer/layout/paragraph_layout.rs
++++ b/src/renderer/layout/paragraph_layout.rs
+@@ -23,7 +23,7 @@ use super::text_measurement::{
+ };
+ use super::utils::{
+     expand_numbering_format, extract_picture_transform, find_bin_data_bytes,
+-    picture_display_size_hu, resolve_numbering_id,
++    numbering_reference_half_ems, picture_display_size_hu, resolve_numbering_id,
+ };
+ use super::{
+     fill_background::ParagraphFillBand, CellContext, LayoutEngine, ParagraphVerticalSpacing,
+@@ -653,11 +653,17 @@ pub(super) fn bullet_marker_text(
+                 width_adjust: 0,
+                 text_distance: 50,
+                 char_shape_id: u32::MAX,
+-                reference_width_em: None,
++                reference_half_ems: None,
+             },
+         ));
+     }
+     let bullet = styles.bullets.get((bullet_id - 1) as usize)?;
++    // 체크한 확인용 글머리표는 체크 문자를 그린다 (SsGi 패치).
++    let bullet_char = if para_style.checked && bullet.check_bullet_char != '\0' {
++        bullet.check_bullet_char
++    } else {
++        bullet.bullet_char
++    };
+     // U+FFFF는 이미지 글머리표 표시자 — 문자 렌더링 불가, 건너뜀
+     if bullet.bullet_char == '\u{FFFF}' && bullet.image_bullet <= 0 {
+         return None;
+@@ -668,7 +674,7 @@ pub(super) fn bullet_marker_text(
+         // 그림도 기존 비 ASCII 글머리표의 1em 칸과 원본 거리를 점유한다.
+         '●'
+     } else {
+-        map_pua_bullet_char(bullet.bullet_char)
++        map_pua_bullet_char(bullet_char)
+     } {
+         // [#7418] 글머리표 자리의 soft hyphen(U+00AD)은 한/글이 반각 하이픈으로 그린다
+         // (`footnote-01-hwp-2020.pdf` 1쪽: 마커 8673 → 본문 10079, 14pt 에서 마커+공백
+@@ -686,7 +692,7 @@ pub(super) fn bullet_marker_text(
+             width_adjust: bullet.width_adjust,
+             text_distance: bullet.text_distance,
+             char_shape_id: bullet.char_shape_id,
+-            reference_width_em: None,
++            reference_half_ems: None,
+         },
+     ))
+ }
+@@ -712,7 +718,6 @@ pub(crate) fn numbering_head_text(
+     // 기본 모양(전 수준 ^N)으로 fallback 한다. NUMBER 는 불변 —
+     // 정의 없는 NUMBER 는 종전대로 번호를 그리지 않는다.
+     let synthesized_default;
+-    let mut reference_width_em = None;
+     let numbering = match numbering_id
+         .checked_sub(1)
+         .and_then(|i| styles.numberings.get(i as usize))
+@@ -720,15 +725,17 @@ pub(crate) fn numbering_head_text(
+         Some(n) => n,
+         None if para_style.head_type == HeadType::Outline => {
+             synthesized_default = crate::renderer::layout::utils::default_outline_numbering();
+-            // 내장 ^N은 각 수준의 한 자리 참조 형식을 예약한다. 실제 계수기의
+-            // 자릿수나 선택된 글꼴의 숫자·마침표 전진폭으로 영역을 바꾸지 않는다.
+-            reference_width_em = Some(level.min(6) + 1);
+             &synthesized_default
+         }
+         None => return None,
+     };
+ 
+-    let counters = state.advance(numbering_id, level, para.numbering_restart);
++    let counters = if para_style.head_type == HeadType::Outline {
++        let continues = numbering.start_number == 0;
++        state.advance_outline(numbering_id, level, para.numbering_restart, continues)
++    } else {
++        state.advance(numbering_id, level, para.numbering_restart)
++    };
+     let start_numbers = numbering.level_start_numbers;
+ 
+     let level_idx = (level as usize).min(crate::model::style::NUMBERING_LEVELS - 1);
+@@ -744,7 +751,9 @@ pub(crate) fn numbering_head_text(
+             width_adjust: head.width_adjust,
+             text_distance: head.text_distance,
+             char_shape_id: head.char_shape_id,
+-            reference_width_em,
++            // 실제 번호의 자릿수나 글꼴의 전진폭으로 이 칸을 바꾸지 않는다.
++            reference_half_ems: (head.attr & (1 << 2) == 0)
++                .then(|| numbering_reference_half_ems(format_str, numbering, level_idx)),
+         },
+     ))
+ }
+@@ -850,18 +859,14 @@ pub(crate) fn list_marker_geometry(
+         },
+         HeadType::None => return None,
+     };
+-    let char_shape_id = para
+-        .char_shape_id_at(0)
+-        .or_else(|| para.char_shapes.first().map(|cs| cs.char_shape_id))
+-        .unwrap_or(0);
+-    let end_id = paragraph_end_char_shape_id(para).unwrap_or(char_shape_id);
++    let end_id = paragraph_end_char_shape_id(para).unwrap_or(0);
+     let style = marker_char_style(styles, head, &text, end_id)
+-        .unwrap_or_else(|| marker_text_style(styles, char_shape_id, &text));
++        .unwrap_or_else(|| marker_text_style(styles, end_id, &text));
+     Some(list_marker_geometry_for(
+         &text,
+         head,
+         &style,
+-        nominal_marker_size(styles, head, char_shape_id, end_id, style.font_size),
++        nominal_marker_size(styles, head, end_id, style.font_size),
+         para_style.indent,
+         para_style.head_type == HeadType::Bullet,
+     ))
+@@ -891,6 +896,8 @@ fn marker_char_style(
+ 
+ /// 문단 끝(문단 나눔 표시) 자리의 글자 모양. 한/글 12.30은 '본문 글자 크기 따름' 번호를 이 크기로
+ /// 그린다 — 첫 글자 20pt·끝 10pt 문단의 번호는 10pt, 첫 글자 10pt·끝 20pt 문단은 20pt 다.
++/// 글자 모양을 따로 정하지 않은 번호와 글머리표는 크기뿐 아니라 모양을 통째로 여기서 따른다
++/// (SsGi 패치. 한컴 도움말과 뷰어 12.31: 첫 글자만 빨강 20pt 인 문단의 번호는 검정 10pt).
+ fn paragraph_end_char_shape_id(para: &Paragraph) -> Option<u32> {
+     para.char_shapes.last().map(|shape| shape.char_shape_id)
+ }
+@@ -989,25 +996,16 @@ fn numbering_marker_text_style(
+ ) -> TextStyle {
+     marker_text_style(
+         styles,
+-        marker_body_char_shape_id(para, first_run),
++        marker_end_char_shape_id(para, first_run),
+         marker_text,
+     )
+ }
+ 
+-/// 마커가 상속하는 본문 글자 모양: 문단 첫 글자, 없으면 첫 run.
+-fn marker_body_char_shape_id(para: Option<&Paragraph>, first_run: Option<&ComposedTextRun>) -> u32 {
+-    para.and_then(|p| {
+-        p.char_shape_id_at(0)
+-            .or_else(|| p.char_shapes.first().map(|shape| shape.char_shape_id))
+-    })
+-    .or_else(|| first_run.map(|run| run.char_style_id))
+-    .unwrap_or(0)
+-}
+-
+-/// '본문 글자 크기 따름' 번호가 크기를 따르는 글자 모양: 문단 끝, 문단이 없으면 첫 run.
++/// 마커가 따르는 글자 모양: 문단 끝, 문단이 없으면 첫 run.
+ fn marker_end_char_shape_id(para: Option<&Paragraph>, first_run: Option<&ComposedTextRun>) -> u32 {
+     para.and_then(paragraph_end_char_shape_id)
+-        .unwrap_or_else(|| marker_body_char_shape_id(para, first_run))
++        .or_else(|| first_run.map(|run| run.char_style_id))
++        .unwrap_or(0)
+ }
+ 
+ fn para_float_horz_intersects_column(
+@@ -5983,17 +5981,8 @@ impl LayoutEngine {
+                         .para_styles
+                         .get(composed.para_style_id as usize)
+                         .is_some_and(|ps| ps.head_type == HeadType::Bullet);
+-                    let nominal_size = nominal_marker_size(
+-                        styles,
+-                        *head,
+-                        composed
+-                            .lines
+-                            .first()
+-                            .and_then(|line| line.runs.first())
+-                            .map_or(0, |run| run.char_style_id),
+-                        end_id,
+-                        num_style.font_size,
+-                    );
++                    let nominal_size =
++                        nominal_marker_size(styles, *head, end_id, num_style.font_size);
+                     list_marker_geometry_for(
+                         num_text,
+                         *head,
+diff --git a/src/renderer/layout/paragraph_layout/list_marker_geometry.rs b/src/renderer/layout/paragraph_layout/list_marker_geometry.rs
+index 567933e..5e62b72 100644
+--- a/src/renderer/layout/paragraph_layout/list_marker_geometry.rs
++++ b/src/renderer/layout/paragraph_layout/list_marker_geometry.rs
+@@ -115,7 +115,6 @@ pub(super) fn marker_text_width(text: &str, style: &TextStyle) -> f64 {
+ pub(super) fn nominal_marker_size(
+     styles: &ResolvedStyleSet,
+     head: MarkerHead,
+-    fallback_id: u32,
+     end_id: u32,
+     fallback_size: f64,
+ ) -> f64 {
+@@ -129,7 +128,7 @@ pub(super) fn nominal_marker_size(
+             head.char_shape_id
+         }
+     } else {
+-        fallback_id
++        end_id
+     };
+     styles
+         .char_styles
+@@ -150,7 +149,8 @@ pub(super) fn list_marker_geometry_for(
+     // (맑은 고딕 10pt, 대체 글꼴 폭 0.97em → 한/글 1000), Wingdings `U+F09F`(글리프 폭
+     // 0.46em → 12pt 에서 한/글 영역 792 = 1200 − 1000 + 600, `chemical-labeling` 54쪽).
+     // ASCII 글머리표(`-`)는 글자 폭 그대로다(`footnote-01` 14pt 반각 706).
+-    let glyph_px = if bullet && !text.is_ascii() {
++    // 가운뎃점(U+00B7)처럼 반각인 라틴 글자도 글자 폭 그대로다 (뷰어 12.31).
++    let glyph_px = if bullet && !text.chars().all(|ch| ch <= '\u{FF}') {
+         style.font_size * text.chars().count() as f64
+     } else {
+         marker_text_width(text, style)
+@@ -160,11 +160,11 @@ pub(super) fn list_marker_geometry_for(
+     } else {
+         distance_font_size * head.text_distance as f64 / 100.0
+     };
+-    // 기본 개요에서 bit2가 꺼졌으면 형식의 예약 칸을 쓴다. 실제 글리프 폭은
++    // bit2가 꺼졌으면 번호 서식의 예약 칸을 쓴다. 실제 글리프 폭은
+     // 정렬과 paint에 계속 사용한다. 이 영역을 줄 나눔과 최종 배치가 함께 소비한다.
+     let reference_px = if !bullet && head.attr & (1 << 2) == 0 {
+-        head.reference_width_em
+-            .map(|em| f64::from(em) * style.font_size * style.ratio)
++        head.reference_half_ems
++            .map(|halves| f64::from(halves) / 2.0 * style.font_size * style.ratio)
+             .unwrap_or(glyph_px)
+     } else {
+         glyph_px
+diff --git a/src/renderer/layout/tests.rs b/src/renderer/layout/tests.rs
+index 90955e9..6164a0a 100644
+--- a/src/renderer/layout/tests.rs
++++ b/src/renderer/layout/tests.rs
+@@ -1958,15 +1958,38 @@ fn test_numbering_state_promote_recalculation() {
+     let c1 = state.advance(1, 1, None);
+     assert_eq!(c1[1], 1); // 1)
+ 
++    // 아래 수준부터 시작한 목록은 위 수준의 첫 번호를 쓴 것으로 센다 (한컴 뷰어 12.31)
+     let c2 = state.advance(1, 0, None); // 한 단계 올림 → level 0
+-    assert_eq!(c2[0], 1); // "가"
++    assert_eq!(c2[0], 2); // "나"
+     assert_eq!(c2[1], 0); // 하위 수준 리셋
+ 
+     let c3 = state.advance(1, 1, None);
+-    assert_eq!(c3[0], 1); // level 0 유지
++    assert_eq!(c3[0], 2); // level 0 유지
+     assert_eq!(c3[1], 1); // level 1 = 1 → "1)" (리셋되었으므로)
+ }
+ 
++#[test]
++fn test_numbering_state_skipped_level_counts_as_first() {
++    // 한컴 뷰어 12.31: 1수준 → 3수준 → 2수준은 1. → 1.1.1. → 1.2.
++    let mut state = NumberingState::default();
++    assert_eq!(state.advance(1, 0, None)[..3], [1, 0, 0]);
++    assert_eq!(state.advance(1, 2, None)[..3], [1, 1, 1]);
++    assert_eq!(state.advance(1, 1, None)[..3], [1, 2, 0]);
++    // 새 정의는 앞 정의의 번호를 물려받지 않는다.
++    assert_eq!(state.advance(2, 1, None)[..3], [1, 1, 0]);
++}
++
++#[test]
++fn test_outline_numbering_continues_over_sections() {
++    // 한컴 뷰어 12.31: 시작 번호가 0 인 개요 번호는 앞 구역의 번호를 이어 센다.
++    let mut state = NumberingState::default();
++    state.advance_outline(1, 0, None, false);
++    state.advance_outline(1, 0, None, false);
++    assert_eq!(state.advance_outline(2, 1, None, true)[..2], [2, 1]);
++    assert_eq!(state.advance_outline(2, 0, None, true)[..2], [3, 0]);
++    assert_eq!(state.advance_outline(3, 0, None, false)[..2], [1, 0]);
++}
++
+ #[test]
+ fn test_numbering_state_different_numbering_id_resets() {
+     use crate::model::paragraph::NumberingRestart;
+diff --git a/src/renderer/layout/utils.rs b/src/renderer/layout/utils.rs
+index c771e37..6b06337 100644
+--- a/src/renderer/layout/utils.rs
++++ b/src/renderer/layout/utils.rs
+@@ -234,6 +234,41 @@ const DEFAULT_OUTLINE_HEAD_AUTO_INDENT: u32 = 1 << 3;
+ /// 한컴 내장 기본 개요의 본문과의 거리 — 글자 크기의 50%.
+ const DEFAULT_OUTLINE_HEAD_TEXT_DISTANCE_PERCENT: i16 = 50;
+ 
++/// 번호 너비를 자릿수에 맞추지 않을 때 번호가 차지하는 칸(1/2em). 번호는 늘 한 자리로 센다
++/// (SsGi 패치, 한컴 뷰어 12.31: `^1.` 1em, `(^1)` 1.5em, `제^1장` 2.5em).
++pub(crate) fn numbering_reference_half_ems(
++    format_str: &str,
++    numbering: &Numbering,
++    current_level: usize,
++) -> u16 {
++    let level = |idx: usize| -> u16 {
++        // 아라비아 숫자·로마 숫자·영문자는 반각, 원 문자·한글·한자는 전각.
++        if matches!(numbering.heads[idx].number_format, 0 | 2..=5) {
++            1
++        } else {
++            2
++        }
++    };
++    let mut half_ems = 0;
++    let mut chars = format_str.chars().peekable();
++    while let Some(ch) = chars.next() {
++        match (ch, chars.peek().copied()) {
++            ('^', Some(digit @ '1'..=':')) => {
++                chars.next();
++                half_ems += level((digit as u8 - b'1') as usize);
++            }
++            ('^', Some(code @ ('n' | 'N'))) => {
++                chars.next();
++                let last = current_level.min(NUMBERING_LEVELS - 1);
++                half_ems += (0..=last).map(level).sum::<u16>() + last as u16;
++                half_ems += u16::from(code == 'N');
++            }
++            _ => half_ems += if ch.is_ascii() { 1 } else { 2 },
++        }
++    }
++    half_ems
++}
++
+ /// 번호 형식 문자열의 `^` 제어코드를 실제 번호로 치환.
+ ///
+ /// - `^1`~`^9`, `^:`: 해당 수준(1~10)의 번호. 한/글은 10수준을 `^:`(숫자 9 다음 글자)로 쓴다
+diff --git a/src/renderer/skia/font_lookup.rs b/src/renderer/skia/font_lookup.rs
+index ec9492c..984d556 100644
+--- a/src/renderer/skia/font_lookup.rs
++++ b/src/renderer/skia/font_lookup.rs
+@@ -384,7 +384,7 @@ fn has_empty_symbol_glyph(typeface: &Typeface, character: char) -> bool {
+ /// CoreText는 요청한 family 이름을 유지한 채 LastResort를 반환할 수 있다.
+ /// 그 프로그램의 비영 gid는 문자 대신 Unicode 블록 대용 기호이므로,
+ /// family_name이나 unichar_to_glyph만으로 실제 문자 공급이라고 판단하지 않는다.
+-fn is_placeholder_typeface(typeface: &Typeface) -> bool {
++pub(super) fn is_placeholder_typeface(typeface: &Typeface) -> bool {
+     let id = typeface.unique_id();
+     PLACEHOLDER_TYPEFACE_CACHE.with(|cache| {
+         if let Some(value) = cache.borrow().get(&id).copied() {
+diff --git a/src/renderer/skia/text_replay/fonts.rs b/src/renderer/skia/text_replay/fonts.rs
+index f7e7061..ede2dbc 100644
+--- a/src/renderer/skia/text_replay/fonts.rs
++++ b/src/renderer/skia/text_replay/fonts.rs
+@@ -1,11 +1,13 @@
+ //! 선택한 실제 face와 본문 스타일로 동일한 글자 폰트를 만든다.
+ use super::super::font_lookup::{
+-    select_typeface_for_character, supplied_family_names, TypefaceCandidate,
++    is_placeholder_typeface, select_typeface_for_character, supplied_family_names,
++    TypefaceCandidate,
+ };
+ use super::super::synthetic_typeface::{unemboldened_typeface, unobliqued_typeface};
+ use crate::renderer::{internal_font_family_members, TextStyle};
+ use skia_safe::{
+-    font, font_arguments::VariationPosition, Canvas, Font, FontArguments, FontMgr, Paint, Typeface,
++    font, font_arguments::VariationPosition, Canvas, Font, FontArguments, FontMgr, FontStyle,
++    Paint, Typeface,
+ };
+ use std::{cell::RefCell, collections::HashMap};
+ 
+@@ -23,6 +25,60 @@ thread_local! {
+     static OUTLINE_REPLAY_FACES: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
+     static OWN_HEAVY_FACES: RefCell<HashMap<(u32, String), bool>> = RefCell::new(HashMap::new());
+     static SYSTEM_PROGRAM_FACES: RefCell<SystemProgramFaces> = RefCell::new(SystemProgramFaces::default());
++    static CHARACTER_FACES: RefCell<HashMap<(char, bool), Option<Typeface>>> = RefCell::new(HashMap::new());
++}
++
++/// 글꼴 후보 어디에도 없는 글자(❏·❍ 글머리표 등)를 가진 이 맥의 글꼴 (SsGi 패치).
++/// 후보만 보면 아무것도 그리지 않고 지나가서 글자가 통째로 사라진다.
++fn character_face(font_mgr: &FontMgr, character: char, bold: bool) -> Option<Typeface> {
++    CHARACTER_FACES.with(|cache| {
++        cache
++            .borrow_mut()
++            .entry((character, bold))
++            .or_insert_with(|| {
++                let style = if bold {
++                    FontStyle::bold()
++                } else {
++                    FontStyle::normal()
++                };
++                font_mgr
++                    .match_family_style_character("Helvetica", style, &[], character as i32)
++                    .filter(|face| {
++                        !is_placeholder_typeface(face)
++                            && face.unichar_to_glyph(character as i32) != 0
++                    })
++            })
++            .clone()
++    })
++}
++
++/// 할 일의 네모 (SsGi 패치). 빈 네모만 든 글꼴이 많아서, 그대로 두면 체크한 네모와 다른 글꼴·다른 크기로 나온다.
++const CHECK_BOXES: [char; 2] = ['☐', '☑'];
++/// 글자 크기에 대한 네모의 높이. 한글의 □ 와 같다.
++const CHECK_BOX_HEIGHT: f32 = 0.82;
++
++/// 네모 둘을 함께 그릴 글꼴. 본문 글꼴에 둘 다 있으면 `None` 이다.
++fn check_box_face(chain: &[TypefaceCandidate], font_mgr: &FontMgr) -> Option<Typeface> {
++    let faces = CHECK_BOXES.map(|ch| select_typeface_for_character(chain, ch));
++    if let [Some(empty), Some(checked)] = faces {
++        if empty.typeface.unique_id() == checked.typeface.unique_id() {
++            return None;
++        }
++    }
++    let has_both = |face: &Typeface| {
++        let mut boxes = CHECK_BOXES.iter();
++        boxes.all(|&ch| face.unichar_to_glyph(ch as i32) != 0)
++    };
++    font_mgr
++        .match_family_style("Arial Unicode MS", FontStyle::normal())
++        .filter(has_both)
++        .or_else(|| character_face(font_mgr, CHECK_BOXES[1], false).filter(has_both))
++}
++
++fn check_box_size(face: &Typeface, size: f32) -> f32 {
++    let (_, bounds) = Font::new(face.clone(), 100.0).measure_str("☐", None);
++    let height = bounds.height() / 100.0;
++    size * (CHECK_BOX_HEIGHT / height.max(0.1)).clamp(0.5, 2.0)
+ }
+ 
+ #[derive(Default)]
+@@ -137,15 +193,16 @@ pub(super) fn for_text(
+         .chars()
+         .find(|ch| !crate::renderer::text_glyph_visibility::is_nonprinting_character(*ch))
+     {
+-        return select_typeface_for_character(chain, ch).map(|candidate| {
+-            finish(
+-                candidate_typeface(candidate, font_mgr),
+-                size,
+-                style,
+-                font_mgr,
+-                geometric_text,
+-            )
+-        });
++        if CHECK_BOXES.contains(&ch) {
++            if let Some(face) = check_box_face(chain, font_mgr) {
++                let size = check_box_size(&face, size);
++                return Some(finish(face, size, style, font_mgr, geometric_text));
++            }
++        }
++        return select_typeface_for_character(chain, ch)
++            .map(|candidate| candidate_typeface(candidate, font_mgr))
++            .or_else(|| character_face(font_mgr, ch, style.bold))
++            .map(|face| finish(face, size, style, font_mgr, geometric_text));
+     }
+     if let Some(candidate) = chain.first() {
+         Some(finish(
 diff --git a/src/renderer/skia/text_replay/marks.rs b/src/renderer/skia/text_replay/marks.rs
-index 5d0dc95..aeceb5c 100644
+index 5d0dc95..df13216 100644
 --- a/src/renderer/skia/text_replay/marks.rs
 +++ b/src/renderer/skia/text_replay/marks.rs
-@@ -25,12 +25,23 @@ pub(super) fn draw(
+@@ -25,33 +25,44 @@ pub(super) fn draw(
      }
      let font_size = style.effective_font_size() as f32;
      let make_mark_font = |size: f32| {
@@ -6812,6 +9442,19 @@ index 5d0dc95..aeceb5c 100644
 -            "DejaVu Sans",
 -            FontStyle::normal(),
 -        )
+-        .or_else(|| legacy_typeface_for_style(replay.font_mgr, FontStyle::normal()))
+-        .or_else(|| {
+-            ["RHWP Public Batang", "Noto Sans KR"]
+-                .into_iter()
+-                .find_map(|family| {
+-                    match_supplied_family(replay.custom_typefaces, family, FontStyle::normal())
+-                        .or_else(|| {
+-                            match_supplied_family(
+-                                replay.bundled_typefaces,
+-                                family,
+-                                FontStyle::normal(),
+-                            )
+-                        })
 +        // macOS 에는 DejaVu Sans 가 없다. 표시 글리프를 실제로 가진 글꼴만 골라 빈 상자가 그려지지 않게
 +        // 한다 (SsGi 패치). Menlo 는 DejaVu 와 같은 계열이라 모양도 같다.
 +        let mut font = ["DejaVu Sans", "Menlo", "Apple Symbols"]
@@ -6827,16 +9470,52 @@ index 5d0dc95..aeceb5c 100644
 +                    ['\u{2228}', '\u{2192}', '\u{2193}', '\u{21B5}']
 +                        .into_iter()
 +                        .all(|mark| typeface.unichar_to_glyph(mark as i32) != 0)
-+                })
+                 })
+-        })
+-        .map(|tf| Font::new(tf, size))
+-        .unwrap_or_else(|| {
+-            let mut font = Font::default();
+-            font.set_size(size);
+-            font
+-        });
 +            })
-         .or_else(|| legacy_typeface_for_style(replay.font_mgr, FontStyle::normal()))
-         .or_else(|| {
-             ["RHWP Public Batang", "Noto Sans KR"]
++            .or_else(|| legacy_typeface_for_style(replay.font_mgr, FontStyle::normal()))
++            .or_else(|| {
++                ["RHWP Public Batang", "Noto Sans KR"]
++                    .into_iter()
++                    .find_map(|family| {
++                        match_supplied_family(replay.custom_typefaces, family, FontStyle::normal())
++                            .or_else(|| {
++                                match_supplied_family(
++                                    replay.bundled_typefaces,
++                                    family,
++                                    FontStyle::normal(),
++                                )
++                            })
++                    })
++            })
++            .map(|tf| Font::new(tf, size))
++            .unwrap_or_else(|| {
++                let mut font = Font::default();
++                font.set_size(size);
++                font
++            });
+         font.set_edging(font::Edging::AntiAlias);
+         font
+     };
 diff --git a/src/renderer/style_resolver.rs b/src/renderer/style_resolver.rs
-index 359eb83..ebc0609 100644
+index 359eb83..775ea9c 100644
 --- a/src/renderer/style_resolver.rs
 +++ b/src/renderer/style_resolver.rs
-@@ -1814,7 +1814,13 @@ fn try_resolve_single_para_style<A: storage::Storage>(
+@@ -1800,6 +1800,7 @@ fn try_resolve_single_para_style<A: storage::Storage>(
+         head_type: ps.head_type,
+         para_level: ps.para_level,
+         numbering_id: ps.numbering_id,
++        checked: ps.checked,
+         border_fill_id: ps.border_fill_id,
+         border_spacing: [
+             hwpunit_to_px(ps.border_spacing[0] as i32, dpi),
+@@ -1814,7 +1815,13 @@ fn try_resolve_single_para_style<A: storage::Storage>(
          auto_tab_left: tab_def.is_some_and(|td| td.auto_tab_left),
          auto_tab_right,
          condense_min_space: ((ps.attr1 >> 9) & 0x7f).min(75) as u8,
@@ -6851,3 +9530,46 @@ index 359eb83..ebc0609 100644
          korean_break_unit: ((ps.attr1 >> 7) & 0x01) as u8,
          widow_orphan: (ps.attr1 >> 16) & 1 != 0,
          keep_with_next: (ps.attr1 >> 17) & 1 != 0,
+diff --git a/src/renderer/style_resolver/resolved.rs b/src/renderer/style_resolver/resolved.rs
+index 9029222..cafbf3b 100644
+--- a/src/renderer/style_resolver/resolved.rs
++++ b/src/renderer/style_resolver/resolved.rs
+@@ -409,6 +409,8 @@ pub struct ResolvedParaStyle {
+     pub para_level: u8,
+     /// 번호/글머리표 ID 참조
+     pub numbering_id: u16,
++    /// 확인용 글머리표에 체크했는지.
++    pub checked: bool,
+     /// 테두리/배경 ID 참조 (0이면 없음)
+     pub border_fill_id: u16,
+     /// 테두리 안쪽 간격 (좌, 우, 상, 하) (px)
+@@ -460,6 +462,7 @@ impl Default for ResolvedParaStyle {
+             head_type: HeadType::None,
+             para_level: 0,
+             numbering_id: 0,
++            checked: false,
+             border_fill_id: 0,
+             border_spacing: [0.0; 4],
+             border_connect: false,
+@@ -700,7 +703,7 @@ impl Drop for SectionTabScope {
+ 
+ crate::storage::clone_fields!(ResolvedCharStyle, {text_paint, font_family, font_families, font_families_metric_trusted, font_families_glyph_fallback_advance_explicit, font_families_hft_hangul, font_families_source_hft, font_families_source_ttf, font_families_verified_hft_bold_tracking, font_families_hft_print_frame, font_families_preserve_glyph_ink, font_families_hft_fullwidth_dot, ascii_punct_latin_slot, explicit_latin_slot, font_families_metric_face, font_families_original_glyph_metric_face, font_space_em, font_size, font_sizes, font_positions, bold, italic, text_color, underline, underline_color, strike_color, strikethrough, letter_spacing, letter_spacings, ratio, ratios, border_fill_id, outline_type, shadow_type, shadow_color, shadow_offset_x, shadow_offset_y, emboss, engrave, superscript, subscript, emphasis_dot, underline_shape, strike_shape, kerning, shade_color});
+ 
+-crate::storage::clone_fields!(ResolvedParaStyle, {alignment, vertical_alignment, line_spacing, line_spacing_type, margin_left, margin_right, indent, spacing_before, spacing_after, head_type, para_level, numbering_id, border_fill_id, border_spacing, border_connect, border_ignore_margin, default_tab_width, tab_stops, auto_tab_left, auto_tab_right, condense_min_space, english_break_unit, korean_break_unit, widow_orphan, keep_with_next, keep_lines, page_break_before});
++crate::storage::clone_fields!(ResolvedParaStyle, {alignment, vertical_alignment, line_spacing, line_spacing_type, margin_left, margin_right, indent, spacing_before, spacing_after, head_type, para_level, numbering_id, checked, border_fill_id, border_spacing, border_connect, border_ignore_margin, default_tab_width, tab_stops, auto_tab_left, auto_tab_right, condense_min_space, english_break_unit, korean_break_unit, widow_orphan, keep_with_next, keep_lines, page_break_before});
+ 
+ crate::storage::clone_fields!(ResolvedBorderStyle, {borders, fill_color, pattern, gradient, image_fill, diagonal_attr, diagonal, center_line});
+ 
+diff --git a/src/serializer/hwpx/header.rs b/src/serializer/hwpx/header.rs
+index 24701e5..6652b53 100644
+--- a/src/serializer/hwpx/header.rs
++++ b/src/serializer/hwpx/header.rs
+@@ -1235,7 +1235,7 @@ where
+             ("fontLineHeight", &font_line_height),
+             ("snapToGrid", &snap_to_grid),
+             ("suppressLineNumbers", "0"),
+-            ("checked", "0"),
++            ("checked", if ps.checked { "1" } else { "0" }),
+         ],
+         storage,
+     )?;

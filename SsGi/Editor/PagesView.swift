@@ -506,6 +506,7 @@ final class PagesView: NSView, NSTextInputClient {
     // MARK: - 커서 깜빡임
 
     override func becomeFirstResponder() -> Bool {
+        editor.openField.commit()
         restartBlink()
         return true
     }

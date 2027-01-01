@@ -128,6 +128,8 @@ private struct FormatMenuItems: View {
                     .keyboardShortcut("a", modifiers: [.option, .shift])
             }
             Divider()
+            ListMenuItems(editor: editor)
+            Divider()
             Button("진하게") { editor?.toggle(\.bold) }
                 .keyboardShortcut("b")
             Button("기울임") { editor?.toggle(\.italic) }

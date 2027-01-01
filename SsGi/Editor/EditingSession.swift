@@ -31,7 +31,13 @@ nonisolated enum EditIntent: Sendable {
     case applyStyle(char: CharFormat, para: ParaFormat)
     /// 조판 부호 지우기: 고른 갈래를 문서 전체에서 지운다.
     case deleteLayoutCodes([String])
-    /// Tab/⇧Tab: 표의 다음·앞 셀 처음으로 커서를 옮긴다. 마지막 셀에서 Tab 이면 줄을 추가한다.
+    /// 글머리표와 문단 번호.
+    case list(ListAction)
+    /// 문단 첫머리에 친 "1. " 같은 글을 목록으로 바꾼다.
+    case autoList(AutoList)
+    /// Tab/⇧Tab: 표에서는 셀을 옮기고, 목록의 첫머리나 여러 문단을 고른 데서는 수준을 바꾼다. 그 밖에는 탭을 넣는다.
+    case tab(forward: Bool)
+    /// 셀의 처음으로 커서를 옮긴다. 마지막 셀 다음이면 줄을 추가한다.
     case moveToCell(TextPosition)
     /// 표 만들기·편집. 셀 블록이 있으면 그 셀들에, 없으면 커서가 든 셀에 실행한다.
     case table(TableAction)
@@ -51,7 +57,8 @@ nonisolated enum EditIntent: Sendable {
     /// 셀 블록을 두고 실행하는 의도인지. 나머지는 실행하기 전에 블록을 푼다.
     var usesCellBlock: Bool {
         switch self {
-        case .drag, .cellBlock, .table, .pasteCells, .command, .copy, .cut, .charFormat, .paraFormat, .applyStyle: true
+        case .drag, .cellBlock, .table, .pasteCells, .command, .copy, .cut, .charFormat, .paraFormat, .applyStyle,
+             .list: true
         case let .click(_, _, _, extend): extend
         default: false
         }
@@ -75,6 +82,8 @@ nonisolated enum EditIntent: Sendable {
         case .cut: "오려 두기"
         case .replaceAll: "모두 바꾸기"
         case .deleteLayoutCodes: "조판 부호 지우기"
+        case let .list(action): action.name
+        case .autoList: "자동 목록"
         case .moveToCell: "줄 추가"
         case let .table(action): action.name
         default: "입력"
@@ -87,6 +96,27 @@ nonisolated enum CellBlockChange: Sendable, Equatable {
     case extend
     case whole
     case clear
+}
+
+/// 문서 아래에 잠깐 띄울 안내.
+nonisolated struct EditorNotice: Sendable, Equatable, ExpressibleByStringInterpolation {
+    /// 안내에 붙는 단추. 방금 한 일을 다르게 하고 싶을 때 누른다.
+    struct Choice: Sendable, Equatable {
+        var title: String
+        var action: ListAction
+        /// 방금 한 것을 되돌리고 나서 한다.
+        var replacesLast = false
+    }
+
+    var text: String
+    var choice: Choice?
+
+    init(_ text: String, choice: Choice? = nil) {
+        self.text = text
+        self.choice = choice
+    }
+
+    init(stringLiteral value: String) { text = value }
 }
 
 /// 사용자에게 안내만 하면 되는 편집 실패.
@@ -128,7 +158,11 @@ nonisolated struct EditSnapshot: Sendable {
     /// 입력기에 알려 줄 커서 둘레의 글.
     var inputText: InputText
     /// 끝난 뒤 보여줄 안내 (예: 줄을 추가했어요).
-    var notice: String?
+    var notice: EditorNotice?
+    /// 편집 종류만으로는 알 수 없을 때, 실행 취소 메뉴에 보일 이름 (예: 할 일을 눌러 체크함).
+    var undoName: String?
+    /// 방금 친 글이 목록의 첫머리 모양이면 그것.
+    var autoList: AutoList?
 }
 
 /// 열린 문서 하나의 편집 상태. **엔진 스레드에서만** 만들고 쓴다.
@@ -153,7 +187,10 @@ nonisolated final class EditingSession: @unchecked Sendable {
     private var cellBlock: (anchor: CellBlock, focus: CellBlock)?
     /// 끄는 동안 표 구조를 매번 다시 읽지 않도록 리비전과 함께 들고 있는다.
     private var cachedTable: (revision: UInt64, info: TableInfo)?
-    private var notice: String?
+    private var notice: EditorNotice?
+    private var undoName: String?
+    /// 마지막으로 알려 준 목록 상태.
+    private var list = ListState()
 
     /// 이어서 친(또는 지운) 글자들. 낱말 단위로 실행 취소 한 번에 묶는다.
     private struct TypingRun {
@@ -178,7 +215,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
         "fontSize", "fontSizeDelta", "spacing", "spacingDelta", "ratio", "ratioDelta", "relativeSize", "charOffset",
         "textColor", "shadeColor", "underlineColor", "strikeColor", "shadowColor", "shadowOffsetX", "shadowOffsetY",
         "marginLeft", "marginRight", "indent", "spacingBefore", "spacingAfter", "lineSpacing", "lineSpacingType",
-        "lineSpacingDelta",
+        "lineSpacingDelta", "list.start", "list.distance", "list.widthAdjust", "list.textColor", "list.fontSize",
     ]
     private static let longestRun = 40
     private var typingRun: TypingRun?
@@ -303,19 +340,56 @@ nonisolated final class EditingSession: @unchecked Sendable {
             } ?? false
             apply(try change(block))
             formatRun = nil
-            guard historyEntries == 1, keys.isSubset(of: Self.adjustable) else { return }
+            guard historyEntries == 1, !keys.isEmpty, keys.isSubset(of: Self.adjustable) else { return }
             if continues, try session.mergeLastEdits(revision: revision).historyChanged { historyEntries = 0 }
             formatRun = FormatRun(keys: keys, selection: selection, block: block, time: .now)
+        }
+
+        func insert(_ text: String) throws {
+            try ensureEditing()
+            try resumeSavedComposition()
+            if let id = compositionID {
+                apply(try session.updateComposition(id: id, text: text, revision: revision))
+                apply(try session.commitComposition(id: id, revision: revision))
+            } else {
+                isContinuingRun = continues(.typing)
+                apply(try session.replaceSelection(with: text, revision: revision))
+            }
+            try join(.typing, count: text.count, closes: text.last?.isWhitespace ?? true, isContinuing: isContinuingRun)
+        }
+
+        func moveToCell(_ target: TextPosition) throws {
+            do {
+                try select(.caret(at: target))
+            } catch let RhwpError.failed(_, message) where message.contains("outside the document") {
+                // 마지막 셀 다음: 한글처럼 아래에 줄을 추가하고 그 줄 첫 셀로 간다.
+                guard target.cellPath.count == 1 else { return }
+                apply(try session.table(
+                    .insertRows(below: true, count: 1, enter: true), block: nil, revision: revision
+                ))
+                notice = "아래에 줄을 추가했어요"
+                undoName = "줄 추가"
+            }
+        }
+
+        func list(_ action: ListAction) throws {
+            try ensureEditing()
+            try format(action.adjustedKeys) { try session.list(action, block: $0, revision: revision) }
+            listAction = action
         }
 
         // 셀 블록은 블록에 쓰는 명령에서만 남는다. 다른 데를 누르거나 글자를 치면 풀린다.
         if !intent.usesCellBlock { cellBlock = nil }
         if case .drag = intent {} else { unitDrag = nil }
         switch intent {
-        case .charFormat, .paraFormat: break
+        case .charFormat, .paraFormat, .list: break
         default: formatRun = nil
         }
         notice = nil
+        undoName = nil
+        let listBefore = self.list
+        var listAction: ListAction?
+        var typedSpace = false
         switch intent {
         case .insert, .mark: break
         case .unmark, .command(.deleteBackward): savedComposition = nil
@@ -335,6 +409,10 @@ nonisolated final class EditingSession: @unchecked Sendable {
             } else {
                 cellBlock = nil
                 try select(.caret(at: hit.position), atLineEnd: hit.atLineEnd)
+                if let isChecked = try checkBox(at: hit.position, x: x) {
+                    apply(try session.list(.check(!isChecked), block: nil, revision: revision))
+                    undoName = ListAction.check(true).name
+                }
             }
             preferredX = nil
 
@@ -425,16 +503,8 @@ nonisolated final class EditingSession: @unchecked Sendable {
             preferredX = nil
 
         case let .insert(text):
-            try ensureEditing()
-            try resumeSavedComposition()
-            if let id = compositionID {
-                apply(try session.updateComposition(id: id, text: text, revision: revision))
-                apply(try session.commitComposition(id: id, revision: revision))
-            } else {
-                isContinuingRun = continues(.typing)
-                apply(try session.replaceSelection(with: text, revision: revision))
-            }
-            try join(.typing, count: text.count, closes: text.last?.isWhitespace ?? true, isContinuing: isContinuingRun)
+            try insert(text)
+            typedSpace = text == " "
             preferredX = nil
 
         case let .mark(text):
@@ -480,7 +550,10 @@ nonisolated final class EditingSession: @unchecked Sendable {
             case .fieldRemoved: notice = "빈 누름틀을 지웠어요"
             case nil: break
             }
-            if command == .deleteBackward { try join(.deleting, count: 1, isContinuing: isContinuing) }
+            if command == .deleteBackward {
+                // 커서는 그대로인데 문서가 바뀌었으면 글머리표를 뗀 것이다. 이어서 지우는 글자와 묶지 않는다.
+                if before == selection { typingRun = nil } else { try join(.deleting, count: 1, isContinuing: isContinuing) }
+            }
             // 셀 글자를 다 고른 채 한 번 더 모두 선택하면 표의 모든 셀을 고른다.
             if command == .selectAll, before == selection, let focus = selection?.focus,
                let info = try? tableInfo(at: focus)
@@ -552,17 +625,49 @@ nonisolated final class EditingSession: @unchecked Sendable {
 
         case let .moveToCell(target):
             try commitComposition()
-            do {
-                try select(.caret(at: target))
-            } catch let RhwpError.failed(_, message) where message.contains("outside the document") {
-                // 마지막 셀 다음: 한글처럼 아래에 줄을 추가하고 그 줄 첫 셀로 간다.
-                guard target.cellPath.count == 1 else { break }
-                apply(try session.table(
-                    .insertRows(below: true, count: 1, enter: true), block: nil, revision: revision
-                ))
-                notice = "아래에 줄을 추가했어요"
+            try moveToCell(target)
+            preferredX = nil
+
+        case let .tab(forward):
+            try commitComposition()
+            if let position = selection?.focus, let leaf = position.cellPath.last {
+                let cell = Int(leaf.cell) + (forward ? 1 : -1)
+                guard cell >= 0 else {
+                    notice = "첫 셀이에요"
+                    break
+                }
+                var target = position
+                target.cellPath[target.cellPath.count - 1] = CellPathEntry(
+                    control: leaf.control, cell: UInt32(cell), paragraph: 0
+                )
+                target.scalarOffset = 0
+                try moveToCell(target)
+            } else if try tabShiftsLevel() {
+                let action = ListAction.shiftLevel(forward ? 1 : -1)
+                try list(action)
+                undoName = action.name
+            } else if forward {
+                try insert("\t")
             }
             preferredX = nil
+
+        case let .list(action):
+            try ensureEditing()
+            try commitComposition()
+            try list(action)
+
+        case let .autoList(auto):
+            guard compositionID == nil, let selection, selection.isCollapsed,
+                  try typedBefore(selection.focus) == auto.typed
+            else { break }
+            apply(try session.execute(.deleteToLineStart, preferredX: nil, revision: revision).outcome)
+            apply(try session.list(auto.action, block: nil, revision: revision))
+            // "1. " 이라고 쳤으면 앞 목록에 이어지지 않고 1번부터다.
+            if case .number = auto.action, try session.formatState(block: nil, revision: revision).list.number != 1 {
+                apply(try session.list(.restart(1), block: nil, revision: revision))
+            }
+            while historyEntries > 1, try session.mergeLastEdits(revision: revision).historyChanged { historyEntries -= 1 }
+            notice = "목록으로 바꿨어요. 글자로 두려면 바로 ⌫ 를 누르세요"
 
         case let .deleteLayoutCodes(kinds):
             try ensureEditing()
@@ -596,7 +701,62 @@ nonisolated final class EditingSession: @unchecked Sendable {
         }
 
         if intent.isUndoable { unreportedEntries = 0 }
-        return try snapshot(documentChanged: documentChanged, historyEntries: historyEntries, clipboard: clipboard)
+        var result = try snapshot(documentChanged: documentChanged, historyEntries: historyEntries, clipboard: clipboard)
+        if let listAction {
+            result.notice = Self.notice(after: listAction, isChanged: documentChanged, before: listBefore, now: self.list)
+        }
+        if typedSpace, !self.list.isInList, let selection, selection.isCollapsed {
+            result.autoList = AutoList(typed: try typedBefore(selection.focus))
+        }
+        return result
+    }
+
+    // MARK: - 목록
+
+    /// 문단의 처음부터 커서까지 친 글. 너무 길거나 앞에 개체가 있으면 빈 글이다.
+    private func typedBefore(_ position: TextPosition) throws -> String {
+        guard position.scalarOffset > 0, position.scalarOffset <= AutoList.longest else { return "" }
+        let context = try session.inputText(revision: revision)
+        guard context.start?.scalarOffset == 0 else { return "" }
+        return String(String.UnicodeScalarView(context.text.unicodeScalars.prefix(Int(position.scalarOffset))))
+    }
+
+    /// Tab 이 수준을 바꿀 자리인지: 목록 문단의 첫머리거나, 여러 문단을 골랐을 때.
+    private func tabShiftsLevel() throws -> Bool {
+        guard let selection else { return false }
+        if selection.anchor.leafParagraph != selection.focus.leafParagraph { return true }
+        guard selection.isCollapsed, selection.focus.scalarOffset == 0, isEditing else { return false }
+        return try session.formatState(block: nil, revision: revision).list.isInList
+    }
+
+    /// 글의 왼쪽에 있는 할 일의 네모를 눌렀으면 지금 체크했는지. 아니면 nil.
+    private func checkBox(at position: TextPosition, x: Double) throws -> Bool? {
+        guard position.scalarOffset == 0, let caret = try session.caretRect(for: position),
+              x < caret.x - 1, x > caret.x - caret.height * 2
+        else { return nil }
+        return try session.formatState(block: nil, revision: revision).list.checked
+    }
+
+    /// 목록 명령이 사용자의 생각과 다를 수 있을 때, 다르게 하는 단추를 붙인 안내.
+    private static func notice(after action: ListAction, isChanged: Bool, before: ListState, now: ListState) -> EditorNotice? {
+        switch action {
+        case let .shiftLevel(by) where !isChanged:
+            return before.isInList ? (by < 0 ? "가장 위 수준이에요" : "가장 아래 수준이에요") : nil
+        case let .number(levels, false) where isChanged:
+            if before.kind == .number, (before.count ?? 0) > 1 {
+                return EditorNotice("고른 문단의 번호만 바꿨어요", choice: .init(
+                    title: "목록 전체 바꾸기", action: .number(levels, wholeList: true), replacesLast: true
+                ))
+            }
+            if now.skipsText == true, let marker = now.marker {
+                return EditorNotice("앞 번호에 이어 \(marker) 로 시작했어요", choice: .init(title: "1번부터 시작", action: .restart(1)))
+            }
+            if let continued = now.continued {
+                return EditorNotice("새 목록을 시작했어요", choice: .init(title: "앞 목록에 이어서 \(continued)", action: .continuePrevious))
+            }
+            return nil
+        default: return nil
+        }
     }
 
     private func pasteStyled(html: String, plain: String) throws -> EditOutcome {
@@ -705,13 +865,14 @@ nonisolated final class EditingSession: @unchecked Sendable {
         let caret = selection.flatMap { try? session.caretRect(for: $0.focus, atLineEnd: isAtLineEnd) }
         let rects = selection.flatMap { $0.isCollapsed ? nil : try? session.selectionRects(for: $0) } ?? []
         let format = selection == nil || !isEditing ? nil : try? session.formatState(block: currentBlock(), revision: revision)
+        list = format?.list ?? ListState()
         return EditSnapshot(
             sequence: sequence, revision: revision, pageCount: pageCount, pageSizes: sizes,
             selection: selection, caret: caret, selectionRects: rects,
             isComposing: compositionID != nil, canUndo: info.canUndo, canRedo: info.canRedo,
             documentChanged: documentChanged, historyEntries: historyEntries, clipboard: clipboard,
             formatState: format, table: tableState(caretPage: caret?.page),
-            inputText: (try? session.inputText(revision: revision)) ?? InputText(), notice: notice
+            inputText: (try? session.inputText(revision: revision)) ?? InputText(), notice: notice, undoName: undoName
         )
     }
 
