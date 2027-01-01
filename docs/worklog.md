@@ -144,6 +144,23 @@ HWP 의 목록은 문단 모양에 든 세 값(머리 종류, 정의 번호, 수
 - `ui-probe` 는 코드와 엔진이 그대로면 다시 빌드하지 않는다. 그림을 견주려면 `UIPROBE_DARK=1` 로 어두운 모드도 찍는다.
 - 열린 묶음 안에서 `undo()` 를 부르면 예외가 나고, 그 뒤 Swift 동시성 상태가 깨져 엉뚱한 곳에서 꺼진다.
 
+## 겹치는 표 고치기 (브랜치 `fix/fixed-floats`, **하는 중**)
+
+증상: 방송 대본처럼 결재란(종이에 고정한 표)과 본문 표(문단을 따라 흐르는 표)를 글자 없는 문단 하나에 매단 문서에서 표가 겹치고,
+제목과 첫 표가 2쪽에 그려진다. 원인은 엔진이 선언 순서대로 쌓다가 쪽이 넘어간 뒤에 고정 개체를 놓고, 흐르는 표가 고정 표를 피하지 않는 것이다.
+
+한컴 뷰어 12.31 에서 시험 문서 18가지로 확인한 규칙 (`fixed_floats.rs` 머리말에도 적음):
+- 고정 표는 앵커 문단이 있는 쪽의 제자리. 흐르는 표("쪽 영역 안으로 제한")는 **먼저 선언된** 자리차지 표 아래로 밀린다.
+  앞 문단의 고정 표도 피하고, 나중에 선언된 고정 표와는 겹친다. 가로로 안 겹치면 나란히. 글 앞·글 뒤 개체와 "제한"을 끈 표는 안 밀린다
+- 안 들어가면 그 표만 다음 쪽 첫머리로(나눌 수 있는 표도 한 쪽에 들어가면 통째로). 뒤에 선언된 작은 표는 앵커 쪽의 남은 자리에 들어간다
+- 호스트 줄과 뒤 글은 앵커 쪽에 남아 띠를 피해 흐른다. 쪽 나누기는 밀린 표가 있는 쪽의 다음 쪽에서 시작한다
+
+- [x] 쪽 배정(`src/renderer/typeset/controls/fixed_floats.rs`): 문제의 대본이 한컴과 같은 3쪽 배정이 됨 (개발용 빌드의 쪽 배치 출력으로 확인)
+- [ ] 그리기(`layout.rs`)에서 표와 뒤 글의 세로 자리가 배정과 같은지 그림으로 확인
+- [ ] 고정 표 다음 **문단**에 표가 하나만 있는 경우, 편집한 뒤의 배치
+- [ ] 문서 26개의 그림 지문 비교, 편집 시험, 배포용 엔진 빌드, 앱 빌드
+- 배포용 엔진(`ThirdParty/RhwpNative`)과 `build/SsGi.app` 에는 아직 들어 있지 않다.
+
 ## 다음 후보
 
 1. 엔진이 못 그리는 문단 설정: 외톨이줄 보호·다음 문단과 함께·문단 보호(쪽 나누기), 한 줄로 입력, 간격 자동 조절, 세로 정렬
@@ -168,7 +185,7 @@ HWP 의 목록은 문단 모양에 든 세 값(머리 종류, 정의 번호, 수
   배포하기 전에 `./scripts/build-rhwp.sh` 로 다시 만든다.
 - rhwp 패치는 `patches/rhwp/0001-native-core-command.patch` 하나에 누적한다(엔진 명령 통로 + 찾기/바꾸기 + 표 칸 편집 + 조판 부호).
   새 파일은 `git add -N` 한 뒤에 뽑는다:
-  `F=(src/native_host/{core_command,table_command,slots,format_command,list_command}.rs src/document_core/commands/html_import/lists.rs); git -C ThirdParty/rhwp add -N $F && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch; git -C ThirdParty/rhwp reset -q $F`
+  `F=(src/native_host/{core_command,table_command,slots,format_command,list_command}.rs src/document_core/commands/html_import/lists.rs src/renderer/typeset/controls/fixed_floats.rs); git -C ThirdParty/rhwp add -N $F && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch; git -C ThirdParty/rhwp reset -q $F`
 - 엔진의 줄 정보를 직접 찍어 보려면 `ThirdParty/rhwp/bindings/Native/examples/<이름>.rs` 에 작은 프로그램을 두고
   `cargo run --profile release-test … --example <이름>` (라이브러리가 이미 빌드되어 있으면 몇 초). 패치에는 넣지 않는다.
 - 엔진 시험 프로그램: `tools/engine-probes/run.sh cellprobe <문서> [찾을 글자]` (표 셀 안 편집), `clipprobe`(서식 유지 붙이기), `layoutprobe <문서> [갈래,…]`(조판 부호),
