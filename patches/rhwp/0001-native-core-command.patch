@@ -1239,6 +1239,18 @@ index 76e93a6..8d10727 100644
      let level_index =
          (para_shape.para_level as usize).min(crate::model::style::NUMBERING_LEVELS - 1);
      let format = &numbering.level_formats[level_index];
+diff --git a/src/document_core/queries/rendering.rs b/src/document_core/queries/rendering.rs
+index 75fcef0..781f2fa 100644
+--- a/src/document_core/queries/rendering.rs
++++ b/src/document_core/queries/rendering.rs
+@@ -9996,6 +9996,7 @@ mod tests {
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         };
+ 
+         let h = compute_hwp_used_height(&cc, &paragraphs, 96.0).expect("값이 있어야 함");
 diff --git a/src/model/paragraph.rs b/src/model/paragraph.rs
 index 743cfd6..0e9a127 100644
 --- a/src/model/paragraph.rs
@@ -8911,7 +8923,7 @@ index 941e564..05c4a17 100755
                      cursor.last_break_char_idx = *start_idx;
                      cursor.width_at_last_break = cursor.lw;
 diff --git a/src/renderer/layout.rs b/src/renderer/layout.rs
-index abb3f93..f896854 100644
+index abb3f93..108f2ad 100644
 --- a/src/renderer/layout.rs
 +++ b/src/renderer/layout.rs
 @@ -2918,6 +2918,8 @@ pub(crate) struct NumberingState {
@@ -8999,6 +9011,115 @@ index abb3f93..f896854 100644
  };
  
  #[cfg(test)]
+@@ -7272,6 +7304,7 @@ impl LayoutEngine {
+             paragraph_float_placements: placements.paragraph_float_placements,
+             float_pushed_line_spacings: placements.float_pushed_line_spacings,
+             page_band_flow_starts: placements.page_band_flow_starts,
++            pinned_hosts: placements.pinned_hosts,
+         };
+         let page_content = PageContent {
+             page_index: 0,
+@@ -8617,12 +8650,23 @@ impl LayoutEngine {
+             // 일반 paragraph로 layout하면 본문 하단 밖에 빈 줄을 재배치해
+             // LAYOUT_OVERFLOW를 남긴다. item은 유지해 dump/selection 순서를 보존하고,
+             // draw와 advance만 생략한다.
+-            if is_deferred_blank_para_float_stack_anchor(
+-                item,
+-                item_ordinal,
+-                &col_content.items,
+-                paragraphs,
+-            ) {
++            // 고정 개체와 얽힌 문단의 줄은 조판이 정한 자리에서 흐름을 차지한다 (SsGi 패치).
++            let pinned_host = col_content.pinned_hosts.get(&(
++                item_para,
++                match item {
++                    PageItem::FullParagraph { .. } => 0,
++                    PageItem::PartialParagraph { start_line, .. } => *start_line,
++                    _ => crate::renderer::pagination::PINNED_OBJECTS,
++                },
++            ));
++            if pinned_host.is_none()
++                && is_deferred_blank_para_float_stack_anchor(
++                    item,
++                    item_ordinal,
++                    &col_content.items,
++                    paragraphs,
++                )
++            {
+                 continue;
+             }
+             // [Task #901 Stage 8/10] post-jump 적용: 직전 anchor paragraph 가 flow-around 로
+@@ -8647,6 +8691,13 @@ impl LayoutEngine {
+             // TopAndBottom 글상자: 앵커 문단에 도달하면 y_offset을 글상자 하단 아래로 점프
+             let mut shape_jumped = false;
+             for &(anchor_pi, bottom_y) in &shape_reserved {
++                // 고정 개체와 얽힌 문단은 조판이 줄의 자리를 이미 정했다 (SsGi 패치).
++                if col_content
++                    .pinned_hosts
++                    .contains_key(&(anchor_pi, crate::renderer::pagination::PINNED_OBJECTS))
++                {
++                    continue;
++                }
+                 if item_para == anchor_pi && bottom_y > y_offset {
+                     // [Task #901 Stage 8] flow-around 시도: anchor 의 text height 가 picture 위
+                     // 영역 (col_area.y ~ picture_top_y) 에 fit 가능하면 pre-jump skip.
+@@ -9061,6 +9112,9 @@ impl LayoutEngine {
+                     }
+                 }
+             }
++            if let Some(host) = pinned_host {
++                y_offset = col_area.y + host.start;
++            }
+             // Empty Square sibling 표 직전의 본문은 같은 물리 페이지의 raw LINE_SEG
+             // 좌표를 따른다. 일반 cursor가 앞선 표의 측정 높이만큼 늦어지면 본문이
+             // 다음 pair(표 2/그림 9) 위에 그려진다. 다음 항목이 정확히 이 pair이고,
+@@ -10842,6 +10896,9 @@ impl LayoutEngine {
+                     }
+                 }
+             }
++            if let Some(host) = pinned_host {
++                new_y = col_area.y + host.end;
++            }
+             if std::env::var_os("RHWP_DIAG_FLOW_ORIGIN").is_some() {
+                 eprintln!(
+                     "FLOW_END sec={} pi={} from={} to={}",
+@@ -13124,8 +13181,14 @@ impl LayoutEngine {
+                     .map(|hu| hwpunit_to_px(hu, self.dpi))
+                     .unwrap_or(0.0);
+                 let x = match t.common.horz_align {
++                    // 오른쪽 정렬의 오프셋은 오른끝에서 안쪽으로 잰다. 받는 쪽이 오프셋을 더하므로
++                    // 두 번 뺀다 (SsGi 패치).
+                     crate::model::shape::HorzAlign::Right
+-                    | crate::model::shape::HorzAlign::Outside => area_x + (area_w - tbl_w).max(0.0),
++                    | crate::model::shape::HorzAlign::Outside => {
++                        let offset = hwpunit_to_px(t.common.horizontal_offset as i32, self.dpi);
++                        let om_r = hwpunit_to_px(i32::from(t.outer_margin_right).max(0), self.dpi);
++                        area_x + (area_w - tbl_w - om_r).max(0.0) - 2.0 * offset
++                    }
+                     crate::model::shape::HorzAlign::Center => {
+                         area_x + (area_w - tbl_w).max(0.0) / 2.0
+                     }
+@@ -17814,6 +17877,8 @@ pub(crate) struct EndnoteColumnPlacements {
+     pub(crate) float_pushed_line_spacings:
+         std::collections::HashMap<usize, super::float_placement::FloatPushedFirstLine>,
+     pub(crate) page_band_flow_starts: std::collections::HashMap<usize, f64>,
++    pub(crate) pinned_hosts:
++        std::collections::HashMap<(usize, usize), crate::renderer::pagination::PinnedHost>,
+ }
+ 
+ /// [#6574] 한/글 글자 상자에서 기준선 위가 차지하는 비율. 글자 상자는 기준선 위 85% ·
+diff --git a/src/renderer/layout/integration_tests.rs b/src/renderer/layout/integration_tests.rs
+index 37ea8d8..1340a75 100644
+--- a/src/renderer/layout/integration_tests.rs
++++ b/src/renderer/layout/integration_tests.rs
+@@ -145,6 +145,7 @@ mod tests {
+                 paragraph_float_placements: Default::default(),
+                 float_pushed_line_spacings: Default::default(),
+                 page_band_flow_starts: Default::default(),
++                pinned_hosts: Default::default(),
+             }],
+             active_header: None,
+             active_footer: None,
 diff --git a/src/renderer/layout/paragraph_layout.rs b/src/renderer/layout/paragraph_layout.rs
 index 01c9071..a0ef4f4 100755
 --- a/src/renderer/layout/paragraph_layout.rs
@@ -9171,6 +9292,18 @@ index 01c9071..a0ef4f4 100755
                      list_marker_geometry_for(
                          num_text,
                          *head,
+diff --git a/src/renderer/layout/paragraph_layout/issue_2439_lineseg_indent_tests.rs b/src/renderer/layout/paragraph_layout/issue_2439_lineseg_indent_tests.rs
+index c8726ba..b4c7f6b 100644
+--- a/src/renderer/layout/paragraph_layout/issue_2439_lineseg_indent_tests.rs
++++ b/src/renderer/layout/paragraph_layout/issue_2439_lineseg_indent_tests.rs
+@@ -148,6 +148,7 @@ fn synthetic_lineseg_indent_tree() -> crate::renderer::render_tree::PageRenderTr
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         }],
+         active_header: None,
+         active_footer: None,
 diff --git a/src/renderer/layout/paragraph_layout/list_marker_geometry.rs b/src/renderer/layout/paragraph_layout/list_marker_geometry.rs
 index 567933e..5e62b72 100644
 --- a/src/renderer/layout/paragraph_layout/list_marker_geometry.rs
@@ -9217,11 +9350,160 @@ index 567933e..5e62b72 100644
              .unwrap_or(glyph_px)
      } else {
          glyph_px
+diff --git a/src/renderer/layout/table_layout.rs b/src/renderer/layout/table_layout.rs
+index 4b61eff..7b9de17 100644
+--- a/src/renderer/layout/table_layout.rs
++++ b/src/renderer/layout/table_layout.rs
+@@ -6798,72 +6798,39 @@ impl LayoutEngine {
+                             col_area.x * 2.0 + col_area.width
+                         }
+                     });
+-                    // 용지/쪽 기준 글앞·글뒤 표도 오프셋은 바깥여백 상자의
+-                    // 원점이다. 측정의 horizontal_range와 같은 여백을 한 번
+-                    // 소비하고, 표 자체의 저장 폭과 세로 절대 배치는 보존한다.
+-                    let om_l =
+-                        crate::renderer::float_placement::overlay_table_outer_margin_left_hu(table)
+-                            .filter(|_| !topbottom_outer_margin_already_applied)
+-                            .map(|hu| hwpunit_to_px(hu, self.dpi))
+-                            .unwrap_or(0.0);
+-                    (om_l, paper_w - om_l)
++                    (0.0, paper_w)
+                 }
+                 HorzRelTo::Page => {
+                     // Task #347: 본문 영역(body_area) 기준. 미설정 시 col_area 폴백.
+                     let body = self.current_body_area.get();
+-                    let (ref_x, ref_w) = if body.2 > 0.0 {
++                    if body.2 > 0.0 {
+                         (body.0, body.2)
+                     } else {
+                         (col_area.x, col_area.width)
+-                    };
+-                    let om_l =
+-                        crate::renderer::float_placement::overlay_table_outer_margin_left_hu(table)
+-                            .filter(|_| !topbottom_outer_margin_already_applied)
+-                            .map(|hu| hwpunit_to_px(hu, self.dpi))
+-                            .unwrap_or(0.0);
+-                    (ref_x + om_l, ref_w - om_l)
+-                }
+-                HorzRelTo::Para => {
+-                    // [#7063] 왼쪽 정렬 자리차지 표의 저장 `horzOffset` 은 **바깥
+-                    // 여백 상자**의 왼끝을 가리킨다 — 표 자신의 왼끝은 거기서
+-                    // `outMargin.left` 만큼 안쪽이다. `#6887` 이 어울림(Square) 표
+-                    // 경로에서 확정한 규칙이고 이 경로만 빠져 있었다.
+-                    let om_l = if matches!(
+-                        table.common.text_wrap,
+-                        TextWrap::Square | TextWrap::BehindText | TextWrap::InFrontOfText
+-                    ) {
+-                        crate::renderer::float_placement::para_relative_left_aligned_outer_margin_left_hu(table)
+-                    } else {
+-                        topbottom_float_outer_margin_left_hu(table)
+                     }
+-                        .filter(|_| !topbottom_outer_margin_already_applied)
+-                        .map(|hu| hwpunit_to_px(hu, self.dpi))
+-                        .unwrap_or(0.0);
+-                    (
+-                        col_area.x + host_margin_left + om_l,
+-                        col_area.width - host_margin_left - om_l,
+-                    )
+                 }
+-                _ => {
+-                    // [#6378] 원본 HWPX 단 기준 RowBreak 1열 자리차지 표만
+-                    // outMargin.left 를 싣는다. 같은 문서 HWP 경로는 283HU=
+-                    // 3.8px 안쪽에 둔다(tac-img-02 1쪽 Table x 79.4 vs 75.6).
+-                    // HWP5 저장 조판 계약과 연속 block 표(#1133)는 여기서
+-                    // 더하지 않는다 — 이중 가산·간격 회귀 금지.
+-                    let om_l = original_hwpx_column_rowbreak_equal_outer_margin_hu(
+-                        !self.profile.get().hwp5_stored_pagination_layout(),
+-                        table,
+-                    )
+-                    // [#7063] 단 기준 왼쪽 정렬 자리차지 표도 같은 여백을 받는다 —
+-                    // 위 `#6378` 술어는 그 부분집합(원본 HWPX·RowBreak·사방 균등)이다.
+-                    .or_else(|| topbottom_float_outer_margin_left_hu(table))
+-                    .or_else(|| {
+-                        crate::renderer::float_placement::overlay_table_outer_margin_left_hu(table)
+-                    })
+-                    .filter(|_| !topbottom_outer_margin_already_applied)
+-                    .map(|hu| hwpunit_to_px(hu, self.dpi))
+-                    .unwrap_or(0.0);
+-                    (col_area.x + om_l, col_area.width)
++                HorzRelTo::Para => (
++                    col_area.x + host_margin_left,
++                    col_area.width - host_margin_left,
++                ),
++                _ => (col_area.x, col_area.width),
++            };
++            // 한컴은 기준(종이·쪽·단·문단)·정렬·글 배치와 상관없이 바깥 여백을 포함한 상자를 놓고
++            // 표는 그 여백만큼 안쪽에 그린다 (SsGi 패치, 한컴 뷰어 12.31 에서 22가지 조합을 확인).
++            let margin = |hu: i16| {
++                if topbottom_outer_margin_already_applied {
++                    0.0
++                } else {
++                    hwpunit_to_px(i32::from(hu).max(0), self.dpi)
++                }
++            };
++            let (ref_x, ref_w) = match horz_align {
++                HorzAlign::Left | HorzAlign::Inside => {
++                    (ref_x + margin(table.outer_margin_left), ref_w)
++                }
++                HorzAlign::Center => (ref_x, ref_w),
++                HorzAlign::Right | HorzAlign::Outside => {
++                    (ref_x, ref_w - margin(table.outer_margin_right))
+                 }
+             };
+             crate::renderer::object_alignment::aligned_horizontal_origin(
 diff --git a/src/renderer/layout/tests.rs b/src/renderer/layout/tests.rs
-index 90955e9..6164a0a 100644
+index 90955e9..2093160 100644
 --- a/src/renderer/layout/tests.rs
 +++ b/src/renderer/layout/tests.rs
-@@ -1958,15 +1958,38 @@ fn test_numbering_state_promote_recalculation() {
+@@ -564,6 +564,7 @@ fn test_build_page_with_paragraph() {
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         }],
+         active_header: None,
+         active_footer: None,
+@@ -658,6 +659,7 @@ fn partial_paragraph_start_line_beyond_lines_does_not_panic() {
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         }],
+         active_header: None,
+         active_footer: None,
+@@ -786,6 +788,7 @@ fn test_layout_with_composed_styles() {
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         }],
+         active_header: None,
+         active_footer: None,
+@@ -944,6 +947,7 @@ fn test_layout_multi_run_x_position() {
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         }],
+         active_header: None,
+         active_footer: None,
+@@ -1375,6 +1379,7 @@ fn test_layout_table_basic() {
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         }],
+         active_header: None,
+         active_footer: None,
+@@ -1540,6 +1545,7 @@ fn test_layout_table_cell_positions() {
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         }],
+         active_header: None,
+         active_footer: None,
+@@ -1958,15 +1964,38 @@ fn test_numbering_state_promote_recalculation() {
      let c1 = state.advance(1, 1, None);
      assert_eq!(c1[1], 1); // 1)
  
@@ -9308,6 +9590,105 @@ index c771e37..6b06337 100644
  /// 번호 형식 문자열의 `^` 제어코드를 실제 번호로 치환.
  ///
  /// - `^1`~`^9`, `^:`: 해당 수준(1~10)의 번호. 한/글은 10수준을 `^:`(숫자 9 다음 글자)로 쓴다
+diff --git a/src/renderer/page_number.rs b/src/renderer/page_number.rs
+index 8b00e1e..a30859f 100644
+--- a/src/renderer/page_number.rs
++++ b/src/renderer/page_number.rs
+@@ -374,6 +374,7 @@ mod tests {
+                 paragraph_float_placements: Default::default(),
+                 float_pushed_line_spacings: Default::default(),
+                 page_band_flow_starts: Default::default(),
++                pinned_hosts: Default::default(),
+             }],
+             active_header: None,
+             active_footer: None,
+diff --git a/src/renderer/pagination.rs b/src/renderer/pagination.rs
+index 1ed086c..480eace 100644
+--- a/src/renderer/pagination.rs
++++ b/src/renderer/pagination.rs
+@@ -977,6 +977,17 @@ pub struct ParagraphOrigin {
+ }
+ crate::storage::clone_copy!(ParagraphOrigin);
+ 
++/// `ColumnContent::pinned_hosts` 에서 글줄이 아니라 개체의 흐름을 찾는 번호 (SsGi 패치).
++pub const PINNED_OBJECTS: usize = usize::MAX;
++
++/// 쪽·종이에 고정한 개체와 얽힌 문단의 항목 하나가 차지하는 흐름 (단 상대 px, SsGi 패치).
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct PinnedHost {
++    pub start: f64,
++    pub end: f64,
++}
++crate::storage::clone_copy!(PinnedHost);
++
+ /// 한 단(Column)에 배치될 콘텐츠
+ #[derive(Debug, Clone)]
+ pub struct ColumnContent {
+@@ -1005,6 +1016,9 @@ pub struct ColumnContent {
+     /// [#7696] 쪽·종이 기준 자리차지 그림·도형의 밴드가 밀어 확정한 문단 시작(단 상대 px).
+     /// 측정(typeset)이 확정하고 배치(layout)가 그 문단의 시작으로 소비한다.
+     pub page_band_flow_starts: std::collections::HashMap<usize, f64>,
++    /// 쪽·종이에 고정한 개체와 얽힌 문단의 흐름 (SsGi 패치). 키는 문단과 첫 줄 번호이고, 그 문단의
++    /// 개체는 `PINNED_OBJECTS` 로 찾는다. 개체는 저마다 정해진 자리에 그리고 흐름은 글줄만 차지한다.
++    pub pinned_hosts: std::collections::HashMap<(usize, usize), PinnedHost>,
+     /// #6812: 텍스트와 TAC 표가 공유하는 확정 줄 결과(단 상대 좌표).
+     pub inline_flow_plans: std::collections::HashMap<usize, super::inline_flow::InlineFlowPlan>,
+     /// #6812: 분할기에서 확정한 단 기준 TAC 배치. 그림 paint 순서와 무관하다.
+@@ -1053,7 +1067,7 @@ pub struct ColumnContent {
+     /// render tree 에 쪽 밖 줄이 남아 `overflow_cell_baseline` 래칫에 계상된다.
+     pub overlay_cuts: Vec<(usize, usize, OverlayCut)>,
+ }
+-crate::storage::clone_fields!(ColumnContent, {paragraph_origins, computed_paragraphs, host_compositions, stored_paragraph_flow_ends, stored_column_top_spacings, paragraph_float_placements, float_pushed_line_spacings, page_band_flow_starts, inline_flow_plans, inline_placements, column_index, start_height, endnote_flow, items, zone_layout, zone_y_offset, wrap_around_paras, used_height, wrap_anchors, overlay_continuations, overlay_cuts});
++crate::storage::clone_fields!(ColumnContent, {paragraph_origins, computed_paragraphs, host_compositions, stored_paragraph_flow_ends, stored_column_top_spacings, paragraph_float_placements, float_pushed_line_spacings, page_band_flow_starts, pinned_hosts, inline_flow_plans, inline_placements, column_index, start_height, endnote_flow, items, zone_layout, zone_y_offset, wrap_around_paras, used_height, wrap_anchors, overlay_continuations, overlay_cuts});
+ 
+ /// 장식 표의 앵커 쪽 내용 소유와 마지막 행의 물리 높이.
+ #[derive(Debug, Clone)]
+@@ -1862,6 +1876,13 @@ impl PaginationResult {
+                                 ((pi as i64 + offset as i64).max(0) as usize, start)
+                             })
+                             .collect(),
++                        pinned_hosts: cc
++                            .pinned_hosts
++                            .iter()
++                            .map(|(&(pi, line), &host)| {
++                                (((pi as i64 + offset as i64).max(0) as usize, line), host)
++                            })
++                            .collect(),
+                         zone_layout: cc.zone_layout.clone(),
+                         zone_y_offset: cc.zone_y_offset,
+                         wrap_around_paras: cc
+diff --git a/src/renderer/pagination/state.rs b/src/renderer/pagination/state.rs
+index efbbb72..290ac1c 100644
+--- a/src/renderer/pagination/state.rs
++++ b/src/renderer/pagination/state.rs
+@@ -117,6 +117,7 @@ impl PaginationState {
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         };
+         if let Some(page) = self.pages.last_mut() {
+             storage.push(&mut page.column_contents, col_content)?;
+@@ -158,6 +159,7 @@ impl PaginationState {
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         };
+         if let Some(page) = self.pages.last_mut() {
+             storage.push(&mut page.column_contents, col_content)?;
+diff --git a/src/renderer/pagination/tests.rs b/src/renderer/pagination/tests.rs
+index e55d2b0..03085e6 100644
+--- a/src/renderer/pagination/tests.rs
++++ b/src/renderer/pagination/tests.rs
+@@ -165,6 +165,7 @@ fn tac_picture_and_shape_require_partial_paragraph_page_routing() {
+             paragraph_float_placements: Default::default(),
+             float_pushed_line_spacings: Default::default(),
+             page_band_flow_starts: Default::default(),
++            pinned_hosts: Default::default(),
+         }],
+         active_header: None,
+         active_footer: None,
 diff --git a/src/renderer/skia/font_lookup.rs b/src/renderer/skia/font_lookup.rs
 index ec9492c..984d556 100644
 --- a/src/renderer/skia/font_lookup.rs
@@ -9561,29 +9942,44 @@ index 9029222..cafbf3b 100644
  crate::storage::clone_fields!(ResolvedBorderStyle, {borders, fill_color, pattern, gradient, image_fill, diagonal_attr, diagonal, center_line});
  
 diff --git a/src/renderer/typeset.rs b/src/renderer/typeset.rs
-index 52ebe11..aa56194 100755
+index 52ebe11..1525f66 100755
 --- a/src/renderer/typeset.rs
 +++ b/src/renderer/typeset.rs
-@@ -341,8 +341,10 @@ struct DeferredStoredFrameControl {
+@@ -341,8 +341,25 @@ struct DeferredStoredFrameControl {
      placement: crate::renderer::float_placement::ParagraphFloatPlacement,
      /// This original zero-origin body starts after the deferred object's page.
      following_body_para_index: Option<usize>,
-+    /// 몇 쪽 뒤의 첫머리인가 (SsGi 패치). 바로 다음 쪽이면 1 이다.
-+    pages_ahead: usize,
++    /// 고정 개체와 얽힌 문단이 맡긴 표 (SsGi 패치). `None` 이면 바로 다음 쪽의 온전한 개체다.
++    reserved: Option<ReservedTable>,
  }
 -crate::storage::clone_fields!(DeferredStoredFrameControl, {kind, para_index, control_index, placement, following_body_para_index});
-+crate::storage::clone_fields!(DeferredStoredFrameControl, {kind, para_index, control_index, placement, following_body_para_index, pages_ahead});
++crate::storage::clone_fields!(DeferredStoredFrameControl, {kind, para_index, control_index, placement, following_body_para_index, reserved});
++
++/// 얽힌 문단이 몇 쪽 뒤 첫머리에 맡겨 둔 표 (SsGi 패치).
++#[derive(Debug, Clone)]
++struct ReservedTable {
++    /// 바로 다음 쪽이면 1 이다.
++    pages_ahead: usize,
++    /// 그 쪽에서 차지하는 상자. 뒤 문단의 표가 피한다.
++    float_box: controls::fixed_floats::FloatBox,
++    /// 여러 쪽에 나눠 놓는 표의 한 조각. 이어지는 조각은 배치 기하가 없을 수 있다.
++    piece: Option<(
++        PageItem,
++        Option<crate::renderer::float_placement::ParagraphFloatPlacement>,
++    )>,
++}
++crate::storage::clone_fields!(ReservedTable, {pages_ahead, float_box, piece});
  
  /// 호스트 문단의 spacing (표 전/후)
  #[derive(Debug, Clone, Copy)]
-@@ -5410,6 +5412,7 @@ impl TypesetEngine {
-             para_index: para_idx,
-             control_index: ctrl_idx,
-         });
-+        st.register_fixed_table(table, hwpunit_to_px(table.common.height as i32, self.dpi));
- 
-         // [Task #439] 누적 정책:
-         // - Square wrap (어울림): max(pre_height, v_off + table_total)
+@@ -8048,6 +8065,7 @@ mod tests {
+                 paragraph_float_placements: Default::default(),
+                 float_pushed_line_spacings: Default::default(),
+                 page_band_flow_starts: Default::default(),
++                pinned_hosts: Default::default(),
+             }],
+             active_header: None,
+             active_footer: None,
 diff --git a/src/renderer/typeset/controls.rs b/src/renderer/typeset/controls.rs
 index 8966456..a4c48ef 100644
 --- a/src/renderer/typeset/controls.rs
@@ -9598,30 +9994,39 @@ index 8966456..a4c48ef 100644
  pub(super) mod mixed_host_line;
 diff --git a/src/renderer/typeset/controls/fixed_floats.rs b/src/renderer/typeset/controls/fixed_floats.rs
 new file mode 100644
-index 0000000..7982a2a
+index 0000000..d2cc7eb
 --- /dev/null
 +++ b/src/renderer/typeset/controls/fixed_floats.rs
-@@ -0,0 +1,469 @@
-+//! 쪽·종이 기준 개체와 문단 기준 자리차지 표가 얽힌 글자 없는 문단의 배치 (SsGi 패치).
+@@ -0,0 +1,1089 @@
++//! 쪽·종이에 고정한 개체와 문단 기준 자리차지 표가 얽힌 문단의 배치 (SsGi 패치).
 +//!
 +//! 결재란처럼 종이에 고정한 표와 본문 표를 한 문단에 매단 서식이 많다. 선언 순서대로 흐름에
 +//! 쌓으면 본문 표가 결재란 위에 겹치고, 본문 표를 따라 쪽이 넘어간 뒤에 나온 고정 개체는 다음 쪽에
-+//! 놓인다. 한컴 뷰어 12.31 에서 확인한 규칙은 이렇다.
++//! 놓인다. 한컴 뷰어 12.31 에서 시험 문서 61가지(`tools/float-cases`)로 확인한 규칙은 이렇다.
 +//!
 +//! - 고정 개체는 앵커 문단이 있는 쪽의 선언 위치에 그대로 놓인다.
-+//! - "쪽 영역 안으로 제한"한 문단 기준 표는 **먼저 선언된** 자리차지 개체와 겹치면 그 아래로 밀린다.
-+//!   앞 문단의 고정 표도 피하지만, 나중에 선언된 고정 표는 피하지 않는다(겹친다).
-+//! - 가로로 겹치지 않으면 나란히 놓인다.
-+//! - 밀린 자리에 통째로 들어가지 않으면 그 표만 다음 쪽 첫머리로 간다. 나눌 수 있는 표도 한 쪽에
-+//!   들어가면 나누지 않는다. 뒤에 선언된 표는 다시 앵커 쪽부터 자리를 찾는다.
-+//! - 호스트 줄과 뒤 문단은 앵커 쪽에 남아, 개체가 차지한 띠를 피해 흐른다.
++//! - 표의 세로 원점은 앵커가 든 줄이 고정 개체의 띠를 피해 들어가는 첫 자리다. 그 쪽에 줄이 들어갈
++//!   틈이 없으면 줄이 다음 쪽으로 가고, 흐르는 표도 그 쪽부터 자리를 찾는다. 고정 개체는 남는다.
++//! - "쪽 영역 안으로 제한"한 표는 **먼저 선언된** 자리차지 상자와 겹치면 그 아래로 밀린다. 앞 문단의
++//!   상자도 피하지만 나중에 선언된 고정 표는 피하지 않는다(겹친다). 가로로 안 겹치면 나란히 놓인다.
++//! - 원점 아래로 밀린 표가 캡션까지 통째로 들어가지 않으면 다음 쪽 첫머리로 간다. 나눌 수 있는 표도
++//!   거기서부터 나눈다. 밀리지 않은 표는 제자리에서 나눈다.
++//! - 쪽 첫머리에서는 표 몸통만 들어가면 나누지 않는다. 아래 캡션은 넘쳐도 그대로 둔다.
++//! - 뒤에 선언된 표는 다시 원점이 있는 쪽부터 자리를 찾는다.
++//! - 글줄은 모든 띠를 줄마다 피해 흐른다. 자기 문단의 표가 첫 줄 자리를 덮으면 줄이 그 아래로 간다.
++//! - 개체가 표 하나뿐인 빈 문단의 줄은 그 표가 제자리에서 줄을 덮으면 표에 흡수된다. 뒤 문단이 표
++//!   바로 아래에서 시작한다.
++//!
++//! 고정 개체가 있는 쪽에 흐르는 표를 놓는 문단은 늘 여기서 놓는다. 고정 개체만 있는 문단은 기존 경로도
++//! 겹쳐 놓을 것이 없으므로, 편집하지 않은 문서에서는 여기서 계산한 줄들이 저장된 자리와 같을 때만
++//! 여기서 놓는다. 다르면 이 규칙이 모르는 무엇이 있다는 뜻이다.
 +
 +use super::super::{para_has_visible_text, signed_hwpunit, TypesetEngine, TypesetState};
 +use super::paragraph_flow::TableParagraphInput;
 +use crate::model::{
 +    control::Control,
 +    paragraph::Paragraph,
-+    shape::{CommonObjAttr, TextWrap, VertAlign, VertRelTo},
++    shape::{CaptionDirection, CommonObjAttr, TextWrap, VertAlign, VertRelTo},
 +    table::{Table, TablePageBreak},
 +};
 +use crate::renderer::{
@@ -9631,16 +10036,22 @@ index 0000000..7982a2a
 +    },
 +    hwpunit_to_px,
 +    page_layout::LayoutRect,
-+    pagination::PageItem,
-+    typeset::{paragraph::metrics::FormattedParagraph, DeferredStoredFrameControl},
++    pagination::{PageItem, PinnedHost, PINNED_OBJECTS},
++    typeset::{paragraph::metrics::FormattedParagraph, DeferredStoredFrameControl, ReservedTable},
 +};
++use std::collections::HashMap;
 +
 +/// 반올림 차이로 맞닿은 상자를 겹친 것으로 보지 않는다.
 +const TOUCH: f64 = 0.5;
 +
-+/// 바깥 여백까지 포함한 자리차지 상자. 세로는 단 위끝 기준이다.
-+#[derive(Debug, Clone, Copy)]
++/// 저장된 줄과 같은 자리로 보는 차이(px).
++const SAVED_LINE_TOLERANCE: f64 = 1.5;
++
++/// 바깥 여백과 캡션까지 포함한 자리차지 상자. 세로는 단 위끝 기준이다.
++#[derive(Debug, Clone, Copy, PartialEq)]
 +pub(in crate::renderer::typeset) struct FloatBox {
++    /// 문단과 컨트롤 번호.
++    pub owner: (usize, usize),
 +    pub left: f64,
 +    pub right: f64,
 +    pub top: f64,
@@ -9659,53 +10070,12 @@ index 0000000..7982a2a
 +    pub dpi: f64,
 +}
 +
-+impl FloatPage {
-+    /// 쪽·종이에 고정한 자리차지 표의 상자.
-+    pub(in crate::renderer::typeset) fn fixed_table(&self, table: &Table, height: f64) -> FloatBox {
-+        let px = |hu: i16| hwpunit_to_px(i32::from(hu), self.dpi);
-+        let width = hwpunit_to_px(table.common.width as i32, self.dpi)
-+            + px(table.outer_margin_left)
-+            + px(table.outer_margin_right);
-+        let height = height + px(table.outer_margin_top) + px(table.outer_margin_bottom);
-+        let (left, top) = self.frame().position(&table.common, width, height);
-+        FloatBox {
-+            left,
-+            right: left + width,
-+            top: top - self.column.y,
-+            bottom: top - self.column.y + height,
-+            is_fixed: true,
-+        }
-+    }
-+
-+    /// 쪽·종이에 고정한 자리차지 그림·도형의 상자.
-+    fn fixed_object(&self, control: &Control) -> Option<FloatBox> {
-+        let (top, bottom) = self.frame().page_anchored_topbottom_band(control)?;
-+        let common = object_common(control)?;
-+        let width = hwpunit_to_px(
-+            common.width as i32 + i32::from(common.margin.left) + i32::from(common.margin.right),
-+            self.dpi,
-+        );
-+        let (left, _) = self.frame().position(common, width, bottom - top);
-+        Some(FloatBox {
-+            left,
-+            right: left + width,
-+            top: top - self.column.y,
-+            bottom: bottom - self.column.y,
-+            is_fixed: true,
-+        })
-+    }
-+
-+    fn frame(&self) -> ObjectPlacementFrame<'_> {
-+        ObjectPlacementFrame {
-+            container: &self.column,
-+            column: &self.column,
-+            body: &self.body,
-+            paper: &self.paper,
-+            paragraph_y: self.column.y,
-+            alignment: crate::model::style::Alignment::Left,
-+            dpi: self.dpi,
-+        }
-+    }
++/// 바깥 여백을 뺀 표의 세로 크기.
++#[derive(Debug, Clone, Copy)]
++struct Extent {
++    rows: f64,
++    /// 위·아래 캡션과 그 간격. 옆 캡션은 0 이다.
++    caption: f64,
 +}
 +
 +/// 흐르는 표 하나가 놓일 자리.
@@ -9716,13 +10086,111 @@ index 0000000..7982a2a
 +    /// 바깥 상자의 위끝과 높이.
 +    top: f64,
 +    height: f64,
++    /// 여러 쪽에 나눠 놓을 조각. 비어 있으면 통째로 놓는다.
++    pieces: Vec<Piece>,
++}
++
++/// 나눈 표의 한 쪽 몫. 첫 조각은 표의 쪽, 다음 조각은 그다음 쪽에 놓인다.
++struct Piece {
++    item: PageItem,
++    frame: Option<ParagraphFloatPlacement>,
++    bottom: f64,
++}
++
++/// 띠 사이의 한 자리에 이어 놓인 글줄.
++#[derive(Debug, Clone, Copy, PartialEq)]
++struct Run {
++    start_line: usize,
++    end_line: usize,
++    top: f64,
++    bottom: f64,
++}
++
++/// 글줄이 들어가는 자리. 쪽은 앵커 쪽에서 몇 쪽 뒤인지다.
++#[derive(Debug, Clone, Copy, PartialEq)]
++struct LinePlace {
++    page: usize,
++    top: f64,
 +}
 +
 +struct Plan {
-+    host_top: f64,
++    /// 첫 줄이 표에 밀리기 전의 자리. 앞 간격은 뺀 줄 상자의 위끝이다.
++    line: LinePlace,
 +    tables: Vec<FlowTable>,
-+    /// 앵커 쪽의 상자들. 호스트 줄과 뒤 문단이 피한다.
++    /// 앵커 쪽의 상자들. 글줄과 뒤 문단이 피한다.
 +    boxes: Vec<FloatBox>,
++    /// 빈 앵커 줄이 하나뿐인 표에 흡수되는가.
++    absorbs_line: bool,
++}
++
++impl FloatPage {
++    fn px(&self, hu: i16) -> f64 {
++        hwpunit_to_px(i32::from(hu), self.dpi)
++    }
++
++    /// 쪽·종이에 고정한 자리차지 개체의 상자. 표의 높이는 캡션까지 잰 값을 받는다.
++    fn fixed_box(
++        &self,
++        owner: (usize, usize),
++        control: &Control,
++        table_height: impl FnOnce(&Table) -> Option<f64>,
++    ) -> Option<FloatBox> {
++        let frame = ObjectPlacementFrame {
++            container: &self.column,
++            column: &self.column,
++            body: &self.body,
++            paper: &self.paper,
++            paragraph_y: self.column.y,
++            alignment: crate::model::style::Alignment::Left,
++            dpi: self.dpi,
++        };
++        let (left, width, top, bottom) = match control {
++            Control::Table(table) => {
++                if !is_fixed_topbottom_table(table) {
++                    return None;
++                }
++                let width = hwpunit_to_px(table.common.width as i32, self.dpi)
++                    + self.px(table.outer_margin_left)
++                    + self.px(table.outer_margin_right);
++                let height = table_height(table)?
++                    + self.px(table.outer_margin_top)
++                    + self.px(table.outer_margin_bottom);
++                let (left, top) = frame.position(&table.common, width, height);
++                (left, width, top, top + height)
++            }
++            _ => {
++                let (top, bottom) = frame.page_anchored_topbottom_band(control)?;
++                let common = object_common(control)?;
++                let width = hwpunit_to_px(
++                    common.width as i32
++                        + i32::from(common.margin.left)
++                        + i32::from(common.margin.right),
++                    self.dpi,
++                );
++                let (left, _) = frame.position(common, width, bottom - top);
++                (left, width, top, bottom)
++            }
++        };
++        Some(FloatBox {
++            owner,
++            left,
++            right: left + width,
++            top: top - self.column.y,
++            bottom: bottom - self.column.y,
++            is_fixed: true,
++        })
++    }
++
++    /// 문단 기준 표의 가로 범위(바깥 여백 포함).
++    fn flow_range(&self, table: &Table) -> (f64, f64) {
++        let context = FloatPlacementContext::new(self.column)
++            .with_body_area(self.body)
++            .with_paper_width(self.paper.width);
++        let width = hwpunit_to_px(table.common.width as i32, self.dpi);
++        let (left, right) = horizontal_range(&table.common, width, context, self.dpi);
++        let margins = self.px(table.outer_margin_left) + self.px(table.outer_margin_right);
++        (left, right + margins)
++    }
 +}
 +
 +fn object_common(control: &Control) -> Option<&CommonObjAttr> {
@@ -9744,8 +10212,14 @@ index 0000000..7982a2a
 +    )
 +}
 +
++/// 위 캡션은 표 몸통을 아래로 민다.
++fn has_top_caption(table: &Table) -> bool {
++    let caption = table.caption.as_ref();
++    caption.is_some_and(|caption| caption.direction == CaptionDirection::Top)
++}
++
 +/// 쪽·종이에 고정한 자리차지 표인가.
-+pub(in crate::renderer::typeset) fn is_fixed_topbottom_table(table: &Table) -> bool {
++fn is_fixed_topbottom_table(table: &Table) -> bool {
 +    let common = &table.common;
 +    !common.treat_as_char
 +        && is_page_anchored(common)
@@ -9755,56 +10229,50 @@ index 0000000..7982a2a
 +
 +fn is_flowing(table: &Table) -> bool {
 +    is_para_topbottom_float(&table.common)
-+        && table.common.flow_with_text
 +        && matches!(table.common.vert_align, VertAlign::Top)
-+        && table.caption.is_none()
 +        && table.common.width > 0
 +}
 +
-+/// 이 문단의 개체가 모두 여기서 아는 종류인가. 흐르는 표가 하나는 있어야 한다.
-+fn is_supported(para: &Paragraph) -> bool {
-+    let mut flows = false;
-+    for control in &para.controls {
-+        match control {
-+            Control::Table(table) if is_flowing(table) => flows = true,
-+            Control::Table(table) => {
-+                let is_overlay = !table.common.treat_as_char
-+                    && is_page_anchored(&table.common)
-+                    && covers_text(&table.common)
-+                    && table.caption.is_none();
-+                if !is_overlay && (!is_fixed_topbottom_table(table) || table.caption.is_some()) {
-+                    return false;
-+                }
-+            }
-+            Control::Picture(_) | Control::Shape(_) => {
-+                let Some(common) = object_common(control) else {
-+                    return false;
-+                };
-+                let is_fixed = is_page_anchored(common)
-+                    && (covers_text(common) || matches!(common.text_wrap, TextWrap::TopAndBottom));
-+                if common.treat_as_char || !(is_fixed || covers_text(common)) {
-+                    return false;
-+                }
-+            }
-+            Control::SectionDef(_)
-+            | Control::ColumnDef(_)
-+            | Control::Header(_)
-+            | Control::Footer(_)
-+            | Control::NewNumber(_)
-+            | Control::PageNumberPos(_)
-+            | Control::PageNumCtrl(_)
-+            | Control::PageHide(_)
-+            | Control::Bookmark(_)
-+            | Control::HiddenComment(_) => {}
-+            _ => return false,
-+        }
-+    }
-+    flows
++fn is_object(control: &Control) -> bool {
++    matches!(
++        control,
++        Control::Table(_) | Control::Picture(_) | Control::Shape(_)
++    )
 +}
 +
-+/// `top` 에서 시작하는 상자를 겹치지 않을 때까지 내린다. 고정 개체에 밀렸는지도 돌려준다.
-+fn clear(mut top: f64, height: f64, (left, right): (f64, f64), boxes: &[FloatBox]) -> (f64, bool) {
-+    let mut by_fixed = false;
++/// 이 문단의 개체가 모두 여기서 아는 종류인가.
++fn is_supported(para: &Paragraph) -> bool {
++    para.controls.iter().all(|control| match control {
++        Control::Table(table) => {
++            is_flowing(table)
++                || (is_fixed_topbottom_table(table) && !has_top_caption(table))
++                || (!table.common.treat_as_char
++                    && is_page_anchored(&table.common)
++                    && covers_text(&table.common)
++                    && table.caption.is_none())
++        }
++        Control::Picture(_) | Control::Shape(_) => object_common(control).is_some_and(|common| {
++            !common.treat_as_char
++                && (covers_text(common)
++                    || (is_page_anchored(common)
++                        && matches!(common.text_wrap, TextWrap::TopAndBottom)))
++        }),
++        Control::SectionDef(_)
++        | Control::ColumnDef(_)
++        | Control::Header(_)
++        | Control::Footer(_)
++        | Control::NewNumber(_)
++        | Control::PageNumberPos(_)
++        | Control::PageNumCtrl(_)
++        | Control::PageHide(_)
++        | Control::Bookmark(_)
++        | Control::HiddenComment(_) => true,
++        _ => false,
++    })
++}
++
++/// `top` 에서 시작하는 상자를 겹치지 않을 때까지 내린다.
++fn clear(mut top: f64, height: f64, (left, right): (f64, f64), boxes: &[FloatBox]) -> f64 {
 +    loop {
 +        let hits = boxes.iter().filter(|other| {
 +            other.left + TOUCH < right
@@ -9813,144 +10281,502 @@ index 0000000..7982a2a
 +                && top + TOUCH < other.bottom
 +        });
 +        let Some(lowest) = hits.max_by(|a, b| a.bottom.total_cmp(&b.bottom)) else {
-+            return (top, by_fixed);
++            return top;
 +        };
-+        by_fixed |= lowest.is_fixed;
 +        top = lowest.bottom;
 +    }
 +}
 +
-+/// 고정 개체와 얽힌 문단이면 모든 개체의 자리를 정한다. 얽히지 않으면 기존 경로에 맡긴다.
-+fn plan(
-+    para: &Paragraph,
++/// `lines` 를 `top` 부터 띠를 피해 놓는다. 쪽에 들어가지 않는 첫 줄과 흐름의 끝도 돌려준다.
++fn flow_lines(
++    fmt: &FormattedParagraph,
++    first_line: usize,
++    top: f64,
++    limit: f64,
++    column: (f64, f64),
++    boxes: &[FloatBox],
++) -> (Vec<Run>, usize, f64) {
++    let mut runs: Vec<Run> = Vec::new();
++    let mut flow = top;
++    for line in first_line..fmt.line_count() {
++        let height = fmt.line_heights[line];
++        let line_top = clear(flow, height, column, boxes);
++        if line_top + height > limit + TOUCH {
++            return (runs, line, flow);
++        }
++        let bottom = line_top + fmt.line_advance(line);
++        match runs.last_mut().filter(|run| run.bottom == line_top) {
++            Some(run) => {
++                run.end_line = line + 1;
++                run.bottom = bottom;
++            }
++            None => runs.push(Run {
++                start_line: line,
++                end_line: line + 1,
++                top: line_top,
++                bottom,
++            }),
++        }
++        flow = bottom;
++    }
++    (runs, fmt.line_count(), flow)
++}
++
++/// 이 문단의 모든 개체가 놓일 자리를 정한다. 기존 경로에 맡길 문단이면 `None` 이다.
++struct Planner<'a> {
++    para_idx: usize,
++    para: &'a Paragraph,
++    fmt: &'a FormattedParagraph,
 +    page: FloatPage,
-+    flow: f64,
-+    line_height: f64,
-+    earlier: &[FloatBox],
-+    (available, whole_page): (f64, f64),
-+    table_height: impl Fn(usize, &Table) -> Option<f64>,
-+) -> Option<Plan> {
-+    if para_has_visible_text(para) || !is_supported(para) {
-+        return None;
-+    }
-+    let has_fixed = !earlier.is_empty()
-+        || para.controls.iter().any(|control| match control {
-+            Control::Table(table) => is_page_anchored(&table.common),
-+            _ => object_common(control).is_some_and(is_page_anchored),
-+        });
-+    if !has_fixed {
-+        return None;
-+    }
-+    let fixed = |index: usize, control: &Control| match control {
-+        Control::Table(table) if is_fixed_topbottom_table(table) => {
-+            Some(page.fixed_table(table, table_height(index, table)?))
-+        }
-+        Control::Table(_) => None,
-+        _ => page.fixed_object(control),
-+    };
++    /// 이 쪽에 먼저 놓인 다른 문단의 상자들.
++    earlier: &'a [FloatBox],
++    /// 앞 문단이 몇 쪽 뒤 첫머리에 맡겨 둔 상자들.
++    ahead: &'a [(usize, FloatBox)],
++    extents: &'a HashMap<usize, Extent>,
++    /// 앵커 쪽과 빈 쪽의 본문 높이.
++    available: f64,
++    whole_page: f64,
++    /// 저장된 줄을 견줄 수 없는가(줄 정보가 없거나 편집했다).
++    is_recomputed: bool,
++}
 +
-+    // 호스트 줄은 선언 순서와 상관없이 모든 고정 개체의 띠를 피한다.
-+    let column = (page.column.x, page.column.x + page.column.width);
-+    let mut bands = earlier.to_vec();
-+    for (index, control) in para.controls.iter().enumerate() {
-+        bands.extend(fixed(index, control));
-+    }
-+    let (host_top, _) = clear(flow, line_height, column, &bands);
-+    if host_top + line_height > available + TOUCH {
-+        return None;
++impl Planner<'_> {
++    fn fixed(&self, index: usize) -> Option<FloatBox> {
++        self.page
++            .fixed_box((self.para_idx, index), &self.para.controls[index], |_| {
++                let extent = self.extents.get(&index)?;
++                Some(extent.rows + extent.caption)
++            })
 +    }
 +
-+    let mut pages = vec![earlier.to_vec()];
-+    let mut tables = Vec::new();
-+    let mut is_entangled = false;
-+    for (index, control) in para.controls.iter().enumerate() {
-+        if let Some(placed) = fixed(index, control) {
-+            // 나중에 선언된 고정 표는 먼저 놓인 흐르는 표와 겹친 채로 둔다.
-+            let (top, height) = (placed.top, placed.bottom - placed.top);
-+            let flowing: Vec<_> = pages[0].iter().filter(|b| !b.is_fixed).copied().collect();
-+            is_entangled |= clear(top, height, (placed.left, placed.right), &flowing).0 != top;
-+            pages[0].push(placed);
-+            continue;
++    /// 개체의 앵커가 든 줄.
++    fn anchor_line(&self, index: usize) -> usize {
++        if self.fmt.line_count() == 1 {
++            return 0;
 +        }
-+        let Control::Table(table) = control else {
-+            continue;
++        crate::renderer::layout::control_line_seg_index(self.para, index)
++            .unwrap_or(0)
++            .min(self.fmt.line_count() - 1)
++    }
++
++    /// 쪽마다 차지한 상자를 피해 문단을 흘려 `line` 이 들어가는 자리를 찾는다. 앞 간격은 띠 안에서
++    /// 소비되므로 줄 상자만 띠를 피한다.
++    fn locate(&self, line: usize, flow: f64, pages: &[Vec<FloatBox>]) -> Option<LinePlace> {
++        let mut first_line = 0;
++        let mut top = flow + self.fmt.spacing_before.max(0.0);
++        for page in 0.. {
++            let boxes = pages.get(page).map_or(&[][..], |boxes| boxes);
++            let (runs, next_line, _) = flow_lines(
++                self.fmt,
++                first_line,
++                top,
++                self.limit(page),
++                self.column(),
++                boxes,
++            );
++            if let Some(run) = runs
++                .iter()
++                .find(|run| (run.start_line..run.end_line).contains(&line))
++            {
++                let above = self.fmt.line_advances_sum(run.start_line..line);
++                return Some(LinePlace {
++                    page,
++                    top: run.top + above,
++                });
++            }
++            // 빈 쪽에도 들어가지 않는 줄은 자리를 정할 수 없다.
++            if page > 0 && boxes.is_empty() && next_line == first_line {
++                return None;
++            }
++            first_line = next_line;
++            top = 0.0;
++        }
++        None
++    }
++
++    /// 앵커 쪽이나 빈 쪽에서 본문이 끝나는 자리.
++    fn limit(&self, page: usize) -> f64 {
++        if page == 0 {
++            self.available
++        } else {
++            self.whole_page
++        }
++    }
++
++    fn column(&self) -> (f64, f64) {
++        let column = self.page.column;
++        (column.x, column.x + column.width)
++    }
++
++    /// `flow` 는 문단 앞 간격을 뺀 흐름이다.
++    fn plan(
++        &self,
++        flow: f64,
++        mut split: impl FnMut(usize, f64) -> Option<Vec<Piece>>,
++    ) -> Option<Plan> {
++        let indices = 0..self.para.controls.len();
++        let lead = self.fmt.spacing_before.max(0.0);
++        let line_height = self.fmt.line_heights[0];
++        let mut pages = vec![self.earlier.to_vec()];
++        for (ahead, placed) in self.ahead {
++            if pages.len() <= *ahead {
++                pages.resize(ahead + 1, Vec::new());
++            }
++            pages[*ahead].push(*placed);
++        }
++        // 줄은 선언 순서와 상관없이 모든 고정 개체의 띠를 피한다.
++        let later_fixed: Vec<_> = indices
++            .clone()
++            .filter_map(|index| self.fixed(index))
++            .collect();
++        let occupied = |pages: &[Vec<FloatBox>]| {
++            let mut occupied = pages.to_vec();
++            let missing = later_fixed.iter().filter(|fixed| !pages[0].contains(fixed));
++            occupied[0].extend(missing.copied());
++            occupied
 +        };
-+        if !is_flowing(table) {
-+            continue;
-+        }
-+        let px = |hu: i16| hwpunit_to_px(i32::from(hu), page.dpi);
-+        let margin = (px(table.outer_margin_left), px(table.outer_margin_right));
-+        let height = table_height(index, table)?
-+            + px(table.outer_margin_top)
-+            + px(table.outer_margin_bottom);
-+        if height > whole_page + TOUCH && table.layout_page_break() != TablePageBreak::None {
-+            // 한 쪽에 다 들어가지 않아 나눠야 하는 표는 기존 분할 경로가 맡는다.
++        let first = self.locate(0, flow, &occupied(&pages))?;
++        // 줄을 따라 쪽을 넘긴 문단의 글 앞·뒤 개체는 여기서 다루지 않는다.
++        if first.page > 0
++            && self.para.controls.iter().any(|control| {
++                object_common(control).is_some_and(|common| !is_page_anchored(common))
++            })
++        {
 +            return None;
 +        }
-+        let context = FloatPlacementContext::new(page.column)
-+            .with_body_area(page.body)
-+            .with_paper_width(page.paper.width);
-+        let width = hwpunit_to_px(table.common.width as i32, page.dpi);
-+        let (left, right) = horizontal_range(&table.common, width, context, page.dpi);
-+        let range = (left, right + margin.0 + margin.1);
-+        let offset = hwpunit_to_px(signed_hwpunit(table.common.vertical_offset), page.dpi);
-+        let natural = (host_top + offset).max(0.0);
-+        let mut number = 0;
-+        let top = loop {
-+            if pages.len() == number {
++        // 앵커가 든 줄마다 원점을 잰다. 앞줄에 매단 표가 민 뒤의 자리를 쓰도록 줄이 바뀔 때 다시 잰다.
++        let (mut anchor, mut home) = (0, first);
++        let mut tables: Vec<FlowTable> = Vec::new();
++        for index in indices {
++            if let Some(placed) = self.fixed(index) {
++                // 나중에 선언된 고정 표는 먼저 놓인 흐르는 표와 겹친 채로 둔다.
++                pages[0].push(placed);
++                continue;
++            }
++            let Control::Table(table) = &self.para.controls[index] else {
++                continue;
++            };
++            if !is_flowing(table) {
++                continue;
++            }
++            let line = self.anchor_line(index);
++            if line != anchor {
++                anchor = line;
++                home = self.locate(line, flow, &occupied(&pages))?;
++            }
++            let origin = home.top - if anchor == 0 { lead } else { 0.0 };
++            let extent = *self.extents.get(&index)?;
++            let margins =
++                self.page.px(table.outer_margin_top) + self.page.px(table.outer_margin_bottom);
++            let full = extent.rows + extent.caption + margins;
++            let uncaptioned = if has_top_caption(table) {
++                full
++            } else {
++                extent.rows + margins
++            };
++            let range = self.page.flow_range(table);
++            let offset = hwpunit_to_px(signed_hwpunit(table.common.vertical_offset), self.page.dpi);
++            let natural = (origin + offset).max(0.0);
++            let can_split = table.layout_page_break() != TablePageBreak::None;
++
++            while pages.len() <= home.page {
 +                pages.push(Vec::new());
 +            }
-+            let start = if number == 0 { natural } else { 0.0 };
-+            let (top, by_fixed) = clear(start, height, range, &pages[number]);
-+            is_entangled |= by_fixed;
-+            let limit = if number == 0 { available } else { whole_page };
-+            // 빈 쪽에도 들어가지 않는 나누지 않는 표는 쪽 첫머리에 그대로 둔다.
-+            if top + height <= limit + TOUCH || (number > 0 && pages[number].is_empty()) {
-+                break top;
++            if !table.common.flow_with_text {
++                // "쪽 영역 안으로 제한"을 끈 표는 아무것도 피하지 않는다.
++                if natural + uncaptioned > self.limit(home.page) + TOUCH {
++                    return None;
++                }
++                pages[home.page].push(self.flow_box(index, range, natural, full));
++                tables.push(FlowTable {
++                    control: index,
++                    page: home.page,
++                    top: natural,
++                    height: full,
++                    pieces: Vec::new(),
++                });
++                continue;
 +            }
-+            number += 1;
-+        };
-+        is_entangled |= number > 0;
-+        pages[number].push(FloatBox {
++
++            let mut page = home.page;
++            let (top, pieces) = loop {
++                if pages.len() == page {
++                    pages.push(Vec::new());
++                }
++                let start = if page == home.page { natural } else { 0.0 };
++                let top = clear(start, full, range, &pages[page]);
++                let limit = self.limit(page);
++                if top + full <= limit + TOUCH {
++                    break (top, Vec::new());
++                }
++                let is_in_place = if page == home.page {
++                    top <= natural.max(origin) + TOUCH
++                } else {
++                    pages[page].is_empty()
++                };
++                if is_in_place && top + uncaptioned <= limit + TOUCH {
++                    break (top, Vec::new());
++                }
++                if is_in_place && can_split {
++                    let mut pieces = split(index, top)?;
++                    // 다음 쪽으로 이어지는 조각 아래의 자투리에는 글이 들어가지 않는다.
++                    let continued = pieces.len() - 1;
++                    for (ahead, piece) in pieces[..continued].iter_mut().enumerate() {
++                        piece.bottom = self.limit(page + ahead);
++                    }
++                    break (top, pieces);
++                }
++                // 빈 쪽에도 들어가지 않는, 나누지 않는 표는 쪽 첫머리에 그대로 둔다.
++                if is_in_place && page > home.page {
++                    break (top, Vec::new());
++                }
++                page += 1;
++            };
++            if pieces.is_empty() {
++                pages[page].push(self.flow_box(index, range, top, full));
++            }
++            for (ahead, piece) in pieces.iter().enumerate() {
++                if pages.len() == page + ahead {
++                    pages.push(Vec::new());
++                }
++                let start = if ahead == 0 { top } else { 0.0 };
++                pages[page + ahead].push(self.flow_box(index, range, start, piece.bottom - start));
++            }
++            tables.push(FlowTable {
++                control: index,
++                page,
++                top,
++                height: full,
++                pieces,
++            });
++        }
++        let object_count = self.para.controls.iter().filter(|c| is_object(c)).count();
++        let absorbs_line = object_count == 1
++            && !para_has_visible_text(self.para)
++            && tables.first().is_some_and(|table| {
++                table.page == first.page
++                    && table.top + TOUCH < first.top + line_height
++                    && first.top + TOUCH < table.top + table.height
++            });
++        if tables.is_empty() && !self.is_recomputed && !self.agrees_with_saved_lines(flow, &pages) {
++            return None;
++        }
++        Some(Plan {
++            line: first,
++            tables,
++            boxes: pages.swap_remove(0),
++            absorbs_line,
++        })
++    }
++
++    /// 한컴이 저장한 줄들이 이 쪽에서 계산한 자리와 같은가.
++    fn agrees_with_saved_lines(&self, flow: f64, pages: &[Vec<FloatBox>]) -> bool {
++        use crate::model::paragraph::LineSeg;
++        let saved = &self.para.line_segs;
++        saved.len() == self.fmt.line_count()
++            && saved.iter().enumerate().all(|(line, saved)| {
++                let saved_top = hwpunit_to_px(saved.vertical_pos, self.page.dpi);
++                saved.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
++                    && self
++                        .locate(line, flow, pages)
++                        .is_some_and(|place| (place.top - saved_top).abs() <= SAVED_LINE_TOLERANCE)
++            })
++    }
++
++    fn flow_box(&self, index: usize, range: (f64, f64), top: f64, height: f64) -> FloatBox {
++        FloatBox {
++            owner: (self.para_idx, index),
 +            left: range.0,
 +            right: range.1,
 +            top,
 +            bottom: top + height,
 +            is_fixed: false,
-+        });
-+        tables.push(FlowTable {
-+            control: index,
-+            page: number,
-+            top,
-+            height,
-+        });
++        }
 +    }
-+    is_entangled.then(|| Plan {
-+        host_top,
-+        tables,
-+        boxes: pages.swap_remove(0),
-+    })
 +}
 +
-+/// 고정 개체와 얽힌 글자 없는 문단이면 모두 놓고 `true` 를 돌려준다.
++/// 이 쪽에 이미 놓인 다른 문단의 자리차지 상자. 기존 경로가 놓은 고정 개체도 찾아 넣는다.
++fn boxes_on_page(
++    st: &TypesetState,
++    page: FloatPage,
++    input: &TableParagraphInput<'_>,
++) -> Vec<FloatBox> {
++    let mut boxes = st.float_boxes.clone();
++    for item in &st.current_items {
++        let (PageItem::Table {
++            para_index,
++            control_index,
++        }
++        | PageItem::Shape {
++            para_index,
++            control_index,
++        }) = *item
++        else {
++            continue;
++        };
++        let owner = (para_index, control_index);
++        if para_index == input.para_idx || boxes.iter().any(|placed| placed.owner == owner) {
++            continue;
++        }
++        let control = input
++            .paragraphs_all
++            .get(para_index)
++            .and_then(|para| para.controls.get(control_index));
++        boxes.extend(control.and_then(|control| {
++            page.fixed_box(owner, control, |table| {
++                let measured = input.measured_tables.iter().find(|measured| {
++                    (measured.para_index, measured.control_index) == (para_index, control_index)
++                });
++                Some(measured.map_or_else(
++                    || hwpunit_to_px(table.common.height as i32, page.dpi),
++                    |measured| measured.total_height,
++                ))
++            })
++        }));
++    }
++    boxes
++}
++
++/// 한 쪽보다 긴 표를 빈 단의 `top` 부터 기존 분할 경로로 나눠 본다.
++///
++/// 표만 든 문단을 따로 만들어 앵커 문단의 다른 개체와 저장 좌표가 컷에 섞이지 않게 한다.
++fn split_table(
++    engine: &TypesetEngine,
++    st: &TypesetState,
++    input: &TableParagraphInput<'_>,
++    index: usize,
++    top: f64,
++) -> Option<Vec<Piece>> {
++    let Control::Table(source) = &input.para.controls[index] else {
++        return None;
++    };
++    let mut table = source.clone();
++    table.common.vertical_offset = 0;
++    let mut host = Paragraph {
++        para_shape_id: input.para.para_shape_id,
++        ..Default::default()
++    };
++    host.controls
++        .resize_with(index, || Control::Bookmark(Default::default()));
++    host.controls.push(Control::Table(table.clone()));
++    let paragraphs = [host];
++    let host = &paragraphs[0];
++
++    let mut scratch = st.blank_flow();
++    scratch.ensure_page();
++    scratch.align_flow_to(top);
++    let width = scratch.inline_flow_column().width;
++    let fmt = engine.format_paragraph(host, None, input.styles, Some(width));
++    let measured = input.measured_tables.iter().find(|measured| {
++        (measured.para_index, measured.control_index) == (input.para_idx, index)
++    })?;
++    let mut alone = measured.clone();
++    alone.para_index = 0;
++    let measured_tables = [alone];
++    let formatted = engine.format_table(
++        host,
++        0,
++        index,
++        &table,
++        &measured_tables,
++        input.styles,
++        None,
++        None,
++        top < TOUCH,
++    );
++    engine.typeset_block_table(
++        &mut scratch,
++        0,
++        index,
++        host,
++        &table,
++        &formatted,
++        &fmt,
++        measured_tables.first(),
++        input.styles,
++        top,
++        top,
++        true,
++        true,
++        &paragraphs,
++        &[],
++    );
++    scratch.flush_column();
++
++    let mut pieces = Vec::new();
++    for column in scratch
++        .pages
++        .iter()
++        .flat_map(|page| page.column_contents.iter())
++    {
++        for item in &column.items {
++            let mut item = item.clone();
++            match &mut item {
++                PageItem::PartialTable { para_index, .. } | PageItem::Table { para_index, .. } => {
++                    *para_index = input.para_idx;
++                }
++                _ => continue,
++            }
++            pieces.push(Piece {
++                item,
++                frame: column.paragraph_float_placements.get(&(0, index)).copied(),
++                bottom: column.used_height,
++            });
++        }
++    }
++    (!pieces.is_empty()).then_some(pieces)
++}
++
++/// 고정 개체와 얽힌 문단이면 모두 놓고 `true` 를 돌려준다.
 +pub(super) fn try_place_with_storage<S: crate::storage::Storage>(
 +    engine: &TypesetEngine,
 +    st: &mut TypesetState,
 +    input: &TableParagraphInput<'_>,
-+    fmt: &FormattedParagraph,
++    column_width: f64,
 +    storage: &S,
 +) -> Result<bool, S::Error> {
 +    let TableParagraphInput { para_idx, para, .. } = *input;
-+    let Some(page) = st.float_page() else {
++    let Some(page) = st.float_page().filter(|_| is_supported(para)) else {
 +        return Ok(false);
 +    };
-+    let Some(&line_height) = fmt.line_heights.first() else {
-+        return Ok(false);
-+    };
-+    if fmt.line_count() == 0 || !is_supported(para) {
++    let earlier = boxes_on_page(st, page, input);
++    let has_fixed = para.controls.iter().any(|control| match control {
++        Control::Table(table) => is_fixed_topbottom_table(table),
++        _ => object_common(control).is_some_and(|common| {
++            is_page_anchored(common) && matches!(common.text_wrap, TextWrap::TopAndBottom)
++        }),
++    });
++    let has_flowing = para
++        .controls
++        .iter()
++        .any(|control| matches!(control, Control::Table(table) if is_flowing(table)));
++    // 저장된 줄 정보가 없는 문단은 고정 개체가 없어도 여러 개체와 줄의 순서를 여기서 정한다.
++    let is_unstored = crate::renderer::para_has_no_stored_line_segs(para);
++    let is_unstored_group =
++        is_unstored && has_flowing && para.controls.iter().filter(|c| is_object(c)).count() > 1;
++    if earlier.is_empty() && !has_fixed && !is_unstored_group {
 +        return Ok(false);
 +    }
-+    let mut heights = std::collections::HashMap::new();
++    let is_edited = st.profile.session_edited()
++        || input
++            .paragraphs_all
++            .iter()
++            .take(para_idx + 1)
++            .any(|para| para.stored_text_partition_is_dirty() || para.cell_format_vpos_dirty);
++    st.ensure_page_with_storage(storage)?;
++    let fmt = engine.format_paragraph_for_flow_with_storage(
++        para,
++        input.composed,
++        input.styles,
++        Some(column_width),
++        input.styles.hwp3_variant,
++        false,
++        storage,
++    )?;
++    if fmt.line_count() == 0 {
++        return Ok(false);
++    }
++    let mut extents = HashMap::new();
 +    for (index, control) in para.controls.iter().enumerate() {
 +        let Control::Table(table) = control else {
 +            continue;
@@ -9970,115 +10796,305 @@ index 0000000..7982a2a
 +        if !formatted.table_footnotes.is_empty() {
 +            return Ok(false);
 +        }
-+        heights.insert(index, formatted.effective_height);
++        let caption = match &table.caption {
++            Some(caption) if formatted.caption_height > 0.0 => {
++                formatted.caption_height + page.px(caption.spacing as i16)
++            }
++            _ => 0.0,
++        };
++        extents.insert(
++            index,
++            Extent {
++                rows: formatted.effective_height - caption,
++                caption,
++            },
++        );
 +    }
-+    let Some(plan) = plan(
++
++    let planner = Planner {
++        para_idx,
 +        para,
++        fmt: &fmt,
 +        page,
-+        st.current_height,
-+        line_height,
-+        &st.fixed_table_boxes,
-+        (st.available_height(), st.base_available_height()),
-+        |index, _| heights.get(&index).copied(),
-+    ) else {
++        earlier: &earlier,
++        ahead: &st.deferred_float_boxes(),
++        extents: &extents,
++        available: st.available_height(),
++        whole_page: st.base_available_height(),
++        is_recomputed: is_unstored || is_edited,
++    };
++    let Some(plan) = planner.plan(st.current_height, |index, top| {
++        split_table(engine, st, input, index, top)
++    }) else {
 +        return Ok(false);
 +    };
-+
-+    let host_origin = plan.host_top;
-+    let placement = |table: &FlowTable| {
-+        let Control::Table(source) = &para.controls[table.control] else {
-+            unreachable!("흐르는 표만 계획에 들어 있다");
-+        };
-+        ParagraphFloatPlacement {
-+            flow: ParagraphFloatFlow::EmptyHost,
-+            anchor_y: if table.page == 0 { host_origin } else { 0.0 },
-+            stored_host_origin: None,
-+            stored_successor_line_origin: None,
-+            table_left: None,
-+            table_top: table.top + hwpunit_to_px(i32::from(source.outer_margin_top), page.dpi),
-+            occupied_bottom: table.top + table.height,
-+        }
++    // 첫 줄이 다음 쪽으로 가면 이 쪽의 흐름은 앞 문단이 끝난 자리에 남는다.
++    let origin = if plan.line.page == 0 {
++        plan.line.top - fmt.spacing_before.max(0.0)
++    } else {
++        st.current_height
 +    };
-+    st.align_flow_to(host_origin);
++    place_objects(st, input, page, &plan, origin, storage)?;
++    st.replace_float_boxes(para_idx, plan.boxes);
++    st.mark_pre_emitted_host(para_idx);
++    st.align_flow_to(origin);
++    if plan.absorbs_line {
++        for _ in 0..plan.line.page {
++            st.advance_column_or_new_page_with_storage(storage)?;
++        }
++    } else {
++        place_lines(st, para_idx, page, &fmt, true, storage)?;
++    }
++    Ok(true)
++}
++
++/// 표들이 띠를 차지한 쪽의 글 문단이면 줄마다 띠를 피해 놓고 `true` 를 돌려준다.
++///
++/// 띠에 걸리지 않아도 여기서 놓는다. 그리기가 저장된 줄 간격으로 자리를 다시 셈하면 띠 사이로
++/// 들어간 앞 문단들 때문에 어긋나므로, 조판이 정한 자리를 그대로 넘긴다.
++pub(in crate::renderer::typeset) fn try_flow_text_with_storage<S: crate::storage::Storage>(
++    st: &mut TypesetState,
++    para_idx: usize,
++    para: &Paragraph,
++    fmt: &FormattedParagraph,
++    storage: &S,
++) -> Result<bool, S::Error> {
++    if st.float_boxes.is_empty() || fmt.line_count() == 0 || !para.controls.is_empty() {
++        return Ok(false);
++    }
++    let Some(page) = st.float_page() else {
++        return Ok(false);
++    };
++    if !para_has_visible_text(para) {
++        // 쪽 끝에 걸린 빈 문단을 흡수하거나 넘기는 일은 기존 경로가 정한다.
++        let (_, next_line, _) = flow_lines(
++            fmt,
++            0,
++            st.current_height + fmt.spacing_before.max(0.0),
++            st.available_height(),
++            (page.column.x, page.column.x + page.column.width),
++            &st.float_boxes,
++        );
++        if next_line < fmt.line_count() {
++            return Ok(false);
++        }
++    }
++    place_lines(st, para_idx, page, fmt, false, storage)?;
++    Ok(true)
++}
++
++/// 개체를 모두 놓는다. 다음 쪽 몫은 그 쪽이 열릴 때 첫머리에 놓이도록 맡긴다.
++fn place_objects<S: crate::storage::Storage>(
++    st: &mut TypesetState,
++    input: &TableParagraphInput<'_>,
++    page: FloatPage,
++    plan: &Plan,
++    origin: f64,
++    storage: &S,
++) -> Result<(), S::Error> {
++    let TableParagraphInput { para_idx, para, .. } = *input;
++    st.align_flow_to(origin);
 +    for (index, control) in para.controls.iter().enumerate() {
-+        match control {
-+            Control::Table(source) => {
-+                let item = PageItem::Table {
-+                    para_index: para_idx,
-+                    control_index: index,
-+                };
-+                match plan.tables.iter().find(|table| table.control == index) {
-+                    Some(table) if table.page > 0 => {
-+                        st.defer_stored_frame(DeferredStoredFrameControl {
-+                            kind: crate::renderer::typeset::DeferredStoredFrameKind::Table,
-+                            para_index: para_idx,
-+                            control_index: index,
-+                            placement: placement(table),
-+                            following_body_para_index: None,
-+                            pages_ahead: table.page,
-+                        });
-+                    }
-+                    Some(table) => {
-+                        st.append_item_with_storage(item, storage)?;
-+                        st.record_paragraph_float_placement((para_idx, index), placement(table));
-+                    }
-+                    None if covers_text(&source.common) => {
-+                        st.append_item_with_storage(
-+                            PageItem::Shape {
-+                                para_index: para_idx,
-+                                control_index: index,
-+                            },
-+                            storage,
-+                        )?;
-+                    }
-+                    None => {
-+                        if matches!(source.common.vert_rel_to, VertRelTo::Page)
-+                            && matches!(source.common.vert_align, VertAlign::Top)
-+                        {
-+                            st.mark_page_absolute_top_table();
-+                        }
-+                        st.append_item_with_storage(item, storage)?;
-+                    }
-+                }
-+            }
-+            Control::Picture(_) | Control::Shape(_) => {
++        let Control::Table(source) = control else {
++            if matches!(control, Control::Picture(_) | Control::Shape(_)) {
 +                super::place_table_host_shape_with_storage(
 +                    st,
 +                    para_idx,
 +                    index,
 +                    control,
 +                    para,
-+                    host_origin,
++                    origin,
 +                    input.styles,
 +                    page.dpi,
 +                    storage,
 +                )?;
 +            }
-+            _ => {}
++            continue;
++        };
++        let Some(table) = plan.tables.iter().find(|table| table.control == index) else {
++            if covers_text(&source.common) {
++                let item = PageItem::Shape {
++                    para_index: para_idx,
++                    control_index: index,
++                };
++                st.append_item_with_storage(item, storage)?;
++            } else {
++                if matches!(source.common.vert_rel_to, VertRelTo::Page)
++                    && matches!(source.common.vert_align, VertAlign::Top)
++                {
++                    st.mark_page_absolute_top_table();
++                }
++                let item = PageItem::Table {
++                    para_index: para_idx,
++                    control_index: index,
++                };
++                st.append_item_with_storage(item, storage)?;
++            }
++            continue;
++        };
++
++        let margin_top = page.px(source.outer_margin_top);
++        let placement = |flow: ParagraphFloatFlow, top: f64, bottom: f64| ParagraphFloatPlacement {
++            flow,
++            anchor_y: if table.page == 0 { origin } else { 0.0 },
++            stored_host_origin: None,
++            stored_successor_line_origin: None,
++            table_left: None,
++            table_top: top + margin_top,
++            occupied_bottom: bottom,
++        };
++        let whole = [Piece {
++            item: PageItem::Table {
++                para_index: para_idx,
++                control_index: index,
++            },
++            frame: Some(placement(
++                ParagraphFloatFlow::Exclusion,
++                table.top,
++                table.top + table.height,
++            )),
++            bottom: table.top + table.height,
++        }];
++        let pieces = if table.pieces.is_empty() {
++            &whole[..]
++        } else {
++            &table.pieces[..]
++        };
++        for (ahead, piece) in pieces.iter().enumerate() {
++            let pages_ahead = table.page + ahead;
++            // 앵커 쪽의 표는 글이 피하는 띠고, 다음 쪽 첫머리의 표는 그 쪽의 글이 아래에서 시작한다.
++            let flow = if pages_ahead == 0 {
++                ParagraphFloatFlow::Exclusion
++            } else {
++                ParagraphFloatFlow::EmptyHost
++            };
++            let top = if ahead == 0 { table.top } else { 0.0 };
++            let frame = match piece.frame {
++                Some(frame) => Some(ParagraphFloatPlacement { flow, ..frame }),
++                None => (ahead == 0).then(|| placement(flow, top, piece.bottom)),
++            };
++            if pages_ahead == 0 {
++                st.append_item_with_storage(piece.item.clone(), storage)?;
++                if let Some(frame) = frame {
++                    st.record_paragraph_float_placement((para_idx, index), frame);
++                }
++                continue;
++            }
++            let (left, right) = page.flow_range(source);
++            st.defer_stored_frame(DeferredStoredFrameControl {
++                kind: crate::renderer::typeset::DeferredStoredFrameKind::Table,
++                para_index: para_idx,
++                control_index: index,
++                placement: placement(flow, top, piece.bottom),
++                following_body_para_index: None,
++                reserved: Some(ReservedTable {
++                    pages_ahead,
++                    float_box: FloatBox {
++                        owner: (para_idx, index),
++                        left,
++                        right,
++                        top,
++                        bottom: piece.bottom,
++                        is_fixed: false,
++                    },
++                    piece: (!table.pieces.is_empty()).then(|| (piece.item.clone(), frame)),
++                }),
++            });
 +        }
 +    }
-+    st.align_flow_to(host_origin);
-+    st.append_item_with_storage(
-+        PageItem::PartialParagraph {
-+            para_index: para_idx,
-+            start_line: 0,
-+            end_line: fmt.line_count(),
++    st.pin_host(
++        (para_idx, PINNED_OBJECTS),
++        PinnedHost {
++            start: origin,
++            end: origin,
 +        },
-+        storage,
-+    )?;
-+    st.mark_pre_emitted_host(para_idx);
-+    st.advance_flow_by(fmt.total_height);
-+    st.replace_fixed_table_boxes(para_idx, plan.boxes);
-+    Ok(true)
++    );
++    Ok(())
++}
++
++/// 글줄을 현재 흐름부터 띠 사이에 놓는다. 이 쪽에 자리가 없으면 표가 차지한 다음 쪽들의 아래로
++/// 넘어간다.
++fn place_lines<S: crate::storage::Storage>(
++    st: &mut TypesetState,
++    para_idx: usize,
++    page: FloatPage,
++    fmt: &FormattedParagraph,
++    hosts_objects: bool,
++    storage: &S,
++) -> Result<(), S::Error> {
++    let column = (page.column.x, page.column.x + page.column.width);
++    let lead = fmt.spacing_before.max(0.0);
++    let mut first_line = 0;
++    let mut flow = st.current_height + lead;
++    let mut is_anchor_page = true;
++    loop {
++        let (runs, next_line, end) = flow_lines(
++            fmt,
++            first_line,
++            flow,
++            st.available_height(),
++            column,
++            &st.float_boxes,
++        );
++        for run in &runs {
++            let lead = if run.start_line == 0 { lead } else { 0.0 };
++            let is_whole = (run.start_line, run.end_line) == (0, fmt.line_count());
++            let item = if is_whole && !hosts_objects {
++                PageItem::FullParagraph {
++                    para_index: para_idx,
++                }
++            } else {
++                PageItem::PartialParagraph {
++                    para_index: para_idx,
++                    start_line: run.start_line,
++                    end_line: run.end_line,
++                }
++            };
++            st.append_item_with_storage(item, storage)?;
++            st.pin_host(
++                (para_idx, run.start_line),
++                PinnedHost {
++                    start: run.top - lead,
++                    end: run.bottom,
++                },
++            );
++        }
++        st.align_flow_to(end);
++        first_line = next_line;
++        if first_line >= fmt.line_count() {
++            break;
++        }
++        if !is_anchor_page && !st.has_column_content() {
++            // 빈 쪽에도 안 들어가는 줄은 그대로 놓는다.
++            let item = PageItem::PartialParagraph {
++                para_index: para_idx,
++                start_line: first_line,
++                end_line: fmt.line_count(),
++            };
++            st.append_item_with_storage(item, storage)?;
++            st.advance_flow_by(fmt.line_advances_sum(first_line..fmt.line_count()));
++            break;
++        }
++        st.advance_column_or_new_page_with_storage(storage)?;
++        // 첫머리에 맡겨 둔 표들 사이에 틈이 있으면 거기부터 채운다.
++        flow = if st.float_boxes.is_empty() {
++            st.current_height
++        } else {
++            0.0
++        };
++        is_anchor_page = false;
++    }
++    st.advance_flow_by(fmt.spacing_after.max(0.0));
++    Ok(())
 +}
 diff --git a/src/renderer/typeset/controls/paragraph_flow.rs b/src/renderer/typeset/controls/paragraph_flow.rs
-index 90c7ac5..2f66bda 100644
+index 90c7ac5..3ef78ff 100644
 --- a/src/renderer/typeset/controls/paragraph_flow.rs
 +++ b/src/renderer/typeset/controls/paragraph_flow.rs
-@@ -216,6 +216,20 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
-     );
- 
-     st.ensure_page_with_storage(storage)?;
+@@ -124,6 +124,20 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
+     // 문단의 블록 표 fit 이 존 위에 겹쳐 배치됐다 (19439117: 870px 서식 표
+     // 존 [31..902] 위에 866px 표가 y≈36 에 통배치 → 1쪽, 한글 2쪽).
+     let host_col_w = st.prepare_table_paragraph_column();
 +    // 쪽에 고정한 개체와 얽힌 표는 선언 순서대로 흐름에 쌓을 수 없다 (SsGi 패치).
 +    let input = TableParagraphInput {
 +        para_idx,
@@ -10090,21 +11106,64 @@ index 90c7ac5..2f66bda 100644
 +        paragraphs_all,
 +        composed_all,
 +    };
-+    if super::fixed_floats::try_place_with_storage(engine, st, &input, &fmt, storage)? {
++    if super::fixed_floats::try_place_with_storage(engine, st, &input, host_col_w, storage)? {
 +        return Ok(());
 +    }
-     // 저장 줄 없는 글앞/글뒤 표 host(서식 머리의 제목과 작은 표)는 자기 줄과 거기 앵커된
-     // 표가 함께 남은 자리에 들어가야 한다. 데코 경로는 표·host 줄을 fit 없이 방출하므로
-     // 쪽 끝에서 host 만 남으면 표가 꼬리 글자와 겹치거나 작은 표의 행이 쪽 경계에서
+     if st.place_mixed_host_line(para_idx, para, styles, measured_tables, engine.dpi) {
+         return Ok(());
+     }
+diff --git a/src/renderer/typeset/notes/endnotes/measure.rs b/src/renderer/typeset/notes/endnotes/measure.rs
+index 5f4819b..94b943a 100644
+--- a/src/renderer/typeset/notes/endnotes/measure.rs
++++ b/src/renderer/typeset/notes/endnotes/measure.rs
+@@ -380,6 +380,7 @@ impl TypesetEngine {
+                 stored_column_top_spacings: st.stored_column_top_spacings.clone(),
+                 float_pushed_line_spacings: st.float_pushed_line_spacings.clone(),
+                 page_band_flow_starts: st.page_band_flow_starts.clone(),
++                pinned_hosts: st.pinned_hosts.clone(),
+                 paragraph_float_placements: st.paragraph_float_placements.clone(),
+                 paragraph_origins: st.paragraph_origins.clone(),
+                 computed_paragraphs: st.computed_paragraphs.clone(),
+diff --git a/src/renderer/typeset/notes/endnotes/stored_ink_fit.inc.rs b/src/renderer/typeset/notes/endnotes/stored_ink_fit.inc.rs
+index 2a25337..748a1d6 100644
+--- a/src/renderer/typeset/notes/endnotes/stored_ink_fit.inc.rs
++++ b/src/renderer/typeset/notes/endnotes/stored_ink_fit.inc.rs
+@@ -514,6 +514,13 @@ impl TypesetEngine {
+                 .iter()
+                 .filter_map(|(para, start)| to_local(*para).map(|local| (local, *start)))
+                 .collect(),
++            pinned_hosts: st
++                .pinned_hosts
++                .iter()
++                .filter_map(|((para, line), host)| {
++                    to_local(*para).map(|local| ((local, *line), *host))
++                })
++                .collect(),
+         };
+         let scratch = crate::renderer::layout::LayoutEngine::new(self.dpi);
+         self.prime_section_cell_context(&scratch);
 diff --git a/src/renderer/typeset/paragraph/flow.rs b/src/renderer/typeset/paragraph/flow.rs
-index 634f3b8..109afa1 100644
+index 634f3b8..1e4eab8 100644
 --- a/src/renderer/typeset/paragraph/flow.rs
 +++ b/src/renderer/typeset/paragraph/flow.rs
-@@ -201,6 +201,7 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
+@@ -43,6 +43,12 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
+         styles,
+         is_last_in_section,
+     } = input;
++    // 고정 개체와 얽힌 표가 남긴 띠는 문단의 시작만이 아니라 줄마다 피한다 (SsGi 패치).
++    if crate::renderer::typeset::controls::fixed_floats::try_flow_text_with_storage(
++        st, para_idx, para, fmt, storage,
++    )? {
++        return Ok(());
++    }
+     collect_own_line_notes(st, engine, para_idx, para, fmt, styles);
+     let stored_frame_shared_spacing =
+         crate::renderer::float_placement::stored_frame_successor_shared_spacing_px(
+@@ -201,6 +207,7 @@ pub(in crate::renderer::typeset) fn place_with_storage<S: crate::storage::Storag
                      para_index: owner,
                      control_index: ci,
                      placement,
-+                    pages_ahead: 1,
++                    reserved: None,
                  });
                  break;
              }
@@ -10124,14 +11183,14 @@ index 2971bd9..4bbdfc1 100644
          // [미주 배치 — Hancom EndnoteEndOfSection/EndnoteEndOfDocument]
          let issue2424_endnote_started = issue2424_ts_enabled.then(std::time::Instant::now);
 diff --git a/src/renderer/typeset/section/controls.rs b/src/renderer/typeset/section/controls.rs
-index e8d7dfc..cd18883 100644
+index e8d7dfc..15f3d26 100644
 --- a/src/renderer/typeset/section/controls.rs
 +++ b/src/renderer/typeset/section/controls.rs
 @@ -203,6 +203,7 @@ impl TypesetEngine {
                                      para_index: para_idx,
                                      control_index: ctrl_idx,
                                      placement,
-+                                    pages_ahead: 1,
++                                    reserved: None,
                                  });
                                  continue;
                              }
@@ -10139,7 +11198,7 @@ index e8d7dfc..cd18883 100644
                                          para_index: para_idx,
                                          control_index: ctrl_idx,
                                          placement,
-+                                        pages_ahead: 1,
++                                        reserved: None,
                                      },
                                  );
                                  continue;
@@ -10157,57 +11216,79 @@ index 5431139..6789060 100644
              {
                  st.force_new_page_with_storage(storage)?;
 diff --git a/src/renderer/typeset/state/commands.rs b/src/renderer/typeset/state/commands.rs
-index d9b6036..cac0f3f 100644
+index d9b6036..8f2efa0 100644
 --- a/src/renderer/typeset/state/commands.rs
 +++ b/src/renderer/typeset/state/commands.rs
 @@ -243,6 +243,7 @@ impl TypesetState {
                  control_index: ctrl_idx,
                  placement,
                  following_body_para_index: None,
-+                pages_ahead: 1,
++                reserved: None,
              },
          );
          true
+@@ -1142,6 +1143,14 @@ impl TypesetState {
+         spacing_after: f64,
+     ) {
+         let data = &mut *self.data;
++        // 고정 개체와 얽힌 문단은 이 쪽의 흐름이 끝난 자리를 이미 정했다 (SsGi 패치).
++        if data
++            .pinned_hosts
++            .keys()
++            .any(|(owner, _)| *owner == para_idx)
++        {
++            return;
++        }
+         for (&(owner, _), placement) in &data.paragraph_float_placements {
+             if owner == para_idx
+                 && matches!(
 diff --git a/src/renderer/typeset/state/data.rs b/src/renderer/typeset/state/data.rs
-index 2280c6d..e9a2c07 100644
+index 2280c6d..914b70f 100644
 --- a/src/renderer/typeset/state/data.rs
 +++ b/src/renderer/typeset/state/data.rs
-@@ -145,6 +145,10 @@ pub(in crate::renderer::typeset) struct StateView {
+@@ -145,8 +145,15 @@ pub(in crate::renderer::typeset) struct StateView {
      /// [#7696] 현재 단에 방출된 쪽·종이 기준 자리차지 그림·도형의 세로 밴드(단 상대).
      /// 문단 시작 판정만 이 밴드를 읽는다 — 표·빈 float·쪽 점유 계상은 그대로 둔다.
      pub(in crate::renderer::typeset) page_anchored_bands: Vec<VisibleFloatExclusion>,
 +    /// 현재 단에 놓인 쪽·종이 기준 자리차지 표와, 그것과 얽혀 함께 놓인 표의 상자 (SsGi 패치).
 +    /// 뒤 문단의 자리차지 표가 피한다.
-+    pub(in crate::renderer::typeset) fixed_table_boxes:
++    pub(in crate::renderer::typeset) float_boxes:
 +        Vec<crate::renderer::typeset::controls::fixed_floats::FloatBox>,
      /// [#7696] 쪽·종이 기준 밴드가 밀어 확정한 문단 시작(단 상대 px). 배치가 같은 값을 쓴다.
      pub(in crate::renderer::typeset) page_band_flow_starts: std::collections::HashMap<usize, f64>,
++    /// 쪽·종이에 고정한 개체와 얽힌 문단의 흐름 (SsGi 패치). 배치가 같은 값을 쓴다.
++    pub(in crate::renderer::typeset) pinned_hosts:
++        std::collections::HashMap<(usize, usize), crate::renderer::pagination::PinnedHost>,
      /// 현재 쪽에 실제 배치된 그림의 점유 영역(용지 좌표). 다음 단에도 간섭할 수 있다.
+     pub(in crate::renderer::typeset) side_wrap_exclusions:
+         std::collections::BTreeMap<(usize, usize), crate::renderer::layout_frame::FrameExclusion>,
 diff --git a/src/renderer/typeset/state/mixed_host_line.rs b/src/renderer/typeset/state/mixed_host_line.rs
-index e5a02e2..b2cca16 100644
+index e5a02e2..017899a 100644
 --- a/src/renderer/typeset/state/mixed_host_line.rs
 +++ b/src/renderer/typeset/state/mixed_host_line.rs
 @@ -68,6 +68,7 @@ impl TypesetState {
                  control_index: plan.picture_control,
                  placement: plan.picture,
                  following_body_para_index: None,
-+                pages_ahead: 1,
++                reserved: None,
              });
          }
          self.data.vpos_ladder_dirty = true;
 diff --git a/src/renderer/typeset/state/transition.rs b/src/renderer/typeset/state/transition.rs
-index 279ca70..1665fb1 100644
+index 279ca70..cdf3967 100644
 --- a/src/renderer/typeset/state/transition.rs
 +++ b/src/renderer/typeset/state/transition.rs
-@@ -61,6 +61,7 @@ impl TypesetState {
+@@ -61,7 +61,9 @@ impl TypesetState {
                  pending_body_wide_top_reserve: 0.0,
                  visible_float_exclusions: Vec::new(),
                  page_anchored_bands: Vec::new(),
-+                fixed_table_boxes: Vec::new(),
++                float_boxes: Vec::new(),
                  page_band_flow_starts: std::collections::HashMap::new(),
++                pinned_hosts: std::collections::HashMap::new(),
                  side_wrap_exclusions: std::collections::BTreeMap::new(),
                  unwitnessed_side_wraps: std::collections::BTreeSet::new(),
-@@ -422,6 +423,62 @@ impl TypesetState {
+                 inline_placements: std::collections::HashMap::new(),
+@@ -422,6 +424,97 @@ impl TypesetState {
              });
      }
  
@@ -10217,111 +11298,226 @@ index 279ca70..1665fb1 100644
 +    ) -> Option<crate::renderer::typeset::controls::fixed_floats::FloatPage> {
 +        let data = &self.data;
 +        (data.col_count == 1 && data.current_zone_y_offset == 0.0 && !data.current_endnote_flow)
-+            .then(|| crate::renderer::typeset::controls::fixed_floats::FloatPage {
-+                column: self.inline_flow_column(),
-+                body: data.layout.body_area,
-+                paper: crate::renderer::page_layout::LayoutRect {
-+                    x: 0.0,
-+                    y: 0.0,
-+                    width: data.layout.page_width,
-+                    height: data.layout.page_height,
++            .then(
++                || crate::renderer::typeset::controls::fixed_floats::FloatPage {
++                    column: self.inline_flow_column(),
++                    body: data.layout.body_area,
++                    paper: crate::renderer::page_layout::LayoutRect {
++                        x: 0.0,
++                        y: 0.0,
++                        width: data.layout.page_width,
++                        height: data.layout.page_height,
++                    },
++                    dpi: data.layout.dpi,
 +                },
-+                dpi: data.layout.dpi,
-+            })
++            )
 +    }
 +
-+    /// 기존 경로가 놓은 쪽·종이 기준 자리차지 표를 뒤 문단의 표가 피하게 남긴다 (SsGi 패치).
-+    pub(in crate::renderer::typeset) fn register_fixed_table(
++    /// 얽힌 문단들이 다음 쪽들 첫머리에 맡겨 둔 상자들 (SsGi 패치).
++    pub(in crate::renderer::typeset) fn deferred_float_boxes(
++        &self,
++    ) -> Vec<(
++        usize,
++        crate::renderer::typeset::controls::fixed_floats::FloatBox,
++    )> {
++        self.data
++            .deferred_next_page_stored_frames
++            .iter()
++            .filter_map(|deferred| deferred.reserved.as_ref())
++            .map(|reserved| (reserved.pages_ahead, reserved.float_box))
++            .collect()
++    }
++
++    /// 같은 쪽 설정을 쓰는 빈 흐름 (SsGi 패치). 표를 따로 나눠 볼 때 쓴다.
++    pub(in crate::renderer::typeset) fn blank_flow(&self) -> Self {
++        let mut blank = self.transfer_placeholder();
++        let data = &mut *blank.data;
++        if let Some(zone) = &self.data.current_zone_layout {
++            data.layout = zone.clone();
++        }
++        data.col_count = 1;
++        data.footnote_placement = self.data.footnote_placement;
++        data.profile = self.data.profile;
++        data.hide_empty_line = self.data.hide_empty_line;
++        data.skip_spacing_before_prededuct = self.data.skip_spacing_before_prededuct;
++        blank
++    }
++
++    pub(in crate::renderer::typeset) fn pin_host(
 +        &mut self,
-+        table: &crate::model::table::Table,
-+        height: f64,
++        key: (usize, usize),
++        host: crate::renderer::pagination::PinnedHost,
 +    ) {
-+        if !crate::renderer::typeset::controls::fixed_floats::is_fixed_topbottom_table(table) {
-+            return;
-+        }
-+        if let Some(page) = self.float_page() {
-+            let placed = page.fixed_table(table, height);
-+            self.data.fixed_table_boxes.push(placed);
-+        }
++        self.data.pinned_hosts.insert(key, host);
 +    }
 +
 +    /// 얽힌 개체를 모두 놓은 쪽의 상자들 (SsGi 패치). 뒤 글줄은 그 띠를 피해 흐른다.
-+    pub(in crate::renderer::typeset) fn replace_fixed_table_boxes(
++    pub(in crate::renderer::typeset) fn replace_float_boxes(
 +        &mut self,
 +        para_index: usize,
 +        mut boxes: Vec<crate::renderer::typeset::controls::fixed_floats::FloatBox>,
 +    ) {
 +        boxes.sort_by(|a, b| a.top.total_cmp(&b.top));
-+        let column = self.inline_flow_column();
-+        for placed in &boxes {
-+            if placed.right > column.x + 0.5 && placed.left < column.x + column.width - 0.5 {
-+                self.data
-+                    .page_anchored_bands
-+                    .push(crate::renderer::typeset::VisibleFloatExclusion {
-+                        para_index,
-+                        top: placed.top,
-+                        bottom: placed.bottom,
-+                    });
-+            }
++        self.data.float_boxes.clear();
++        for placed in boxes {
++            self.add_float_box(para_index, placed);
 +        }
-+        self.data.fixed_table_boxes = boxes;
++    }
++
++    /// 이 쪽에 놓인 상자를 뒤 문단의 표와 글줄이 피하게 남긴다 (SsGi 패치).
++    fn add_float_box(
++        &mut self,
++        para_index: usize,
++        placed: crate::renderer::typeset::controls::fixed_floats::FloatBox,
++    ) {
++        let column = self.inline_flow_column();
++        if placed.right > column.x + 0.5 && placed.left < column.x + column.width - 0.5 {
++            self.data
++                .page_anchored_bands
++                .push(crate::renderer::typeset::VisibleFloatExclusion {
++                    para_index,
++                    top: placed.top,
++                    bottom: placed.bottom,
++                });
++        }
++        self.data.float_boxes.push(placed);
 +    }
 +
      /// [#7548] 저장 줄이 없는 host 의 쪽·종이 기준 어울림 표를 뒤 재조판 문단의 배제
      /// 영역으로 등록한다. 뒤 문단의 측정(`typeset_inline_flow`)과 배치(layout 의
      /// `inline_flow_plans` 소비)가 이 한 상자로 만든 같은 줄 구성을 쓴다. 저장 host 의
-@@ -837,6 +894,7 @@ impl TypesetState {
+@@ -547,6 +640,7 @@ impl TypesetState {
+             paragraph_float_placements: std::mem::take(&mut self.data.paragraph_float_placements),
+             float_pushed_line_spacings: std::mem::take(&mut self.data.float_pushed_line_spacings),
+             page_band_flow_starts: std::mem::take(&mut self.data.page_band_flow_starts),
++            pinned_hosts: std::mem::take(&mut self.data.pinned_hosts),
+         };
+         if let Some(page) = self.data.pages.last_mut() {
+             storage.push(&mut page.column_contents, col_content)?;
+@@ -607,18 +701,26 @@ impl TypesetState {
+             &mut items,
+             std::mem::take(&mut self.data.page_start_stored_frames)
+                 .into_iter()
+-                .map(|deferred| match deferred.kind {
+-                    crate::renderer::typeset::DeferredStoredFrameKind::Picture
+-                    | crate::renderer::typeset::DeferredStoredFrameKind::AbsoluteShape => {
+-                        PageItem::Shape {
+-                            para_index: deferred.para_index,
+-                            control_index: deferred.control_index,
++                .map(|deferred| {
++                    // 여러 쪽에 나눠 놓는 표는 맡겨 둔 조각을 그대로 낸다 (SsGi 패치).
++                    if let Some((item, _)) = deferred.reserved.and_then(|reserved| reserved.piece) {
++                        return item;
++                    }
++                    match deferred.kind {
++                        crate::renderer::typeset::DeferredStoredFrameKind::Picture
++                        | crate::renderer::typeset::DeferredStoredFrameKind::AbsoluteShape => {
++                            PageItem::Shape {
++                                para_index: deferred.para_index,
++                                control_index: deferred.control_index,
++                            }
++                        }
++                        crate::renderer::typeset::DeferredStoredFrameKind::Table => {
++                            PageItem::Table {
++                                para_index: deferred.para_index,
++                                control_index: deferred.control_index,
++                            }
+                         }
+                     }
+-                    crate::renderer::typeset::DeferredStoredFrameKind::Table => PageItem::Table {
+-                        para_index: deferred.para_index,
+-                        control_index: deferred.control_index,
+-                    },
+                 }),
+         )?;
+         storage.reserve(&mut items, self.data.current_items.len())?;
+@@ -666,6 +768,7 @@ impl TypesetState {
+             paragraph_float_placements: std::mem::take(&mut self.data.paragraph_float_placements),
+             float_pushed_line_spacings: std::mem::take(&mut self.data.float_pushed_line_spacings),
+             page_band_flow_starts: std::mem::take(&mut self.data.page_band_flow_starts),
++            pinned_hosts: std::mem::take(&mut self.data.pinned_hosts),
+         };
+         if let Some(page) = self.data.pages.last_mut() {
+             storage.push(&mut page.column_contents, col_content)?;
+@@ -837,6 +940,7 @@ impl TypesetState {
          self.flush_column_with_storage(storage)?;
          self.data.visible_float_exclusions.clear();
          self.data.page_anchored_bands.clear();
-+        self.data.fixed_table_boxes.clear();
++        self.data.float_boxes.clear();
          if self.data.current_column + 1 < self.data.col_count {
              self.data.current_column += 1;
              self.select_footnote_frame();
-@@ -954,7 +1012,13 @@ impl TypesetState {
+@@ -954,7 +1058,17 @@ impl TypesetState {
              storage.push(&mut self.data.page_start_square_pictures, deferred)?;
          }
          // 저장 그림과 첫 본문이 같은 상단 프레임을 소비한다. 실제 출력도 이 계획을 쓴다.
 -        for deferred in std::mem::take(&mut self.data.deferred_next_page_stored_frames) {
 +        for mut deferred in std::mem::take(&mut self.data.deferred_next_page_stored_frames) {
-+            // 더 뒤 쪽을 기다리는 표는 쪽을 넘길 때마다 한 쪽씩 다가온다 (SsGi 패치).
-+            if deferred.pages_ahead > 1 {
-+                deferred.pages_ahead -= 1;
-+                storage.push(&mut self.data.deferred_next_page_stored_frames, deferred)?;
-+                continue;
++            if let Some(reserved) = &mut deferred.reserved {
++                // 더 뒤 쪽을 기다리는 표는 쪽을 넘길 때마다 한 쪽씩 다가온다 (SsGi 패치).
++                if reserved.pages_ahead > 1 {
++                    reserved.pages_ahead -= 1;
++                    storage.push(&mut self.data.deferred_next_page_stored_frames, deferred)?;
++                    continue;
++                }
++                let float_box = reserved.float_box;
++                self.add_float_box(deferred.para_index, float_box);
 +            }
              let next_flow_y = match deferred.placement.flow {
                  crate::renderer::float_placement::ParagraphFloatFlow::StoredPicture {
                      next_flow_y,
-@@ -1038,6 +1102,7 @@ impl TypesetState {
+@@ -969,11 +1083,17 @@ impl TypesetState {
+             };
+             self.data.current_height = self.data.current_height.max(next_flow_y);
+             self.data.vpos_page_base = Some(0);
+-            storage.insert_map(
+-                &mut self.data.paragraph_float_placements,
+-                (deferred.para_index, deferred.control_index),
+-                deferred.placement,
+-            )?;
++            let placement = match deferred.reserved.as_ref().and_then(|r| r.piece.as_ref()) {
++                Some((_, frame)) => *frame,
++                None => Some(deferred.placement),
++            };
++            if let Some(placement) = placement {
++                storage.insert_map(
++                    &mut self.data.paragraph_float_placements,
++                    (deferred.para_index, deferred.control_index),
++                    placement,
++                )?;
++            }
+             storage.push(&mut self.data.page_start_stored_frames, deferred)?;
+         }
+         // Task #321: 새 페이지에서는 body-wide top reserve 초기화
+@@ -1038,6 +1158,7 @@ impl TypesetState {
          self.data.on_first_multicolumn_page = false;
          self.data.visible_float_exclusions.clear();
          self.data.page_anchored_bands.clear();
-+        self.data.fixed_table_boxes.clear();
++        self.data.float_boxes.clear();
          self.reset_vpos_cursor();
      }
  
 diff --git a/src/renderer/typeset/table/block/deferred_float.rs b/src/renderer/typeset/table/block/deferred_float.rs
-index ea0fc58..e047010 100644
+index ea0fc58..a9c082c 100644
 --- a/src/renderer/typeset/table/block/deferred_float.rs
 +++ b/src/renderer/typeset/table/block/deferred_float.rs
 @@ -88,6 +88,7 @@ pub(super) fn try_defer(st: &mut TypesetState, input: BlockTableInput<'_>, dpi:
              occupied_bottom: bottom,
          },
          following_body_para_index: None,
-+        pages_ahead: 1,
++        reserved: None,
      });
      true
  }
 diff --git a/src/renderer/typeset/table/block/entry.rs b/src/renderer/typeset/table/block/entry.rs
-index b40210c..94ac8e4 100644
+index b40210c..11fc4ce 100644
 --- a/src/renderer/typeset/table/block/entry.rs
 +++ b/src/renderer/typeset/table/block/entry.rs
 @@ -156,6 +156,7 @@ impl TypesetEngine {
                          control_index: ctrl_idx,
                          placement,
                          following_body_para_index: following_body.map(|index| para_idx + 1 + index),
-+                        pages_ahead: 1,
++                        reserved: None,
                      });
                      return None;
                  }
