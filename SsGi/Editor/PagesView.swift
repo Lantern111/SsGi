@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 
 /// 문서 창의 페이지 영역. 확대·축소는 NSScrollView 배율로 처리한다.
@@ -659,10 +660,11 @@ final class PagesView: NSView, NSTextInputClient {
         return true
     }
 
-    /// 한글 입력 상태에서는 ⌥L 의 글자가 "ㅣ" 로 와서 메뉴 단축키와 맞지 않는다. 자판의 영문 글자로 바꿔 다시 찾는다.
+    /// ⌥ 로 누르는 메뉴 단축키. 한글 입력 상태에서는 ⌥L 의 글자가 "ㅣ" 로, 영문에서는 ⌥⇧E 의 글자가 "´" 로 와서
+    /// 메뉴와 맞지 않는다. 누른 자판의 영문 글자로 바꿔 메뉴에서 다시 찾는다.
     private func performOptionShortcut(_ event: NSEvent) -> Bool {
         guard event.modifierFlags.intersection([.option, .command, .control]) == .option,
-              let letter = event.characters?.lowercased(), letter.count == 1, letter.allSatisfy({ $0.isASCII && $0.isLetter }),
+              let letter = Self.latinLetter(keyCode: event.keyCode),
               let shortcut = NSEvent.keyEvent(
                   with: .keyDown, location: event.locationInWindow, modifierFlags: event.modifierFlags,
                   timestamp: event.timestamp, windowNumber: event.windowNumber, context: nil,
@@ -670,6 +672,24 @@ final class PagesView: NSView, NSTextInputClient {
               )
         else { return false }
         return NSApp.mainMenu?.performKeyEquivalent(with: shortcut) ?? false
+    }
+
+    /// 지금 쓰는 영문 자판에서 그 키가 내는 글자 (쿼티가 아니어도 맞게). 글자 키가 아니면 nil.
+    private static func latinLetter(keyCode: UInt16) -> String? {
+        guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let property = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
+        else { return nil }
+        let layout = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue() as Data
+        var deadKeys: UInt32 = 0, length = 0
+        var characters = [UniChar](repeating: 0, count: 4)
+        let status = layout.withUnsafeBytes {
+            UCKeyTranslate(
+                $0.baseAddress!.assumingMemoryBound(to: UCKeyboardLayout.self), keyCode, UInt16(kUCKeyActionDown), 0,
+                UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeys, characters.count, &length, &characters
+            )
+        }
+        let letter = String(utf16CodeUnits: characters, count: length)
+        return status == noErr && letter.count == 1 && letter.allSatisfy({ $0.isASCII && $0.isLetter }) ? letter : nil
     }
 
     override func doCommand(by selector: Selector) {

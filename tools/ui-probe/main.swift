@@ -861,11 +861,24 @@ func shape() async {
     item.submenu = menu
     bar.addItem(item)
     NSApp.mainMenu = bar
-    // 한글 입력 상태에서 ⌥T 를 누르면 AppKit 이 주는 글자.
-    let korean = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .option, timestamp: 0, windowNumber: stage.window.windowNumber,
-                                  context: nil, characters: "t", charactersIgnoringModifiers: "ㅅ", isARepeat: false, keyCode: 17)!
-    await stage.run { stage.pages.keyDown(with: korean) }
-    check("한글 입력 상태에서도 ⌥T", editor.isShapePanelVisible && editor.shapeTab == .para)
+    let bigger = NSMenuItem(title: "글자 크게", action: #selector(MenuProbe.fire), keyEquivalent: "e")
+    bigger.keyEquivalentModifierMask = [.option, .shift]
+    let grow = MenuProbe()
+    bigger.target = grow
+    grow.action = { editor.format(CharFormat(fontSizeDelta: 1)) }
+    menu.addItem(bigger)
+    /// 입력 상태마다 AppKit 이 주는 글자가 다르다.
+    func press(_ characters: String, _ ignoring: String, _ modifiers: NSEvent.ModifierFlags, _ keyCode: UInt16) async {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: stage.window.windowNumber,
+                                     context: nil, characters: characters, charactersIgnoringModifiers: ignoring, isARepeat: false, keyCode: keyCode)!
+        await stage.run { stage.pages.keyDown(with: event) }
+    }
+    await press("E", "ㄸ", [.option, .shift], 14)
+    check("한글 입력 상태에서 ⌥⇧E: 글자 크게", char().fontSize == 22, "\(String(describing: char().fontSize))")
+    await press("´", "E", [.option, .shift], 14)
+    check("영문 입력 상태에서 ⌥⇧E", char().fontSize == 23, "\(String(describing: char().fontSize))")
+    await press("t", "ㅅ", .option, 17)
+    check("한글 입력 상태에서 ⌥T", editor.isShapePanelVisible && editor.shapeTab == .para)
     try? await Task.sleep(for: .milliseconds(400))
 
     print("— 문단 모양")

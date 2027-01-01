@@ -83,7 +83,8 @@
 - [x] 커서에서 정하고 이어 쓰기 (`NativeEditor.typing`). 한글 조합, 조합 중 자동 저장, 문단 모양 바꾸기가 끼어도 남고 커서를 옮기면 잊음
 - [x] 막대를 끌거나 화살표를 거듭 누른 것은 실행 취소 한 번 (`EditingSession.FormatRun`)
 - [x] 글자 크게·작게(⌥⇧E·R), 자간(⌥⇧W·N), 장평(⌥⇧K·J), 줄 간격(⌥⇧Z·A)
-- [x] 한글 입력 상태에서는 ⌥L 의 글자가 "ㅣ" 로 와서 메뉴와 안 맞음 → 영문 글자로 바꿔 메뉴에서 다시 찾음 (`PagesView.performOptionShortcut`)
+- [x] ⌥ 단축키가 입력 상태에 따라 메뉴와 안 맞던 것 (한글에서 ⌥L 은 "ㅣ", 영문에서 ⌥⇧E 는 "´" 로 옴)
+  → 누른 자판의 영문 글자로 바꿔 메뉴에서 다시 찾음 (`PagesView.performOptionShortcut`)
 
 엔진 쪽은 `src/native_host/format_command.rs` 에 모았다. 고른 곳의 모양을 모두 바꾼 뒤 한 번만 다시 해석해서, 셀 691개 표의
 글자 모양이 3초 → 0.15초. 표 안의 표도 된다. 같이 고친 것:
@@ -99,6 +100,8 @@
 
 확인: `formatprobe` (항목 97가지를 바꾸고 HWP·HWPX 로 저장했다 다시 열기, 줄 다시 나누기, 문서 26개에 무작위 서식),
 `ui-probe shape` (실제 마우스·키로 화살표·칸·막대·단축키). 편집하지 않은 문서 133쪽은 바꾸기 전 엔진과 그림이 완전히 같다.
+배포용 엔진(빌드 11분 31초)으로도 엔진·화면 시험을 모두 통과했다. 커서 이동(`moveprobe`)은 문서 26개 모두 문제없다.
+못 해 본 것: 실제 키보드로 누르는 ⌥ 단축키와 실제 한글 입력기(시험은 같은 모양의 이벤트를 만들어 보냈다).
 
 ## 다음 후보
 
@@ -120,7 +123,8 @@
 - 따로 받지 않아도 되는 시험 문서: `ThirdParty/rhwp/samples/hwpx/aift.hwpx`(74쪽, 표 많음), `ThirdParty/rhwp/template/111111.hwp`.
 - 시험 문서: `https://raw.githubusercontent.com/edwardkim/rhwp/v0.9.0/samples/` 의 `exam_kor.hwp`(편집 빠름), `form-01.hwp`, `SO-SUEOP.hwpx`(편집 느림).
 - 편집이 되는 범위: 본문 문단과 표 칸 안 문단. 글상자·머리말·각주 안은 아직 커서를 둘 수 없다.
-- 지금 `ThirdParty/RhwpNative` 는 시험용(release-test) 엔진이다. 배포하기 전에 `./scripts/build-rhwp.sh` 로 다시 만든다.
+- 지금 `ThirdParty/RhwpNative` 는 배포용(release) 엔진이다 (2027-01-01, 모양 판 패치까지). 시험용(release-test)으로 바꿔 쓴 뒤에는
+  배포하기 전에 `./scripts/build-rhwp.sh` 로 다시 만든다.
 - rhwp 패치는 `patches/rhwp/0001-native-core-command.patch` 하나에 누적한다(엔진 명령 통로 + 찾기/바꾸기 + 표 칸 편집 + 조판 부호).
   새 파일(`core_command.rs`, `table_command.rs`, `slots.rs`, `format_command.rs`)은 `git add -N` 한 뒤에 뽑는다:
   `git -C ThirdParty/rhwp add -N src/native_host/{core_command,table_command,slots,format_command}.rs && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch && git -C ThirdParty/rhwp reset -q src/native_host/{core_command,table_command,slots,format_command}.rs`
