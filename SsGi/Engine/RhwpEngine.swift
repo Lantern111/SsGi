@@ -152,7 +152,7 @@ nonisolated final class RhwpSession: DocumentSession {
     {
         struct Response: Decodable { var outcome: EditOutcome; var preferredX: Double?; var effect: DeleteEffect? }
         let response = try request([
-            "op": "executeCommand", "command": command.json(preferredX: preferredX), "expectedRevision": revision,
+            "op": "keyCommand", "command": command.json(preferredX: preferredX), "expectedRevision": revision,
         ]).decode(Response.self)
         return (response.outcome, response.preferredX, response.effect)
     }
@@ -423,6 +423,7 @@ nonisolated enum RhwpError: LocalizedError {
             ("only table-cell paths", "글상자·머리말 안은 아직 고칠 수 없어요"),
             ("number inside a field", "누름틀 안의 자동 번호는 아직 지울 수 없어요"),
             ("one table cell", "표 안과 밖에 걸쳐서는 고를 수 없어요"),
+            ("cell containers", "표 안과 밖에 걸쳐서는 고를 수 없어요"),
             ("inside nested tables", "표 안의 표에서는 아직 줄·칸을 바꿀 수 없어요"),
             ("table inside a table cell", "셀 안에는 아직 표를 넣을 수 없어요"),
             ("not inside a table", "먼저 표 안을 누르세요"),

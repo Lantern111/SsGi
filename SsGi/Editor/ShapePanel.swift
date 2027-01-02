@@ -121,7 +121,7 @@ private struct CharShapeForm: View {
 
         Section("밑줄과 취소선") {
             ChoicePicker(title: "밑줄", value: shape.underlineType,
-                         choices: UnderlinePosition.allCases.map { ($0, $0.label) }) {
+                         choices: UnderlinePosition.choices(with: shape.underlineType).map { ($0, $0.label) }) {
                 editor.format(CharFormat(underlineType: $0))
             }
             if shape.underline != false {

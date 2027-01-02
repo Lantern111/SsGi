@@ -50,6 +50,8 @@ final class Stage {
 
     /// 보낸 편집과 다시 그리기가 끝나기를 기다린다.
     func settle() async {
+        // 몰아서 친 글처럼 편집이 여럿 쌓였으면 엔진이 모두 따라올 때까지 기다린다.
+        for _ in 0..<300 where !editor.isSettled { try? await Task.sleep(for: .milliseconds(10)) }
         for _ in 0..<3 {
             _ = try? await EngineThread.shared.run { 0 }
             try? await Task.sleep(for: .milliseconds(60))

@@ -164,13 +164,75 @@ HWP 의 목록은 문단 모양에 든 세 값(머리 종류, 정의 번호, 수
 되돌리기·저장), 사용자가 보여 준 대본 두 개(3쪽·2쪽)가 한컴과 같은 모양, 편집해 저장한 HWP·HWPX 를 뷰어로 열어 같은 모양, PDF 내보내기.
 다른 문서 26개의 그림은 exam_science 4쪽 한 곳만 달라졌고(오른쪽 정렬 표의 여백) 한컴과 견줘 새 그림이 맞다.
 
-남은 것: 고정 표가 없는 문서의 차이 두 가지(`compare.py` 의 `KNOWN`: 글 앞 표와 흐르는 표가 한 문단에 있을 때 뒤 글이 4 mm 위,
-오프셋이 한 줄보다 큰 표 위 틈에 들어갈 글이 표 아래로 감), 나뉜 표에서 줄 중간을 자르지 않고 줄 전체를 다음 쪽으로 넘기는 것.
+남은 것: 고정 표가 없는 문서의 차이 한 가지(`compare.py` 의 `KNOWN`: 글 앞 표와 흐르는 표가 한 문단에 있을 때 뒤 글이 4 mm 위),
+나뉜 표에서 줄 중간을 자르지 않고 줄 전체를 다음 쪽으로 넘기는 것.
+
+## rhwp 를 v0.9.3 으로 올리기 (2027-01-02 끝)
+
+v0.9.0 → v0.9.3 (2026-12-21 나옴). 패치를 세 갈래로 합쳐서 29개 파일을 손으로 풀었다.
+
+얻은 것 (같은 맥, 배포용 엔진끼리, 가운데 값):
+
+| | v0.9.0 | v0.9.3 |
+|---|---|---|
+| 74쪽 문서(aift.hwpx) 한글 조합 | 95 ms | 10 ms |
+| 〃 글자 치기 / Enter / 실행 취소 | 21 / 19 / 78 ms | 12 / 13 / 63 ms |
+| 그림이 든 표(pic-in-table-01) Enter | 95 ms | 13 ms |
+| 시험지(exam_math) 한글 조합 / 실행 취소 | 17 / 14 ms | 8 / 7 ms |
+| 문서를 연 뒤 메모리 (111111.hwp / aift) | 212 / 284 MB | 52 / 95 MB |
+| 한컴이 인쇄한 PDF 17개 104쪽과의 닮음 | 88.9 (90 미만 30쪽) | 89.8 (90 미만 25쪽) |
+
+쪽수는 17개 모두 한컴과 같다. `issue-505-equations.hwp` 만 세 쪽에서 낮아졌다(한 쪽은 22 → 99.5). 수식 네 개에 모두 둘째 수식의 크기가
+적혀 있는 시험용 문서라서, 적힌 크기를 믿는 엔진은 나머지 셋을 높게 그린다. 한컴은 열 때 크기를 다시 잰다.
+
+우리 코드를 따로 모았다. 업스트림 파일에는 부르는 줄만 남기면 다음에 합칠 때 덜 겹친다:
+- `src/native_host/`: `core_command`(명령 통로) · `format_command` · `list_command` · `table_command` · `key_command`(자판 명령. 업스트림도
+  `executeCommand` 를 고쳐서 `keyCommand` 요청으로 따로 뺐다) · `slot_edit`(셀 안 글 고치기) · `slots` · `typing`(조합·낱말 묶기·커서 서식)
+- `src/renderer/typeset/controls/fixed_floats.rs`, `src/document_core/commands/html_import/lists.rs`
+
+합치면서 정한 것:
+- 업스트림을 따름: 번호·글머리표 너비와 그리기, 글꼴 대체, 셀 경로로 찾아가기, 한 문단 안에서 친 글은 그 문단만 기억하는 실행 취소
+- 우리 것을 지킴(한컴 뷰어로 확인한 규칙): 번호 정의마다 새로 셈, 건너뛴 위 수준은 1로 셈, 개요 번호는 구역을 넘어 이어짐, 표의 가로 자리와
+  바깥 여백, 고정 표, 영문 글자 단위 줄 나눔
+
+합친 뒤 찾아 고친 것:
+- 합친 셀 아래에 줄을 넣으면 셀이 하나 사라짐 → 새 셀에 합친 크기를 넘김
+- 위 간격이 있는 문단의 새 셀을 HWPX 로 저장했다 열면 글이 밀림 → 첫 줄을 한컴처럼 위 간격 아래에 둠
+- 복사한 글머리표에 안 보이는 글자가 섞임 → `-`
+- 작은 문서를 여는 데 872 MB 를 씀(글꼴 파일을 통째로 여러 번 복사) → 글꼴의 머리 부분만 읽음
+
+저장한 파일에서 달라진 것 (업스트림이 정한 것이고, 한컴 뷰어에서 열어 확인했다):
+- HWP: 고친 문서면 낡은 미리보기(`PrvImage`, `PrvText`)를 뺀다. `RhwpLineSegTags` 들은 엔진이 다음에 열 때 쓰는 표시. 본문과 모양 기록은
+  v0.9.0 이 저장한 것과 1바이트도 다르지 않다
+- HWPX: 색 없음을 `none` 대신 한글 2018 처럼 `#FFFFFFFF` 로 적고, 인쇄 설정을 지키고, 엔진의 표시(`META-INF/rhwp-byte-alpha`)를 더한다
+
+확인: 엔진·표 배치(123가지)·화면 시험(131가지) 전부, 무작위 편집 26개 문서 × 시드 2, 업스트림 단위 시험 3,789개 통과(68개는 받지 않은
+샘플이 필요해서 못 돌림). 편집해 저장한 HWP·HWPX(사용자의 대본 두 개, 목록·합친 셀·계산식이 든 새 문서)가 한컴 뷰어에서 같은 모양.
+`ui-probe` 의 "몰아서 쳐도 번호"가 가끔 실패하던 것은 시험이 엔진을 기다리지 않아서였다(`DocumentEditor.isSettled` 로 기다리게 고침).
+
+### rhwp 올리기
+
+1. 새 릴리스의 `CHANGELOG.md` 를 읽고 얻을 것이 있는지 본다.
+2. `scripts/merge-rhwp.sh <새 태그> <빈 작업 폴더>` (30초). 겹친 곳은 우리 것·고치기 전·새 것이 함께 보이게 표시된다. 작업 폴더에서 푼다.
+3. `RHWP_SRC=<작업 폴더> RHWP_OUT=<엔진 폴더> RHWP_PROFILE=release-test scripts/build-rhwp.sh` 로 시험용 엔진을 만들고, `RHWP_NATIVE=<엔진 폴더>` 로
+   `tools/engine-probes`·`tools/float-cases`·`tools/ui-probe` 를 모두 돌린다. 앱이 오류를 알아보는 글(`RhwpError.userNotice`)이 엔진에 그대로 있는지도 본다.
+4. 업스트림 단위 시험: `cargo test -p rhwp --lib --features native-skia --profile release-test --target aarch64-apple-darwin`.
+   `CARGO_PROFILE_RELEASE_TEST_STRIP=none` 이 없으면 맥이 매크로 라이브러리를 못 읽어 "can't find crate" 로 멈춘다. 시험이 쓰는 파일은
+   sparse-checkout 목록에 더해 받는다(`/tests/common/`, `/tests/support/` …).
+5. 작업 폴더에서 `git add -N src bindings && git diff <새 태그> -- src bindings > patches/rhwp/0001-native-core-command.patch`.
+   `scripts/fetch-rhwp.sh` 의 태그를 바꾸고, `ThirdParty/rhwp` 를 지운 뒤 다시 받는다. 소스가 더 필요해졌으면 `scripts/rhwp-files.txt` 에 더한다.
+6. 배포용 엔진(`scripts/build-rhwp.sh`)과 앱을 만들어 시험을 한 번 더 돌린다.
+
+주의: 문서 폴더가 iCloud 로 동기화되면, 폴더를 지우고 새로 받을 때 옛 파일이 `이름 2` 라는 사본으로 되살아난다. `fetch-rhwp.sh` 가
+`ThirdParty/rhwp` 를 동기화에서 빼 두어서 이제 생기지 않을 것이다. 생겼으면 `find ThirdParty -name "* 2*"` 로 찾아 지운다.
+
+주의: 이 저장소는 필요한 파일만 받은 것이라, 태그끼리 내용을 견주면(`git diff --stat v0.9.0 v0.9.3`) 빠진 파일을 몇 GB 나 받기 시작한다.
+`--name-only --no-renames` 로 이름만 보거나 `-- src` 처럼 폴더를 정하고, `GIT_NO_LAZY_FETCH=1` 을 붙인다.
 
 ## 다음 후보
 
-1. **rhwp 를 새 버전으로** (지금 v0.9.0, 2026-12-20 에 v0.9.3 이 나옴. main 이 4,761 커밋 앞섬). 긴 문서 편집 속도, 셀 편집 뒤 표 순서,
-   HWPX 재저장 보강 등. 패치를 다시 합치고 시험을 전부 돌려야 한다. `float-cases` 로 겹침 수정이 그대로인지 본다
+1. 작은 것: 앱을 켜고 처음 여는 문서가 0.7초 걸림(맥이 글꼴 목록을 만드는 시간. 앱이 켜질 때 뒤에서 미리 준비), 저장할 때 첫 쪽의
+   미리보기 그림을 새로 그려 넣기(윈도우 탐색기와 한컴의 열기 창에서 보임)
 2. 엔진이 못 그리는 문단 설정: 외톨이줄 보호·다음 문단과 함께·문단 보호(쪽 나누기), 한 줄로 입력, 간격 자동 조절, 세로 정렬
 3. 스타일
 4. 표/셀 속성 (안 여백, 제목 줄 반복, 글자처럼 취급), 셀 안의 표
@@ -180,20 +242,20 @@ HWP 의 목록은 문단 모양에 든 세 값(머리 종류, 정의 번호, 수
 
 - 엔진 호출은 모두 `EngineThread` → `EditingSession.perform(EditIntent)` 를 거친다. 새 편집은 `EditIntent` 케이스 + `DocumentSession` 메서드 + `RhwpSession` 구현 순서로 추가한다.
 - rhwp 에 없는 네이티브 기능은 `ThirdParty/rhwp` 를 고친 뒤 `patches/rhwp/000N-*.patch` 로 저장한다 (`git -C ThirdParty/rhwp diff`).
-  rhwp 엔진 재빌드는 `./scripts/build-rhwp.sh` (LTO 라 13~20분, 백그라운드로 돌린다).
+  rhwp 엔진 재빌드는 `./scripts/build-rhwp.sh` (LTO 라 11~20분, 백그라운드로 돌린다).
 - 앱 빌드: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -scheme SsGi -configuration Debug -destination 'platform=macOS' CODE_SIGN_IDENTITY="-" CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" build`
   (엔진 라이브러리를 바꾼 뒤에는 `clean build`). 테스트 앱은 `build/SsGi.app` 에 복사해 둔다.
 - 엔진을 고치며 시험할 때는 `RHWP_PROFILE=release-test ./scripts/build-rhwp.sh` (LTO 없음, 처음 5분·다음부터 1~3분). 배포용은 기본값(release, 약 15분)으로 만든다.
 - 오래 쉬었다가 돌아와 빌드가 멈춘 듯 느리면 iCloud 가 `~/Documents` 의 파일을 내려보낸 것이다(컴파일러가 파일을 하나씩 다시 받는다). 먼저 한꺼번에 받는다:
   `find ThirdParty SsGi -type f -flags +dataless -print0 | xargs -0 -P 24 -n 4 cat > /dev/null`
 - 따로 받지 않아도 되는 시험 문서: `ThirdParty/rhwp/samples/hwpx/aift.hwpx`(74쪽, 표 많음), `ThirdParty/rhwp/template/111111.hwp`.
-- 시험 문서: `https://raw.githubusercontent.com/edwardkim/rhwp/v0.9.0/samples/` 의 `exam_kor.hwp`(편집 빠름), `form-01.hwp`, `SO-SUEOP.hwpx`(편집 느림).
+- 시험 문서: `https://raw.githubusercontent.com/edwardkim/rhwp/v0.9.3/samples/` 의 `exam_kor.hwp`(편집 빠름), `form-01.hwp`, `SO-SUEOP.hwpx`(편집 느림).
 - 편집이 되는 범위: 본문 문단과 표 칸 안 문단. 글상자·머리말·각주 안은 아직 커서를 둘 수 없다.
-- 지금 `ThirdParty/RhwpNative` 는 배포용(release) 엔진이다 (2027-01-01, 겹치는 표 수정까지). 시험용(release-test)으로 바꿔 쓴 뒤에는
+- 지금 `ThirdParty/RhwpNative` 는 배포용(release) 엔진이다 (2027-01-02, rhwp v0.9.3). 시험용(release-test)으로 바꿔 쓴 뒤에는
   배포하기 전에 `./scripts/build-rhwp.sh` 로 다시 만든다.
 - rhwp 패치는 `patches/rhwp/0001-native-core-command.patch` 하나에 누적한다(엔진 명령 통로 + 찾기/바꾸기 + 표 칸 편집 + 조판 부호).
   새 파일은 `git add -N` 한 뒤에 뽑는다:
-  `F=(src/native_host/{core_command,table_command,slots,format_command,list_command}.rs src/document_core/commands/html_import/lists.rs src/renderer/typeset/controls/fixed_floats.rs); git -C ThirdParty/rhwp add -N $F && git -C ThirdParty/rhwp diff > patches/rhwp/0001-native-core-command.patch; git -C ThirdParty/rhwp reset -q $F`
+  `git -C ThirdParty/rhwp add -N src bindings && git -C ThirdParty/rhwp diff -- src bindings > patches/rhwp/0001-native-core-command.patch; git -C ThirdParty/rhwp reset -q`
 - 엔진의 줄 정보를 직접 찍어 보려면 `ThirdParty/rhwp/bindings/Native/examples/<이름>.rs` 에 작은 프로그램을 두고
   `cargo run --profile release-test … --example <이름>` (라이브러리가 이미 빌드되어 있으면 몇 초). 패치에는 넣지 않는다.
 - 엔진 시험 프로그램: `tools/engine-probes/run.sh cellprobe <문서> [찾을 글자]` (표 셀 안 편집), `clipprobe`(서식 유지 붙이기), `layoutprobe <문서> [갈래,…]`(조판 부호),
@@ -203,7 +265,7 @@ HWP 의 목록은 문단 모양에 든 세 값(머리 종류, 정의 번호, 수
   한컴 뷰어로 열어 규칙부터 확인하고 넣는다. 뷰어는 창을 30개까지만 연다.
 - 화면 시험 프로그램: `tools/ui-probe/run.sh <그림 폴더> [edit|keys|clipboard|saving|panels|shape|list|문서…]`. 문서 창을 화면 밖에 띄워 실제 마우스·키 이벤트를 보내고
   그림을 남긴다. 화면이 잠겨 있어도 되고 사용자의 클립보드·설정을 건드리지 않는다. `UIPROBE_DARK=1` 이면 어두운 모드.
-  시험 문서는 `exam_kor.hwp`(표 칸 84개), `SO-SUEOP.hwpx` — rhwp v0.9.0 samples 에서 받는다.
+  시험 문서는 `exam_kor.hwp`(표 칸 84개), `SO-SUEOP.hwpx` — rhwp samples 에서 받는다.
 - 앱을 백그라운드로 자동 조작할 때: 문서 창이 여러 개면 메뉴 명령이 다른 창으로 간다. 시험 문서 창 하나만 남기고 한다.
 
 ## 진행 기록

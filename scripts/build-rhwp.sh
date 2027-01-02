@@ -7,8 +7,9 @@
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
-RHWP="$ROOT/ThirdParty/rhwp"
-OUT="$ROOT/ThirdParty/RhwpNative"
+# 새 버전에 패치를 합치는 중이면 (scripts/merge-rhwp.sh) 그 작업 폴더와 시험용 엔진을 놓을 폴더를 적는다.
+RHWP="${RHWP_SRC:-$ROOT/ThirdParty/rhwp}"
+OUT="${RHWP_OUT:-$ROOT/ThirdParty/RhwpNative}"
 # 개발 중에는 RHWP_PROFILE=release-test 가 훨씬 빠르다 (LTO 없음, 1~5분). 배포용은 기본값(release, 약 15분).
 PROFILE="${RHWP_PROFILE:-release}"
 TARGETS=(${=RHWP_TARGETS:-aarch64-apple-darwin})
@@ -36,7 +37,6 @@ for target in $TARGETS; do
     libs+=("$CARGO_TARGET_DIR/$target/$PROFILE/librhwp_native_ffi.a")
 done
 
-rm -rf "$OUT"
 mkdir -p "$OUT/include" "$OUT/lib"
 lipo -create $libs -output "$OUT/lib/librhwp_native_ffi.a"
 cp "$RHWP/bindings/swift/Sources/CRhwpNative/rhwp_native_ffi.h" "$OUT/include/"

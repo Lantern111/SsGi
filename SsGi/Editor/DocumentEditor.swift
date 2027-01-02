@@ -495,6 +495,9 @@ final class DocumentEditor {
         pump()
     }
 
+    /// 보낸 편집을 엔진이 모두 따라왔는지.
+    var isSettled: Bool { pending.isEmpty && !isPumping }
+
     private func pump() {
         guard !isPumping, let editing else { return }
         isPumping = true

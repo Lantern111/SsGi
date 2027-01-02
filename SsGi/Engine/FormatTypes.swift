@@ -113,16 +113,24 @@ nonisolated struct CharFormat: FormatValues {
     )
 }
 
-nonisolated enum UnderlinePosition: String, Codable, CaseIterable, Sendable {
+nonisolated enum UnderlinePosition: String, Codable, Sendable {
     case none = "None"
     case bottom = "Bottom"
     case top = "Top"
+    /// 글자 가운데. 있는 문서에서 보여 주기만 하고, 새로 그을 때는 취소선을 쓴다.
+    case center = "Center"
+
+    /// 지금 값과 함께 고를 수 있는 것들.
+    static func choices(with current: Self?) -> [Self] {
+        [.none, .bottom, .top] + (current == .center ? [.center] : [])
+    }
 
     var label: String {
         switch self {
         case .none: "없음"
         case .bottom: "글자 아래"
         case .top: "글자 위"
+        case .center: "글자 가운데"
         }
     }
 }

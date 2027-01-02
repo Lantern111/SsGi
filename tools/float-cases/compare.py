@@ -15,7 +15,7 @@ from document import build_case, build_margins
 
 MM = 25.4 / 7200
 # 저장된 줄 정보가 있는 문서에서 기존 엔진 경로의 결과가 한컴과 다른 경우. 고정한 자리차지 표가 없어서 이 배치와 상관없다.
-KNOWN = {("9", True), ("47", True)}
+KNOWN = {("9", True)}
 
 
 def measure(probe, path):

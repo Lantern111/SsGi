@@ -106,7 +106,7 @@ cd SsGi
 ./scripts/build-rhwp.sh
 ```
 
-1. `fetch-rhwp.sh`는 rhwp v0.9.0 중 빌드에 필요한 파일만 받습니다(약 3,200개).
+1. `fetch-rhwp.sh`는 rhwp v0.9.3 중 빌드에 필요한 파일만 받습니다(약 3,500개, 목록은 `scripts/rhwp-files.txt`).
    rhwp 저장소에는 작업 기록(약 5GB)과 참고 PDF·샘플 수천 개가 있어서 sparse checkout으로 걸러 냅니다.
    받은 뒤 `patches/rhwp/`의 SsGi 패치를 적용합니다.
 2. `build-rhwp.sh`는 `rhwp-native-ffi`를 `native-skia` 기능으로 빌드합니다.
@@ -121,7 +121,7 @@ cd SsGi
 
 | 패치 | 내용 |
 |---|---|
-| `0001-native-core-command.patch` | 네이티브 세션에 `coreCommand`(글자·문단 모양, 글머리표·번호, 모두 바꾸기, 조판 부호 지우기, 표 만들기·편집)와 `coreQuery`(모양·찾기·쪽 여백·표 구조) 요청 추가. 표 셀 안 편집, 화면 표시 설정, 실행 취소 단계 묶기. 종이에 고정한 표와 본문 표가 겹치지 않게 배치 |
+| `0001-native-core-command.patch` | 네이티브 세션에 `coreCommand`(글자·문단 모양, 글머리표·번호, 모두 바꾸기, 조판 부호 지우기, 표 만들기·편집)와 `keyCommand`(자판 명령), `coreQuery`(모양·찾기·쪽 여백·표 구조) 요청 추가. 표 셀 안 편집, 화면 표시 설정, 실행 취소 단계 묶기. 종이에 고정한 표와 본문 표가 겹치지 않게 배치 |
 
 업스트림에 반영되면 해당 패치를 지웁니다.
 
@@ -143,7 +143,7 @@ SsGi/
 ├── QuickLookShared/         두 확장이 함께 쓰는 rhwp 호출
 ├── Config/                  Info.plist (문서 타입·Quick Look 확장)
 ├── patches/rhwp/            rhwp 에 더한 변경
-├── scripts/                 rhwp 받기·빌드 스크립트
+├── scripts/                 rhwp 받기·빌드·새 버전에 패치 합치기
 ├── tools/engine-probes/     엔진·편집 층 시험 프로그램 (화면 없이)
 ├── tools/float-cases/       떠 있는 표의 배치를 한컴의 규칙과 견주는 시험
 ├── tools/ui-probe/          문서 창을 화면 밖에 띄워 마우스·키 입력으로 확인하는 시험 프로그램
@@ -156,7 +156,7 @@ SsGi/
 
 자세한 목록은 [대조표](docs/hancomdocs-parity.md)의 단계별 계획에 있습니다.
 
-1. 서식 마무리: 글자·문단 모양 대화상자, 스타일, 글머리표·문단 번호, 커서 위치 서식
+1. 서식 마무리: 스타일, 쪽 나누기 보호(외톨이줄·다음 문단과 함께)
 2. 표 마무리: 표/셀 속성(여백·제목 줄 반복·글자처럼 취급), 대각선·그러데이션 배경, 셀 안의 표
 3. 개체: 그림, 도형, 글상자, 수식, 차트, 캡션
 4. 쪽·구조: 편집 용지, 머리말·꼬리말, 쪽 번호, 쪽/단 나누기, 각주·미주, 하이퍼링크, 책갈피, 누름틀, 메모
