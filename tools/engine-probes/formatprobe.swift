@@ -201,7 +201,9 @@ func everyProperty() throws {
             want.para = plain.para.merged(with: change.1)
             try desk.run(.paraFormat(change.1))
         }
-        let got = desk.last.formatState ?? FormatState()
+        var got = desk.last.formatState ?? FormatState()
+        // 스타일에서 벗어났다는 표시는 styleprobe 가 본다.
+        got.style = want.style
         if got != want { wrong.append("\(name): \(difference(want.char, got.char)) \(difference(want.para, got.para))") }
         states.append(want)
     }
@@ -214,7 +216,8 @@ func everyProperty() throws {
         let again = try desk.reopened(as: format)
         var wrong: [String] = []
         for index in 0..<count {
-            let got = try again.state(of: body(index).range(0..<length))
+            var got = try again.state(of: body(index).range(0..<length))
+            got.style = states[index].style
             guard got != states[index] else { continue }
             let name = index < charChanges.count ? charChanges[index].0 : paraChanges[index - charChanges.count].0
             wrong.append("\(name): \(difference(states[index].char, got.char)) \(difference(states[index].para, got.para))")
@@ -456,7 +459,7 @@ func typing() throws {
     try desk.run(.charFormat(CharFormat(italic: true)))
     try desk.run(.paraFormat(ParaFormat(alignment: .right)))
     check("가운데에 문단 모양을 바꿔도 남음", desk.last.formatState!.char.italic == true && desk.last.formatState!.para.alignment == .right)
-    try desk.run(.applyStyle(char: CharFormat(strikethrough: true), para: ParaFormat(alignment: .left)))
+    try desk.run(.pasteShape(char: CharFormat(strikethrough: true), para: ParaFormat(alignment: .left)))
     check("커서에서 모양 붙이기", desk.last.formatState!.char.strikethrough == true && desk.last.formatState!.para.alignment == .left)
 
     try desk.undoAll()
@@ -540,7 +543,7 @@ func mixed() throws {
     // 모양 복사: 섞인 항목은 붙이지 않는다.
     let copied = try desk.state(of: both)
     try desk.select(0..<2, at: body(1))
-    try desk.run(.applyStyle(char: copied.char, para: copied.para))
+    try desk.run(.pasteShape(char: copied.char, para: copied.para))
     check("모양 붙이기: 공통인 항목만", try desk.state(of: body(1).range(0..<2)).para.alignment == .center)
     desk.session.close()
 }

@@ -69,12 +69,12 @@ private struct FindMenuItems: View {
             .keyboardShortcut("v", modifiers: [.command, .option, .shift])
             .disabled(editor?.isReady != true)
         Divider()
-        Button("모양 복사") { editor?.copyStyle() }
+        Button("모양 복사") { editor?.copyShape() }
             .keyboardShortcut("c", modifiers: [.command, .option])
             .disabled(editor?.isReady != true)
-        Button("모양 붙이기") { editor?.pasteStyle() }
+        Button("모양 붙이기") { editor?.pasteShape() }
             .keyboardShortcut("v", modifiers: [.command, .option])
-            .disabled(editor?.copiedStyle == nil)
+            .disabled(editor?.copiedShape == nil)
         Divider()
         Menu("찾기") {
             Button("찾기…") { editor?.showFind() }
@@ -106,6 +106,7 @@ private struct FormatMenuItems: View {
                 .keyboardShortcut("l", modifiers: .option)
             Button("문단 모양…") { editor?.showShapePanel(.para) }
                 .keyboardShortcut("t", modifiers: .option)
+            StyleMenuItems(editor: editor)
             Menu("조금씩 바꾸기") {
                 Button("글자 크게") { editor?.format(CharFormat(fontSizeDelta: 1)) }
                     .keyboardShortcut("e", modifiers: [.option, .shift])

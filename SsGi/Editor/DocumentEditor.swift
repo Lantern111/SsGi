@@ -147,6 +147,7 @@ final class DocumentEditor {
             revision = editing.revision
             pageSizes = sizes
             status = .ready
+            loadStyles()
         } catch {
             status = .failed(error.localizedDescription)
         }
@@ -306,30 +307,30 @@ final class DocumentEditor {
     // MARK: 모양 복사
 
     /// 복사해 둔 글자·문단 모양 (모양 복사 ⌥⌘C).
-    private(set) var copiedStyle: CopiedStyle?
+    private(set) var copiedShape: CopiedShape?
     /// 서식 붓: 켜 두면 다음에 드래그로 고른 글자에 모양을 칠한다.
     private(set) var isPaintingFormat = false
 
-    struct CopiedStyle: Equatable {
+    struct CopiedShape: Equatable {
         var char: CharFormat
         var para: ParaFormat
     }
 
-    func copyStyle() {
+    func copyShape() {
         guard let state = formatState else {
             show(notice: "모양을 가져올 글자를 먼저 누르세요")
             return
         }
-        copiedStyle = CopiedStyle(char: state.char, para: state.para)
+        copiedShape = CopiedShape(char: state.char, para: state.para)
         show(notice: "모양을 복사했어요", beep: false)
     }
 
-    func pasteStyle() {
-        guard let style = copiedStyle else {
+    func pasteShape() {
+        guard let style = copiedShape else {
             show(notice: "먼저 모양을 복사하세요 (⌥⌘C)")
             return
         }
-        enqueue(.applyStyle(char: style.char, para: style.para))
+        enqueue(.pasteShape(char: style.char, para: style.para))
     }
 
     /// 서식 붓 켜기·끄기. 켜면 지금 모양을 복사하고, 다음 드래그가 끝날 때 칠한다.
@@ -338,8 +339,8 @@ final class DocumentEditor {
             isPaintingFormat = false
             return
         }
-        copyStyle()
-        guard copiedStyle != nil else { return }
+        copyShape()
+        guard copiedShape != nil else { return }
         isPaintingFormat = true
         show(notice: "모양을 입힐 글자를 드래그하세요", beep: false)
     }
@@ -348,7 +349,7 @@ final class DocumentEditor {
     func finishPaintingIfNeeded() {
         guard isPaintingFormat else { return }
         isPaintingFormat = false
-        pasteStyle()
+        pasteShape()
     }
 
     // MARK: 조판 부호 지우기
@@ -489,6 +490,14 @@ final class DocumentEditor {
             } else {
                 pending.append(intent)
             }
+        case let .style(change):
+            if case let .style(previous)? = pending.last, !change.adjustedKeys.isEmpty,
+               previous.adjustedKeys == change.adjustedKeys
+            {
+                pending[pending.count - 1] = intent
+            } else {
+                pending.append(intent)
+            }
         default:
             pending.append(intent)
         }
@@ -564,6 +573,9 @@ final class DocumentEditor {
         canRedo = snapshot.canRedo
         if let format = snapshot.formatState {
             formatState = format
+        }
+        if let table = formatState?.style.table, table != styleSheet?.table || snapshot.documentChanged && isShowingStyles {
+            loadStyles()
         }
         if table != snapshot.table {
             table = snapshot.table
@@ -730,8 +742,52 @@ final class DocumentEditor {
     func take(_ choice: EditorNotice.Choice) {
         notice = nil
         if choice.replacesLast { undoManager?.undo() }
-        list(choice.action)
+        switch choice.action {
+        case let .list(action): list(action)
+        case let .style(action): style(action)
+        }
         canvas?.focusDocument()
+    }
+
+    // MARK: - 스타일
+
+    /// 문서의 스타일들. 목록이 달라질 때마다, 그리고 스타일 목록이 화면에 있으면 문서를 고칠 때마다 다시 읽는다.
+    private(set) var styleSheet: StyleSheet?
+    /// 쓰는 문단 수까지 보이는 화면(고르는 창이나 모양 판의 스타일 쪽)이 떠 있는지.
+    @ObservationIgnored var isShowingStyles = false {
+        didSet { if isShowingStyles { loadStyles() } }
+    }
+    /// 모양 판에서 고치고 있는 스타일.
+    var editedStyle: Int?
+    var isStyleTabVisible: Bool { isShapePanelVisible && shapeTab == .style }
+    @ObservationIgnored private var stylesTask: Task<Void, Never>?
+    @ObservationIgnored private var needsStyles = false
+
+    func style(_ action: StyleAction) { format(with: .style(action)) }
+
+    /// 스타일을 모양 판에서 고친다.
+    func editStyle(_ id: Int) {
+        editedStyle = id
+        openShapePanel(.style)
+    }
+
+    private func loadStyles() {
+        guard let editing else { return }
+        guard stylesTask == nil else {
+            needsStyles = true
+            return
+        }
+        stylesTask = Task {
+            let sheet = try? await EngineThread.shared.run { try editing.styleSheet() }
+            stylesTask = nil
+            if let sheet { styleSheet = sheet }
+            if let edited = editedStyle, styleSheet?[edited] == nil { editedStyle = nil }
+            // 읽는 동안 또 바뀌었으면 다시 읽는다.
+            if needsStyles {
+                needsStyles = false
+                loadStyles()
+            }
+        }
     }
 
     // MARK: - 찾기·바꾸기

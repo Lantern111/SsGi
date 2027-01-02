@@ -179,6 +179,18 @@ index ac5de43a..9bd00afa 100644
                  Request::SelectionRects { selection } => Ok(json!({"ok":true,"rects":session.document().native_selection_rects(&selection)?})),
                  Request::MoveVertical { position, direction, preferred_x } => Ok(json!({"ok":true,"movement":session.document().native_move_vertical(&position,direction,preferred_x)?})),
                  Request::FontState {} => Ok(json!({"ok":true,"state":session.font_state(),"fontGeneration":session.font_generation()})),
+diff --git a/src/diagnostics/ir_field_sweep.rs b/src/diagnostics/ir_field_sweep.rs
+index 513303a5..759d0615 100644
+--- a/src/diagnostics/ir_field_sweep.rs
++++ b/src/diagnostics/ir_field_sweep.rs
+@@ -673,6 +673,7 @@ fn sweep_paragraph(base: &str, a: &Paragraph, b: &Paragraph, out: &mut Divergenc
+         cell_format_vpos_dirty: _,
+         cell_vpos_reset: _,
+         stored_flow_shifted: _,
++        stored_page_starts: _,
+         cell_lines_edited: _,
+         created_table_cell: _,
+         // 행 메트릭의 출처와 계산한 번호는 직렬화 원문에 없는 파생값이다.
 diff --git a/src/document_core/commands/bullet_create.rs b/src/document_core/commands/bullet_create.rs
 index fd654619..716ba355 100644
 --- a/src/document_core/commands/bullet_create.rs
@@ -322,6 +334,20 @@ index 75bff00d..dfdc04b9 100644
      /// lineSegArray가 없는(line_height=0) 문단에 대해 합성 LineSeg를 생성한다.
      ///
      /// HWPX 파일에서 `<hp:lineSegArray>`가 누락된 문단은 모든 LineSeg 필드가 0으로
+diff --git a/src/document_core/commands/document/font_line_height.rs b/src/document_core/commands/document/font_line_height.rs
+index e1bd6627..a220e0bf 100644
+--- a/src/document_core/commands/document/font_line_height.rs
++++ b/src/document_core/commands/document/font_line_height.rs
+@@ -178,7 +178,8 @@ fn line_box(para: &Paragraph, doc_info: &DocInfo, start: u32, end: u32) -> Optio
+ /// 퍼센트 줄 간격: 한컴은 4 HWPUNIT 배수로 반올림한다(`compute_line_spacing_hwp` 와 같은 식).
+ fn percent_spacing(line_height: i32, percent: i32) -> i32 {
+     let raw = f64::from(line_height) * f64::from(percent - 100) / 100.0;
+-    ((raw.abs() / 4.0 + 0.5).floor() * 4.0 * raw.signum()) as i32
++    // 반올림 경계는 음수에서도 위쪽이다 (`compute_line_spacing_hwp` 와 같다).
++    ((raw / 4.0 + 0.5).floor() * 4.0) as i32
+ }
+ 
+ /// 고친 문단이 늘어난 세로 길이(HWPUNIT). 고치지 않으면 None.
 diff --git a/src/document_core/commands/foreign_paste.rs b/src/document_core/commands/foreign_paste.rs
 index f89cfd5c..f721e308 100755
 --- a/src/document_core/commands/foreign_paste.rs
@@ -749,6 +775,18 @@ index 63083d4a..979ac11f 100644
          &mut self,
          section_idx: usize,
          start_para: usize,
+diff --git a/src/document_core/mod.rs b/src/document_core/mod.rs
+index 90d1ad9e..bbf9d01c 100644
+--- a/src/document_core/mod.rs
++++ b/src/document_core/mod.rs
+@@ -45,6 +45,7 @@ mod host_font_environment;
+ mod print_job;
+ pub use print_job::PrintJobContext;
+ mod loaded_frame_restore;
++pub(crate) mod page_flow;
+ mod table_reflow_owners;
+ mod tac_host_rows;
+ pub use canvas_metric_requests::{CanvasMetricBatch, CanvasMetricReply, CanvasMetricRequest};
 diff --git a/src/document_core/native_interaction.rs b/src/document_core/native_interaction.rs
 index a670d74d..f32d4598 100644
 --- a/src/document_core/native_interaction.rs
@@ -1176,6 +1214,528 @@ index a670d74d..f32d4598 100644
  pub(crate) fn same_container(a: &NativeTextPosition, b: &NativeTextPosition) -> bool {
      a.section == b.section
          && match (a.cell_path.split_last(), b.cell_path.split_last()) {
+diff --git a/src/document_core/page_flow.rs b/src/document_core/page_flow.rs
+new file mode 100644
+index 00000000..29ca7af8
+--- /dev/null
++++ b/src/document_core/page_flow.rs
+@@ -0,0 +1,516 @@
++//! 편집으로 길이가 달라진 글의 쪽을 다시 나눈다 (SsGi 패치).
++//!
++//! 한컴 문서에는 줄마다 쪽 안의 세로 위치가 저장되어 있고, 그 값이 처음으로 돌아가는 줄에서 새 쪽이
++//! 시작한다. 조판은 그 자리를 그대로 따르므로 파일을 막 열었을 때의 쪽이 한컴과 같다. 그런데 앞쪽
++//! 글이 늘거나 줄면 그 자리는 더는 쪽의 시작이 아니다. 그대로 두면 넘친 몇 줄만 든 쪽이 생기고,
++//! 마지막 줄이 쪽 아래로 삐져나오고, 자리가 남는데도 뒤의 글이 다음 쪽에 머문다. 한컴은 편집하면
++//! 뒤의 쪽을 모두 새로 나눈다.
++//!
++//! 그래서 편집을 시작할 때 파일의 쪽 시작을 문단에 적어 두고([`DocumentCore::remember_page_starts`]),
++//! 앞 글의 끝이 달라진 쪽 시작은 앞 글에 이어 놓는다. 그러면 조판이 남은 자리를 보고 쪽을 나눈다.
++//! 나눈 결과가 원래의 쪽 시작과 다시 맞으면 거기부터는 파일의 쪽 시작을 그대로 쓴다. 고친 곳에서 먼
++//! 쪽이 우리와 한컴의 작은 높이 차이 때문에 바뀌지 않게 하려는 것이다.
++//!
++//! 적어 두는 값은 바뀌지 않고, 쪽 시작이 아직 맞는지는 늘 지금 줄의 위치에서 계산한다. 그래서 실행
++//! 취소가 줄의 위치만 되돌려도 어긋나지 않는다. 여러 단으로 된 곳은 다루지 않는다.
++use crate::document_core::tac_host_rows::table_line;
++use crate::document_core::DocumentCore;
++use crate::model::control::Control;
++use crate::model::paragraph::{ColumnBreakType, LineSeg, Paragraph, StoredPageStart};
++use crate::model::shape::CommonObjAttr;
++use crate::renderer::composer::{line_flow_advance_hu, paragraph_flow_end};
++use crate::renderer::float_placement::is_para_topbottom_float;
++use crate::renderer::pagination::{PageItem, PaginationResult};
++use crate::renderer::px_to_hwpunit;
++use crate::renderer::style_resolver::ResolvedStyleSet;
++
++/// 이만큼까지는 앞 글이 움직이지 않은 것으로 본다. 줄을 다시 짜면 간격이 1, 2쯤 달라진다 (100 = 1pt).
++const STILL: i32 = 100;
++/// 쪽을 나누고 맞춰 보기를 되풀이하는 횟수. 대개 한 번도 필요하지 않다.
++const MAX_ROUNDS: usize = 4;
++
++/// 문단 번호와 그 문단의 줄 번호.
++type Line = (usize, usize);
++
++/// 쪽을 나누며 파일의 쪽 시작과 맞춰 보는 동안의 기록.
++#[derive(Default)]
++pub(crate) struct PageStartReview {
++    /// 견줘 볼 구역.
++    sections: Vec<usize>,
++    /// 저장된 위치에 두었지만 쪽이 거기서 바뀌지 않은 쪽 시작. 다시 시도하지 않는다.
++    refused: std::collections::HashSet<(usize, Line)>,
++    rounds: usize,
++}
++
++/// 적어 둔 쪽 시작 하나.
++struct Mark {
++    at: Line,
++    start: StoredPageStart,
++    /// 쪽 나누기·구역 나누기처럼 문서가 정한 자리라 늘 지킨다.
++    explicit: bool,
++}
++
++impl DocumentCore {
++    /// 지금의 쪽 시작을 문단에 적어 둔다. 편집을 시작할 때, 아직 아무것도 바꾸지 않은 문서에서 부른다.
++    pub(crate) fn remember_page_starts(&mut self) {
++        if self.document.layout_profile().hwp3_layout() {
++            return;
++        }
++        for (section, result) in self.document.sections.iter_mut().zip(&self.pagination) {
++            let paragraphs = &mut section.paragraphs;
++            // 메모리의 위치가 파일과 다른 구역은 이미 앞에서부터 이어 매겨져 있다.
++            let keeps_source = |p: &Paragraph| p.source_line_seg_vertical_pos.is_some();
++            if result.pages.len() < 2 || paragraphs.iter().any(keeps_source) {
++                continue;
++            }
++            let found = page_starts(paragraphs, result, &self.styles);
++            for ((para, _), start) in found {
++                paragraphs[para].stored_page_starts.push(start);
++            }
++        }
++    }
++
++    /// 앞 글의 길이가 달라진 쪽 시작을 앞 글에 잇는다. 쪽을 나누기 바로 전에 부르고, 나눈 뒤에는
++    /// [`Self::settle_page_starts`] 로 견준다.
++    pub(crate) fn release_page_starts(&mut self) -> PageStartReview {
++        let mut review = PageStartReview::default();
++        for (index, section) in self.document.sections.iter_mut().enumerate() {
++            // 원본 바이트가 남아 있으면 아직 고치지 않은 구역이다.
++            let is_dirty = self.dirty_sections.get(index).copied().unwrap_or(true);
++            if !is_dirty || section.raw_stream.is_some() {
++                continue;
++            }
++            let marks = marks(&section.paragraphs, &self.styles);
++            if marks.iter().all(|mark| mark.explicit) {
++                continue;
++            }
++            let is_still = |mark: &Mark, _, end: i32| (end - mark.start.before).abs() <= STILL;
++            link(&mut section.paragraphs, &marks, &self.styles, self.dpi, is_still);
++            review.sections.push(index);
++        }
++        for &index in &review.sections {
++            self.invalidate_render_normalization_section(index);
++        }
++        review
++    }
++
++    /// 방금 나눈 쪽을 파일의 쪽 시작과 견준다. 쪽 시작을 고쳐서 쪽을 다시 나눠야 하면 true 다.
++    pub(crate) fn settle_page_starts(&mut self, state: &mut PageStartReview) -> bool {
++        state.rounds += 1;
++        if state.rounds > MAX_ROUNDS {
++            return false;
++        }
++        let mut redo = false;
++        for &section in &state.sections {
++            let Some(result) = self.pagination.get(section) else {
++                continue;
++            };
++            let paragraphs = &mut self.document.sections[section].paragraphs;
++            let marks = marks(paragraphs, &self.styles);
++            let refused = &mut state.refused;
++            let Some(keep) = review(paragraphs, &marks, result, |at| {
++                refused.insert((section, at))
++            }) else {
++                continue;
++            };
++            if link(paragraphs, &marks, &self.styles, self.dpi, |_, index, _| keep[index]) {
++                self.mark_section_dirty(section);
++                redo = true;
++            }
++        }
++        redo
++    }
++
++    /// 파일에서 온 쪽 시작을 적어 둔 구역인가.
++    pub(crate) fn has_stored_page_starts(&self, section: usize) -> bool {
++        (self.document.sections.get(section))
++            .is_some_and(|s| s.paragraphs.iter().any(|p| !p.stored_page_starts.is_empty()))
++    }
++}
++
++/// `paragraphs[para]` 에서 시작하는 쪽의 앞 글이, 파일을 열었을 때와 다른 자리에서 끝나는가.
++///
++/// 조판은 다음 문단이 새 쪽을 여는 것을 보고 "한컴에서는 이 문단까지 한 쪽에 들어갔다" 고 여겨 조금
++/// 넘치는 줄을 봐준다. 앞 글이 달라졌으면 그 근거가 없다.
++pub(crate) fn flow_before_page_moved(paragraphs: &[Paragraph], para: usize) -> bool {
++    let Some(start) = (paragraphs.get(para))
++        .and_then(|p| p.stored_page_starts.first())
++        .filter(|start| start.line == 0)
++    else {
++        return false;
++    };
++    end_before(paragraphs, (para, 0)).is_some_and(|(end, _)| (end - start.before).abs() > STILL)
++}
++
++// ───────────────────────────── 적어 두기 ─────────────────────────────
++
++/// 줄의 저장 위치가 처음으로 돌아가고 실제로도 쪽이 바뀌는 자리들.
++fn page_starts(
++    paragraphs: &[Paragraph],
++    result: &PaginationResult,
++    styles: &ResolvedStyleSet,
++) -> Vec<(Line, StoredPageStart)> {
++    let pages = Pages::new(result, paragraphs);
++    let mut found: Vec<(Line, StoredPageStart)> = Vec::new();
++    let mut last_page = pages.of((0, 0));
++    let mut columns = 1;
++    let mut previous: Option<usize> = None;
++    for (index, paragraph) in paragraphs.iter().enumerate() {
++        for control in &paragraph.controls {
++            if let Control::ColumnDef(def) = control {
++                columns = def.column_count.max(1);
++            }
++        }
++        let lines = &paragraph.line_segs;
++        if lines.is_empty() || lines.iter().any(is_synthetic) {
++            previous = previous.filter(|_| lines.is_empty());
++            continue;
++        }
++        let mut record = |line: usize, before: i32| {
++            let page = pages.of((index, line));
++            let start = StoredPageStart {
++                line: line as u32,
++                lines: lines.len() as u32,
++                top: lines[line].vertical_pos,
++                before,
++                pages: page.saturating_sub(last_page) as u16,
++                opens: pages.starts_with((index, line)),
++            };
++            last_page = page;
++            found.push(((index, line), start));
++        };
++        if let Some((end, _)) = end_before(paragraphs, (index, 0)).filter(|_| index > 0) {
++            let rewinds = previous.is_some_and(|previous| {
++                paragraph_flow_end(&paragraphs[previous])
++                    .is_some_and(|end| lines[0].vertical_pos < end)
++                    && pages.of((index, 0)) > pages.of((previous, 0))
++            });
++            if opens_page_itself(paragraph, styles) || (columns == 1 && rewinds) {
++                record(0, end);
++            }
++        }
++        for line in 1..lines.len() {
++            if columns == 1
++                && lines[line].vertical_pos < lines[line - 1].vertical_pos
++                && pages.starts_with((index, line))
++            {
++                if let Some((end, _)) = end_before(paragraphs, (index, line)) {
++                    record(line, end);
++                }
++            }
++        }
++        previous = Some(index);
++    }
++    found
++}
++
++fn is_synthetic(line: &LineSeg) -> bool {
++    line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
++}
++
++/// 쪽·단·구역 나누기가 든 문단. 앞 글이 어떻게 되든 새 자리에서 시작한다.
++fn opens_page_itself(paragraph: &Paragraph, styles: &ResolvedStyleSet) -> bool {
++    paragraph.column_type != ColumnBreakType::None
++        || (styles.para_styles)
++            .get(usize::from(paragraph.para_shape_id))
++            .is_some_and(|style| style.page_break_before)
++}
++
++/// 나눈 쪽에서 줄을 찾는다.
++struct Pages {
++    /// 문단이 처음 나오는 쪽. 숨긴 빈 문단은 바로 뒤 문단의 쪽을 쓴다.
++    first: Vec<usize>,
++    /// 쪽을 넘어 이어지는 문단의 줄: (줄, 쪽).
++    split: std::collections::HashMap<Line, usize>,
++    /// 쪽의 첫 줄. 문단이 통째로 숨었으면 그 뒤에 처음 보이는 줄이 적혀 있다.
++    tops: std::collections::HashSet<Line>,
++}
++
++impl Pages {
++    fn new(result: &PaginationResult, paragraphs: &[Paragraph]) -> Self {
++        let count = paragraphs.len();
++        let mut first = vec![usize::MAX; count];
++        let mut split = std::collections::HashMap::new();
++        let mut tops = std::collections::HashSet::new();
++        for (page, content) in result.pages.iter().enumerate() {
++            let mut is_top = true;
++            for item in content.column_contents.iter().flat_map(|c| &c.items) {
++                let (para, line) = match item {
++                    PageItem::PartialParagraph {
++                        para_index,
++                        start_line,
++                        ..
++                    } => (*para_index, *start_line),
++                    PageItem::PartialTable {
++                        para_index,
++                        is_continuation: true,
++                        ..
++                    } => (*para_index, usize::MAX),
++                    // 앞 쪽에서 이어진 문단의 표면 그 표가 놓인 줄에서 시작한 쪽이다.
++                    PageItem::Table {
++                        para_index,
++                        control_index,
++                    } if first.get(*para_index).is_some_and(|first| *first < page) => {
++                        let line = table_line(&paragraphs[*para_index], *control_index);
++                        (*para_index, line.unwrap_or(usize::MAX))
++                    }
++                    other => (other.para_index(), 0),
++                };
++                if para >= count {
++                    continue;
++                }
++                if is_top {
++                    tops.insert((para, line));
++                    is_top = false;
++                }
++                if first[para] == usize::MAX {
++                    first[para] = page;
++                }
++                if line > 0 {
++                    split.entry((para, line)).or_insert(page);
++                }
++            }
++        }
++        let mut next = result.pages.len().saturating_sub(1);
++        for (para, page) in first.iter_mut().enumerate().rev() {
++            if *page == usize::MAX {
++                *page = next;
++                if tops.contains(&(para + 1, 0)) {
++                    tops.insert((para, 0));
++                }
++            }
++            next = *page;
++        }
++        Self { first, split, tops }
++    }
++
++    fn of(&self, at: Line) -> usize {
++        (self.split.get(&at))
++            .or_else(|| self.first.get(at.0))
++            .copied()
++            .unwrap_or(0)
++    }
++
++    fn starts_with(&self, at: Line) -> bool {
++        self.tops.contains(&at)
++    }
++}
++
++// ───────────────────────────── 견주기 ─────────────────────────────
++
++/// 지금도 쓸 수 있는 쪽 시작들. 줄을 다시 짜서 줄 수가 달라진 문단의 가운데 줄은 뺀다.
++fn marks(paragraphs: &[Paragraph], styles: &ResolvedStyleSet) -> Vec<Mark> {
++    let mut marks = Vec::new();
++    for (index, paragraph) in paragraphs.iter().enumerate() {
++        for &start in &paragraph.stored_page_starts {
++            let line = start.line as usize;
++            let count = paragraph.line_segs.len();
++            if line < count && (line == 0 || count == start.lines as usize) {
++                marks.push(Mark {
++                    at: (index, line),
++                    start,
++                    explicit: line == 0 && opens_page_itself(paragraph, styles),
++                });
++            }
++        }
++    }
++    marks
++}
++
++/// 나눈 쪽을 보고, 쪽 시작마다 저장된 위치에 둘지 정한다. 지금 상태로 좋으면 None 이다.
++///
++/// `try_once` 는 그 쪽 시작을 저장된 위치에 두려는 것이 이번이 처음이면 true 다.
++fn review(
++    paragraphs: &[Paragraph],
++    marks: &[Mark],
++    result: &PaginationResult,
++    mut try_once: impl FnMut(Line) -> bool,
++) -> Option<Vec<bool>> {
++    if marks.iter().all(|mark| mark.explicit) {
++        return None;
++    }
++    let pages = Pages::new(result, paragraphs);
++    let mut keep = vec![true; marks.len()];
++    let mut needs_change = false;
++    // 바로 앞 쪽 시작이 파일처럼 쪽의 맨 위에 있는가. 그때의 (지금 위치, 저장된 위치, 쪽).
++    let mut is_level = true;
++    let mut origin = (0, 0, pages.of((0, 0)));
++    for (index, mark) in marks.iter().enumerate() {
++        let now = position(paragraphs, mark.at);
++        let page = pages.of(mark.at);
++        if mark.explicit {
++            is_level = true;
++        } else {
++            let end = end_before(paragraphs, mark.at).map_or(0, |(end, _)| end);
++            let moved = (end - origin.0) - (mark.start.before - origin.1);
++            // 앞 쪽의 글이 파일 그대로다. 그러면 이 자리에서 쪽이 바뀌어야 한다.
++            let is_unchanged = is_level && moved.abs() <= STILL;
++            let is_kept = now == mark.start.top;
++            // 앞 쪽이 넘쳐 쪽이 하나 더 생겼는데, 저장된 쪽 시작이 쪽을 또 열었다.
++            let overflows = is_kept && page - origin.2.min(page) > usize::from(mark.start.pages);
++            let is_at_top = pages.starts_with(mark.at);
++            let in_place = is_at_top || !mark.start.opens;
++            keep[index] = if is_kept {
++                is_unchanged && !overflows && in_place
++            } else {
++                // 이어 놓았는데도 쪽의 맨 위에 왔으면 그대로 둔다. 우리 계산으로 앞 쪽에 더 들어가면
++                // 한컴과 높이가 조금 다른 것이니 저장된 쪽을 따른다.
++                is_unchanged && !is_at_top && try_once(mark.at)
++            };
++            needs_change |= keep[index] != is_kept;
++            is_level = keep[index] || (is_at_top && !is_kept && mark.start.opens);
++        }
++        origin = (now, mark.start.top, page);
++    }
++    needs_change.then_some(keep)
++}
++
++// ───────────────────────────── 옮기기 ─────────────────────────────
++
++/// 쪽 시작마다, 지킬 것은 저장된 위치에 두고 나머지는 앞 글에 잇는다. 옮긴 것이 있으면 true 다.
++fn link(
++    paragraphs: &mut [Paragraph],
++    marks: &[Mark],
++    styles: &ResolvedStyleSet,
++    dpi: f64,
++    keeps: impl Fn(&Mark, usize, i32) -> bool,
++) -> bool {
++    let mut is_changed = false;
++    for (index, mark) in marks.iter().enumerate() {
++        let Some((end, previous)) = end_before(paragraphs, mark.at) else {
++            continue;
++        };
++        if mark.explicit {
++            continue;
++        }
++        let target = if keeps(mark, index, end) {
++            mark.start.top
++        } else {
++            linked(paragraphs, mark, end, previous, styles, dpi)
++        };
++        let delta = target - position(paragraphs, mark.at);
++        if delta != 0 {
++            let next = marks.get(index + 1).map(|next| next.at);
++            shift(paragraphs, mark.at, next, delta);
++            is_changed = true;
++        }
++    }
++    is_changed
++}
++
++/// 앞 글에 이어 놓을 때의 위치.
++fn linked(
++    paragraphs: &[Paragraph],
++    mark: &Mark,
++    end: i32,
++    previous: Option<usize>,
++    styles: &ResolvedStyleSet,
++    dpi: f64,
++) -> i32 {
++    let Some(previous) = previous else {
++        return end.saturating_add(mark.start.top);
++    };
++    let style = |index: usize| {
++        (styles.para_styles).get(usize::from(paragraphs[index].para_shape_id))
++    };
++    let after = style(previous).map_or(0.0, |style| style.spacing_after);
++    let before = style(mark.at.0).map_or(0.0, |style| style.spacing_before);
++    let gap = px_to_hwpunit(after + before, dpi);
++    // 쪽 맨 위에 있던 문단의 첫 줄이 위 간격보다 아래에 있었으면, 제 개체에 밀려 내려간 것이다.
++    let pushed = if mark.start.opens {
++        px_to_hwpunit(after, dpi) + mark.start.top
++    } else {
++        0
++    };
++    end.saturating_add(gap.max(pushed))
++}
++
++/// `from` 줄부터 다음 쪽 시작 앞까지의 줄을 옮긴다.
++fn shift(paragraphs: &mut [Paragraph], from: Line, until: Option<Line>, delta: i32) {
++    let (last, last_line) = until.unwrap_or((paragraphs.len(), 0));
++    for (index, paragraph) in paragraphs.iter_mut().enumerate().skip(from.0) {
++        if index > last || (index == last && last_line == 0) {
++            break;
++        }
++        let start = if index == from.0 { from.1 } else { 0 };
++        let count = paragraph.line_segs.len();
++        let end = if index == last { last_line } else { count };
++        for line in paragraph.line_segs[start.min(count)..end.min(count)].iter_mut() {
++            line.vertical_pos = line.vertical_pos.saturating_add(delta);
++        }
++        paragraph.stored_flow_shifted = true;
++    }
++}
++
++fn position(paragraphs: &[Paragraph], (para, line): Line) -> i32 {
++    paragraphs[para].line_segs[line].vertical_pos
++}
++
++/// 그 줄 바로 앞까지의 글이 끝나는 위치. 앞 문단이 따로 있으면 그 번호도 준다.
++fn end_before(paragraphs: &[Paragraph], (para, line): Line) -> Option<(i32, Option<usize>)> {
++    if line > 0 {
++        return Some((bottom(paragraphs, para, line)?, None));
++    }
++    let previous = (paragraphs[..para].iter()).rposition(|p| !p.line_segs.is_empty())?;
++    let count = paragraphs[previous].line_segs.len();
++    Some((bottom(paragraphs, previous, count)?, Some(previous)))
++}
++
++/// 문단의 앞 `count` 줄이 차지한 자리의 아래 끝. 줄보다 아래까지 내려온 자리차지 개체도 센다.
++fn bottom(paragraphs: &[Paragraph], index: usize, count: usize) -> Option<i32> {
++    let paragraph = &paragraphs[index];
++    let first = paragraph.line_segs.first()?.vertical_pos;
++    let last = paragraph.line_segs.get(count.checked_sub(1)?)?;
++    let advance = line_flow_advance_hu(last, paragraph.controls.is_empty());
++    let end = last.vertical_pos.saturating_add(advance);
++    // 쪽을 넘어 이어진 문단이면 개체는 첫 쪽에 있다.
++    if last.vertical_pos < first {
++        return Some(end);
++    }
++    let objects = || paragraph.controls.iter().filter_map(object_box);
++    // 글자처럼 놓인 표가 든 줄에 이어 놓은 개체는 그 줄 아래에 있다. 아니면 문단의 첫 줄과 나란하다.
++    let top = if objects().any(|(common, _)| common.treat_as_char) {
++        end
++    } else {
++        first
++    };
++    let mut above = None;
++    let floats = objects()
++        .filter(|(common, _)| is_para_topbottom_float(common) && common.height < 0x8000_0000)
++        .map(|(common, margins)| {
++            (common.vertical_offset as i32)
++                .saturating_add(common.height as i32)
++                .saturating_add(margins)
++        })
++        .filter(|size| {
++            // 첫 줄이 이미 개체 아래로 밀려 있으면 줄의 끝이 곧 아래 끝이다.
++            let above = *above.get_or_insert_with(|| {
++                (paragraphs[..index].iter().rev())
++                    .find_map(paragraph_flow_end)
++                    .filter(|end| *end <= first)
++                    .unwrap_or(0)
++            });
++            first - above < *size
++        });
++    Some(floats.fold(end, |end, size| end.max(top.saturating_add(size))))
++}
++
++/// 표·그림·도형의 자리와 위아래 바깥 여백의 합.
++fn object_box(control: &Control) -> Option<(&CommonObjAttr, i32)> {
++    let sum = |top: i16, bottom: i16| i32::from(top) + i32::from(bottom);
++    match control {
++        Control::Table(table) => Some((
++            &table.common,
++            sum(table.outer_margin_top, table.outer_margin_bottom),
++        )),
++        Control::Picture(picture) => {
++            let margin = &picture.common.margin;
++            Some((&picture.common, sum(margin.top, margin.bottom)))
++        }
++        Control::Shape(shape) => {
++            let margin = &shape.common().margin;
++            Some((shape.common(), sum(margin.top, margin.bottom)))
++        }
++        _ => None,
++    }
++}
 diff --git a/src/document_core/queries/cursor_nav.rs b/src/document_core/queries/cursor_nav.rs
 index 5ee1ac8e..05e9d822 100644
 --- a/src/document_core/queries/cursor_nav.rs
@@ -1241,10 +1801,23 @@ index dd1b5e0d..0505ab7a 100644
          numbering_id,
          para_shape.para_level,
 diff --git a/src/document_core/queries/rendering.rs b/src/document_core/queries/rendering.rs
-index 94c2ebe6..b0fbf0f9 100644
+index 94c2ebe6..c9633649 100644
 --- a/src/document_core/queries/rendering.rs
 +++ b/src/document_core/queries/rendering.rs
-@@ -11265,6 +11265,7 @@ mod tests {
+@@ -6004,7 +6004,12 @@ impl DocumentCore {
+             out
+         };
+         self.body_page_field_error = None;
++        // 편집으로 앞 글이 달라진 쪽 시작은 풀고, 나눈 쪽이 파일과 다시 맞는지 본다 (SsGi 패치).
++        let mut page_starts = self.release_page_starts();
+         self.paginate_viewport_pass_with_storage(&empty_breaks, None, clean_prefix, storage)?;
++        while self.settle_page_starts(&mut page_starts) {
++            self.paginate_viewport_pass_with_storage(&empty_breaks, None, clean_prefix, storage)?;
++        }
+         self.settle_body_page_fields(&empty_breaks);
+         // [#2424] full path가 최신 dirty state를 반영했으므로 deferred target을 소비한다.
+         // 이후 resumable job도 shadow result commit 성공 시 같은 수명 규칙을 적용한다.
+@@ -11265,6 +11270,7 @@ mod tests {
              paragraph_float_placements: Default::default(),
              float_pushed_line_spacings: Default::default(),
              page_band_flow_starts: Default::default(),
@@ -1252,11 +1825,276 @@ index 94c2ebe6..b0fbf0f9 100644
          };
  
          let h = compute_hwp_used_height(&cc, &paragraphs, 96.0).expect("값이 있어야 함");
+diff --git a/src/document_core/tac_host_rows.rs b/src/document_core/tac_host_rows.rs
+index 8861d943..56b70612 100644
+--- a/src/document_core/tac_host_rows.rs
++++ b/src/document_core/tac_host_rows.rs
+@@ -10,7 +10,7 @@ use crate::model::control::Control;
+ use crate::model::document::Document;
+ use crate::model::paragraph::{LineSeg, Paragraph};
+ use crate::model::shape::{TextWrap, VertRelTo};
+-use crate::renderer::composer::paragraph_flow_end;
++use crate::renderer::composer::{line_flow_advance_hu, paragraph_flow_end};
+ use crate::renderer::layout::control_line_seg_index;
+ use crate::renderer::pagination::{PageContent, PageItem};
+ use crate::renderer::px_to_hwpunit;
+@@ -79,21 +79,31 @@ impl DocumentCore {
+     }
+ 
+     /// 표 줄을 맞추며 옮긴 문단이 지금 쪽 나누기에서 한 단짜리 쪽 맨 앞에 놓였는데 저장 줄은
+-    /// 앞 쪽에 이어 있는 자리: (구역, 문단).
+-    pub(crate) fn shifted_page_starts(&self) -> Vec<(usize, usize)> {
++    /// 앞 쪽에 이어 있는 자리: (구역, 문단, 줄).
++    ///
++    /// 파일의 쪽 시작을 아는 구역이면 처음 옮긴 문단부터 뒤의 쪽을 모두 적는다. 문단 가운데에서
++    /// 시작하는 쪽도 적는다 (SsGi 패치).
++    pub(crate) fn shifted_page_starts(&self) -> Vec<(usize, usize, usize)> {
+         let mut starts = Vec::new();
+         for (section_idx, result) in self.pagination.iter().enumerate() {
+             let Some(section) = self.document.sections.get(section_idx) else {
+                 continue;
+             };
+-            for para_idx in result.pages.iter().skip(1).filter_map(page_start_paragraph) {
+-                if section
+-                    .paragraphs
+-                    .get(para_idx)
+-                    .is_some_and(|para| para.stored_flow_shifted)
+-                    && continues_previous(&section.paragraphs, para_idx).is_some()
++            let paragraphs = &section.paragraphs;
++            let first_shifted = paragraphs
++                .iter()
++                .position(|para| para.stored_flow_shifted)
++                .filter(|_| self.has_stored_page_starts(section_idx));
++            for (para_idx, line) in page_start_lines(&result.pages, paragraphs).into_iter().flatten()
++            {
++                let Some(para) = paragraphs.get(para_idx) else {
++                    continue;
++                };
++                let is_moved = first_shifted.is_some_and(|first| para_idx >= first);
++                if (is_moved || (line == 0 && para.stored_flow_shifted))
++                    && continues_line(paragraphs, para_idx, line).is_some()
+                 {
+-                    starts.push((section_idx, para_idx));
++                    starts.push((section_idx, para_idx, line));
+                 }
+             }
+         }
+@@ -104,8 +114,12 @@ impl DocumentCore {
+     /// 문단 위 간격으로 적는다. 앞 쪽에 잇는 저장 줄이 남으면 다시 열 때 저장 사다리를 따르는
+     /// 조판이 그 문단을 앞 쪽에 둔다. 편집 중인 저장 줄은 이어 둔 채라 다음 편집도 쪽을 새로
+     /// 나눈다(쪽 원점을 편집 중에 적으면 표가 더 자랄 때 그 자리가 강제 쪽 나눔으로 남는다).
+-    pub(crate) fn write_page_starts(&self, document: &mut Document, starts: &[(usize, usize)]) {
+-        for &(section_idx, para_idx) in starts {
++    pub(crate) fn write_page_starts(
++        &self,
++        document: &mut Document,
++        starts: &[(usize, usize, usize)],
++    ) {
++        for &(section_idx, para_idx, line) in starts {
+             let Some(paragraphs) = document
+                 .sections
+                 .get_mut(section_idx)
+@@ -113,9 +127,13 @@ impl DocumentCore {
+             else {
+                 continue;
+             };
+-            let Some((first, previous_end)) = continues_previous(paragraphs, para_idx) else {
++            let Some((first, previous_end)) = continues_line(paragraphs, para_idx, line) else {
+                 continue;
+             };
++            if line > 0 {
++                shift_from_line(paragraphs, para_idx, line, -first);
++                continue;
++            }
+             let spacing_before = self
+                 .styles
+                 .para_styles
+@@ -136,10 +154,10 @@ impl DocumentCore {
+             // actual single-column page. Explicit breaks and split items
+             // retain their own source frames.
+             let page = self.pagination.get(section_idx).and_then(|result| {
+-                result
+-                    .pages
++                let found = page_start_lines(&result.pages, paragraphs)
+                     .iter()
+-                    .find(|page| page_start_paragraph(page) == Some(para_idx))
++                    .position(|start| *start == Some((para_idx, 0)))?;
++                result.pages.get(found)
+             });
+             let Some([column]) = page.map(|page| page.column_contents.as_slice()) else {
+                 continue;
+@@ -382,33 +400,124 @@ fn shift_following(
+         }
+         previous_end = paragraph_flow_end(next);
+         next.stored_flow_shifted = true;
+-        for seg in &mut next.line_segs {
++        // 문단 가운데에서 새 쪽이 시작하면 그 줄부터는 저장 좌표를 그대로 둔다 (SsGi 패치).
++        let page_start =
++            (1..next.line_segs.len()).find(|&i| {
++                next.line_segs[i].vertical_pos < next.line_segs[i - 1].vertical_pos
++            });
++        let count = page_start.unwrap_or(next.line_segs.len());
++        for seg in &mut next.line_segs[..count] {
+             seg.vertical_pos = seg.vertical_pos.saturating_add(delta);
+         }
+-        shift_source_positions(next, 0, delta);
+         shifted.push(index);
++        if page_start.is_some() {
++            if let Some(positions) = next.source_line_seg_vertical_pos.as_mut() {
++                for position in positions.iter_mut().take(count) {
++                    *position = position.saturating_add(delta);
++                }
++            }
++            break;
++        }
++        shift_source_positions(next, 0, delta);
+     }
+     shifted
+ }
+ 
+-/// 한 단짜리 쪽의 첫 항목이 문단 첫 줄에서 시작하면 그 문단.
+-fn page_start_paragraph(page: &PageContent) -> Option<usize> {
++/// 한 단짜리 쪽마다 그 쪽의 첫 줄: (문단, 줄). 구역의 첫 쪽은 비워 둔다.
++fn page_start_lines(
++    pages: &[PageContent],
++    paragraphs: &[Paragraph],
++) -> Vec<Option<(usize, usize)>> {
++    let last_item = |page: &PageContent| {
++        let items = page.column_contents.iter().flat_map(|c| &c.items);
++        items.last().map(PageItem::para_index)
++    };
++    let mut previous = None;
++    pages
++        .iter()
++        .enumerate()
++        .map(|(index, page)| {
++            let start = (index > 0)
++                .then(|| page_start_line(page, previous, paragraphs))
++                .flatten();
++            previous = last_item(page);
++            start
++        })
++        .collect()
++}
++
++fn page_start_line(
++    page: &PageContent,
++    previous: Option<usize>,
++    paragraphs: &[Paragraph],
++) -> Option<(usize, usize)> {
+     let [column] = page.column_contents.as_slice() else {
+         return None;
+     };
+     match column.items.first()? {
+-        PageItem::FullParagraph { para_index } | PageItem::Table { para_index, .. } => {
+-            Some(*para_index)
++        PageItem::FullParagraph { para_index } => Some((*para_index, 0)),
++        // 앞 쪽에서 이어진 문단의 표면 그 표가 놓인 줄에서 시작한 쪽이다.
++        PageItem::Table {
++            para_index,
++            control_index,
++        } if previous == Some(*para_index) => {
++            let para = paragraphs.get(*para_index)?;
++            let line = table_line(para, *control_index)?;
++            // 글줄 뒤의 표에서 쪽이 바뀌는 문단은 적지 않는다. 다시 열 때 조판이 글줄까지 표와 같은
++            // 쪽에 놓는다.
++            (line > 0 && para.text.trim().is_empty()).then_some((*para_index, line))
+         }
++        PageItem::Table { para_index, .. } => Some((*para_index, 0)),
+         PageItem::PartialParagraph {
+             para_index,
+-            start_line: 0,
++            start_line,
+             ..
+-        } => Some(*para_index),
++        } => Some((*para_index, *start_line)),
+         _ => None,
+     }
+ }
+ 
++/// 글자처럼 놓인 표의 줄. 한 문단에 표가 여럿이면 뒤의 표는 뒷줄에 있다.
++pub(crate) fn table_line(para: &Paragraph, control_index: usize) -> Option<usize> {
++    match para.controls.get(control_index)? {
++        Control::Table(table) if table.common.treat_as_char => {
++            control_line_seg_index(para, control_index)
++        }
++        _ => None,
++    }
++}
++
++/// 그 줄의 저장 위치가 바로 앞 줄의 흐름에 이어 있으면 (그 줄의 vpos, 앞 줄의 끝).
++fn continues_line(paragraphs: &[Paragraph], para_idx: usize, line: usize) -> Option<(i32, i32)> {
++    if line == 0 {
++        return continues_previous(paragraphs, para_idx);
++    }
++    let para = paragraphs.get(para_idx)?;
++    let (previous, current) = (para.line_segs.get(line - 1)?, para.line_segs.get(line)?);
++    let end = previous
++        .vertical_pos
++        .saturating_add(line_flow_advance_hu(previous, para.controls.is_empty()));
++    (current.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
++        && current.vertical_pos > previous.vertical_pos)
++        .then_some((current.vertical_pos, end))
++}
++
++/// 문단 가운데의 `line` 줄부터 같은 저장 흐름의 줄을 모두 `delta` 만큼 옮긴다.
++fn shift_from_line(paragraphs: &mut [Paragraph], para_idx: usize, line: usize, delta: i32) {
++    let para = &mut paragraphs[para_idx];
++    let old_end = paragraph_flow_end(para);
++    let mut previous = None;
++    for seg in &mut para.line_segs[line..] {
++        if previous.is_some_and(|previous| seg.vertical_pos < previous) {
++            return;
++        }
++        previous = Some(seg.vertical_pos);
++        seg.vertical_pos = seg.vertical_pos.saturating_add(delta);
++    }
++    shift_source_positions(para, line, delta);
++    shift_following(paragraphs, para_idx + 1, old_end, delta);
++}
++
+ /// 저장 줄이 앞 문단 흐름에 이어 있으면 (첫 줄 vpos, 앞 문단 끝).
+ fn continues_previous(paragraphs: &[Paragraph], para_idx: usize) -> Option<(i32, i32)> {
+     let first = paragraphs.get(para_idx)?.line_segs.first()?;
 diff --git a/src/model/paragraph.rs b/src/model/paragraph.rs
-index 1bbf0393..3330fd4b 100644
+index 1bbf0393..8510b8e7 100644
 --- a/src/model/paragraph.rs
 +++ b/src/model/paragraph.rs
-@@ -2693,6 +2693,12 @@ impl Paragraph {
+@@ -33,6 +33,22 @@ pub struct CellGrid {
+     pub cell: i32,
+ }
+ 
++/// 파일에 저장된 쪽 시작 하나 (SsGi 패치). 단위는 모두 HWPUNIT 이다.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct StoredPageStart {
++    /// 쪽의 첫 줄이 된 이 문단의 줄과, 그때 이 문단의 줄 수.
++    pub line: u32,
++    pub lines: u32,
++    /// 그 줄의 저장된 세로 위치.
++    pub top: i32,
++    /// 바로 앞 글이 끝난 저장 위치.
++    pub before: i32,
++    /// 바로 앞의 쪽 시작에서 몇 쪽 뒤였는가.
++    pub pages: u16,
++    /// 쪽의 맨 위에 있었다. 아니면 쪽을 넘어온 표의 바로 아래다.
++    pub opens: bool,
++}
++
+ /// 문단 (HWPTAG_PARA_HEADER + 하위 레코드)
+ #[derive(Debug, Default, Clone, serde::Serialize)]
+ pub struct Paragraph {
+@@ -224,6 +240,10 @@ pub struct Paragraph {
+     /// 맨 앞이면 저장 사본에만 쪽 원점 vpos를 적는다. 직렬화하지 않는다.
+     #[serde(skip_serializing)]
+     pub stored_flow_shifted: bool,
++    /// 파일을 열었을 때 이 문단에서 시작한 쪽들 (SsGi 패치). 편집한 뒤의 쪽 나눔이 여기에 견준다
++    /// (`document_core::page_flow`). 적어 둔 값은 바꾸지 않으며 직렬화하지 않는다.
++    #[serde(skip)]
++    pub stored_page_starts: Vec<StoredPageStart>,
+     /// 이 세션의 편집이 다시 지은 셀 글줄. 파일에서 읽은 줄은 한/글이 쪽 경계에서 나눈
+     /// 행의 저장 프레임일 수 있지만, 편집이 지은 줄은 그런 프레임이 아니다. 직렬화하지 않는다.
+     #[serde(skip_serializing)]
+@@ -2693,6 +2713,12 @@ impl Paragraph {
                                  && fr.start_char_idx >= split_pos
                                  && !empty_blocks.contains(&ci)
                          })
@@ -1269,6 +2107,14 @@ index 1bbf0393..3330fd4b 100644
                      // 다른 문단에서 끝나는 블록 책갈피의 시작은 놓인 글자 자리를 따라간다.
                      || (self.spanning_field_id(ci).is_some()
                          && !self.field_ranges.iter().any(|fr| fr.control_idx == ci)
+@@ -3096,6 +3122,7 @@ impl Paragraph {
+             layout_rebased_body_axis: false,
+             // 갈라진 문단은 앞 문단의 새 저장 줄에 이어 계산된다.
+             stored_flow_shifted: false,
++            stored_page_starts: Vec::new(),
+             cell_lines_edited: false,
+             created_table_cell: self.created_table_cell,
+             layout_cell_grid: None,
 diff --git a/src/model/style.rs b/src/model/style.rs
 index b71bb7bc..17e2307c 100644
 --- a/src/model/style.rs
@@ -2090,10 +2936,10 @@ index 971e716b..4850de9b 100644
                      break 'paragraphs;
 diff --git a/src/native_host/core_command.rs b/src/native_host/core_command.rs
 new file mode 100644
-index 00000000..b944da2d
+index 00000000..0492075f
 --- /dev/null
 +++ b/src/native_host/core_command.rs
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,526 @@
 +//! 네이티브 호스트의 문서 코어 명령.
 +//!
 +//! 찾아 바꾸기처럼 문서 코어에 이미 있는 편집 기능을 네이티브 편집기의
@@ -2116,6 +2962,7 @@ index 00000000..b944da2d
 +};
 +use super::list_command::NativeListAction;
 +use super::slots;
++use super::style_command::{style_list, NativeStyleAction};
 +use super::table_command::{
 +    batched, cell_texts, table_geometry, table_info, NativeCellBlock, NativeTableAction,
 +};
@@ -2148,6 +2995,12 @@ index 00000000..b944da2d
 +    /// 표 만들기·편집. 커서가 든 표에서 `block` 셀들에, 없으면 커서가 든 셀에 실행한다.
 +    Table {
 +        action: NativeTableAction,
++        #[serde(default)]
++        block: Option<NativeCellBlock>,
++    },
++    /// 스타일 붙이기·만들기·고치기·지우기 ([`super::style_command`]).
++    Style {
++        action: NativeStyleAction,
 +        #[serde(default)]
 +        block: Option<NativeCellBlock>,
 +    },
@@ -2240,6 +3093,8 @@ index 00000000..b944da2d
 +        position: NativeTextPosition,
 +        page: u32,
 +    },
++    /// 스타일 목록: 이름, 모양, 쓰는 문단 수.
++    Styles {},
 +    /// 셀 블록의 글 (줄마다 셀 배열, 병합 셀이 덮은 자리는 null).
 +    CellTexts {
 +        position: NativeTextPosition,
@@ -2261,6 +3116,9 @@ index 00000000..b944da2d
 +            }
 +            NativeCoreCommand::List { action, block } => {
 +                self.apply_list_action(expected_revision, action, block)
++            }
++            NativeCoreCommand::Style { action, block } => {
++                self.apply_style_action(expected_revision, action, block)
 +            }
 +            NativeCoreCommand::ApplyCharFormat { props, block } => {
 +                let props = props_object(props)?;
@@ -2490,6 +3348,7 @@ index 00000000..b944da2d
 +            case_sensitive,
 +        } => return search_all(core, text, *case_sensitive),
 +        NativeCoreQuery::ControlSummary {} => return Ok(control_summary(core)),
++        NativeCoreQuery::Styles {} => return Ok(style_list(core)),
 +        NativeCoreQuery::PageInfo { page } => core.get_page_info_native(*page)?,
 +        NativeCoreQuery::TableInfo { position } => return table_info(core, position),
 +        NativeCoreQuery::TableGeometry { position, page } => {
@@ -2608,7 +3467,7 @@ index 00000000..b944da2d
 +    Ok(Value::Array(matches))
 +}
 diff --git a/src/native_host/editor.rs b/src/native_host/editor.rs
-index 47bf95ec..a68b1b9b 100644
+index 47bf95ec..8094fecc 100644
 --- a/src/native_host/editor.rs
 +++ b/src/native_host/editor.rs
 @@ -1,9 +1,9 @@
@@ -2670,7 +3529,16 @@ index 47bf95ec..a68b1b9b 100644
  }
  
  impl NativeEditor {
-@@ -154,6 +164,7 @@ impl NativeEditor {
+@@ -144,6 +154,8 @@ impl NativeEditor {
+                 )),
+             )));
+         }
++        let mut session = session;
++        session.core.remember_page_starts();
+         Ok(Self {
+             has_external_snapshots: session.core.snapshot_count() != 0,
+             history_byte_budget: DEFAULT_HISTORY_BYTES,
+@@ -154,6 +166,7 @@ impl NativeEditor {
              history_capacity,
              composition: None,
              next_composition_id: 1,
@@ -2678,7 +3546,7 @@ index 47bf95ec..a68b1b9b 100644
          })
      }
  
-@@ -269,12 +280,13 @@ impl NativeEditor {
+@@ -269,12 +282,13 @@ impl NativeEditor {
          self.require_no_composition()?;
          Self::validate_selection(&self.session.core, &selection)?;
          self.selection = selection;
@@ -2694,7 +3562,7 @@ index 47bf95ec..a68b1b9b 100644
      pub fn replace_selection(
          &mut self,
          expected_revision: u64,
-@@ -296,28 +308,25 @@ impl NativeEditor {
+@@ -296,28 +310,25 @@ impl NativeEditor {
          Self::validate_text(text)?;
          Self::validate_selection(&self.session.core, selection)?;
          let selection_after = Self::replacement_end(selection, text)?;
@@ -2736,7 +3604,7 @@ index 47bf95ec..a68b1b9b 100644
          if let Some(index) = cached {
              self.session.refresh_search_paragraph(index, start);
          }
-@@ -414,22 +423,15 @@ impl NativeEditor {
+@@ -414,22 +425,15 @@ impl NativeEditor {
          self.session.check_revision(expected_revision)?;
          self.require_no_composition()?;
          Self::validate_selection(&self.session.core, &self.selection)?;
@@ -2762,7 +3630,7 @@ index 47bf95ec..a68b1b9b 100644
          self.composition = Some(Composition {
              id: self.next_composition_id,
              before,
-@@ -438,6 +440,7 @@ impl NativeEditor {
+@@ -438,6 +442,7 @@ impl NativeEditor {
              original_text,
              preview_text: None,
              changed: false,
@@ -2770,7 +3638,7 @@ index 47bf95ec..a68b1b9b 100644
          });
          self.next_composition_id = next_id;
          Ok(self.outcome(false, false))
-@@ -526,6 +529,7 @@ impl NativeEditor {
+@@ -526,6 +531,7 @@ impl NativeEditor {
          }
          let composition = self.composition.take().expect("validated composition");
          self.selection = composition.selection_before;
@@ -2778,7 +3646,7 @@ index 47bf95ec..a68b1b9b 100644
          self.release_checkpoint(&before);
          Ok(self.outcome(changed, false))
      }
-@@ -640,9 +644,12 @@ impl NativeEditor {
+@@ -640,9 +646,12 @@ impl NativeEditor {
      }
  
      pub(super) fn validate_text(text: &str) -> Result<(), NativeHostError> {
@@ -2793,7 +3661,7 @@ index 47bf95ec..a68b1b9b 100644
              ));
          }
          Ok(())
-@@ -751,6 +758,7 @@ impl NativeEditor {
+@@ -751,6 +760,7 @@ impl NativeEditor {
          })
      }
  
@@ -2801,7 +3669,7 @@ index 47bf95ec..a68b1b9b 100644
      pub(super) fn selected_text(&self, selection: &NativeTextSelection) -> String {
          let (start, end) = selection.ordered();
          let paragraphs = self
-@@ -775,8 +783,7 @@ impl NativeEditor {
+@@ -775,8 +785,7 @@ impl NativeEditor {
                  } else {
                      usize::MAX
                  };
@@ -2811,7 +3679,7 @@ index 47bf95ec..a68b1b9b 100644
                      .chars()
                      .skip(from)
                      .take(count)
-@@ -791,166 +798,7 @@ impl NativeEditor {
+@@ -791,166 +800,7 @@ impl NativeEditor {
          selection: &NativeTextSelection,
          text: &str,
      ) -> Result<Option<u32>, NativeHostError> {
@@ -2979,7 +3847,7 @@ index 47bf95ec..a68b1b9b 100644
      }
  
      fn record(&mut self, entry: HistoryEntry) {
-@@ -1018,6 +866,7 @@ impl NativeEditor {
+@@ -1018,6 +868,7 @@ impl NativeEditor {
              document_changed,
              history_changed,
              composition_id: self.composition_id(),
@@ -3021,10 +3889,10 @@ index 11dece93..16896246 100644
                  .undo
 diff --git a/src/native_host/format_command.rs b/src/native_host/format_command.rs
 new file mode 100644
-index 00000000..c061d82c
+index 00000000..0e840db8
 --- /dev/null
 +++ b/src/native_host/format_command.rs
-@@ -0,0 +1,822 @@
+@@ -0,0 +1,870 @@
 +//! 글자·문단 모양 바꾸기와 읽기 (SsGi 패치).
 +//!
 +//! 문서 코어의 서식 함수는 문단 하나마다 문서의 모든 모양을 다시 해석해서, 셀이 수백 개인 표에는
@@ -3059,6 +3927,7 @@ index 00000000..c061d82c
 +
 +use super::slot_edit::{at_leaf, container_paragraphs_mut};
 +use super::slots;
++use super::style_command::typed_style;
 +use super::table_command::{batched, block_cells, NativeCellBlock};
 +use super::NativeHostError;
 +
@@ -3072,8 +3941,8 @@ index 00000000..c061d82c
 +pub(super) struct Span {
 +    /// 문단의 자리 (칸은 0).
 +    pub at: NativeTextPosition,
-+    start: usize,
-+    end: usize,
++    pub start: usize,
++    pub end: usize,
 +}
 +
 +impl Span {
@@ -3179,7 +4048,7 @@ index 00000000..c061d82c
 +// ───────────────────────────── 글자 모양 ─────────────────────────────
 +
 +/// 글자 모양 하나에 할 일. 고른 글자들의 모양이 서로 달라도 나머지 속성은 저마다 남는다.
-+struct CharChange {
++pub(super) struct CharChange {
 +    mods: CharShapeMods,
 +    clears_shade: bool,
 +    fonts: Option<[u16; LANGUAGES]>,
@@ -3190,7 +4059,7 @@ index 00000000..c061d82c
 +}
 +
 +impl CharChange {
-+    fn new(
++    pub(super) fn new(
 +        core: &mut DocumentCore,
 +        mut props: Map<String, Value>,
 +    ) -> Result<Self, NativeHostError> {
@@ -3240,7 +4109,7 @@ index 00000000..c061d82c
 +        })
 +    }
 +
-+    fn apply(&self, base: &CharShape) -> CharShape {
++    pub(super) fn apply(&self, base: &CharShape) -> CharShape {
 +        let mut shape = self.mods.apply_to(base);
 +        if self.clears_shade {
 +            shape.shade_color = color::NONE;
@@ -3366,14 +4235,8 @@ index 00000000..c061d82c
 +            if ids.contains_key(&id) {
 +                continue;
 +            }
-+            let shapes = &mut core.document.doc_info.char_shapes;
-+            let shape = change.apply(shapes.get(id as usize).unwrap_or(&CharShape::default()));
-+            let new = shapes.iter().position(|other| *other == shape);
-+            let new = new.unwrap_or_else(|| {
-+                shapes.push(shape);
-+                shapes.len() - 1
-+            });
-+            ids.insert(id, new as u32);
++            let shape = change.apply(&char_shape(core, id));
++            ids.insert(id, add_char_shape(core, shape));
 +        }
 +    }
 +    core.document.doc_info.raw_stream_dirty = true;
@@ -3388,35 +4251,62 @@ index 00000000..c061d82c
 +    lay_out(core, spans, changes_lines, changes_lines)
 +}
 +
++pub(super) fn char_shape(core: &DocumentCore, id: u32) -> CharShape {
++    let shapes = &core.document().doc_info.char_shapes;
++    shapes.get(id as usize).cloned().unwrap_or_default()
++}
++
++/// 문서에 있는 같은 모양의 번호. 없으면 넣는다.
++pub(super) fn add_char_shape(core: &mut DocumentCore, shape: CharShape) -> u32 {
++    let shapes = &mut core.document.doc_info.char_shapes;
++    let index = match shapes.iter().position(|other| *other == shape) {
++        Some(index) => index,
++        None => {
++            shapes.push(shape);
++            shapes.len() - 1
++        }
++    };
++    index as u32
++}
++
 +// ───────────────────────────── 문단 모양 ─────────────────────────────
 +
-+pub(super) fn format_paragraphs(
-+    core: &mut DocumentCore,
-+    spans: &[Span],
-+    mut props: Map<String, Value>,
-+) -> Result<(), NativeHostError> {
-+    let spacing_delta = props
-+        .remove("lineSpacingDelta")
-+        .and_then(|value| value.as_i64())
-+        .map_or(0, |value| value.clamp(-500, 500) as i32);
-+    let mut mods = parse_para_shape_mods(&Value::Object(props).to_string());
-+    let info = &core.document().doc_info;
-+    let definitions = match mods.head_type {
-+        Some(HeadType::Number) => info.numberings.len(),
-+        Some(HeadType::Bullet) => info.bullets.len(),
-+        _ => usize::from(u16::MAX),
-+    };
-+    if usize::from(mods.numbering_id.unwrap_or(0)) > definitions {
-+        // 모양을 복사한 뒤 되돌려서 그 번호 정의가 사라졌다.
-+        (mods.head_type, mods.numbering_id, mods.para_level) = (None, None, None);
++/// 문단 모양 하나에 할 일.
++pub(super) struct ParaChange {
++    mods: ParaShapeMods,
++    spacing_delta: i32,
++}
++
++impl ParaChange {
++    pub(super) fn new(core: &DocumentCore, mut props: Map<String, Value>) -> Self {
++        let spacing_delta = props
++            .remove("lineSpacingDelta")
++            .and_then(|value| value.as_i64())
++            .map_or(0, |value| value.clamp(-500, 500) as i32);
++        let mut mods = parse_para_shape_mods(&Value::Object(props).to_string());
++        let info = &core.document().doc_info;
++        let definitions = match mods.head_type {
++            Some(HeadType::Number) => info.numberings.len(),
++            Some(HeadType::Bullet) => info.bullets.len(),
++            _ => usize::from(u16::MAX),
++        };
++        if usize::from(mods.numbering_id.unwrap_or(0)) > definitions {
++            // 모양을 복사한 뒤 되돌려서 그 번호 정의가 사라졌다.
++            (mods.head_type, mods.numbering_id, mods.para_level) = (None, None, None);
++        }
++        Self {
++            mods,
++            spacing_delta,
++        }
 +    }
-+    let change = |base: &ParaShape| {
-+        let mut shape = mods.apply_to(base);
-+        if spacing_delta != 0 && shape.line_spacing_type == LineSpacingType::Percent {
-+            shape.line_spacing = (shape.line_spacing + spacing_delta).clamp(10, 500);
++
++    pub(super) fn apply(&self, base: &ParaShape) -> ParaShape {
++        let mut shape = self.mods.apply_to(base);
++        if self.spacing_delta != 0 && shape.line_spacing_type == LineSpacingType::Percent {
++            shape.line_spacing = (shape.line_spacing + self.spacing_delta).clamp(10, 500);
 +        }
 +        // HWPX 에서 읽은 문서는 이 값을 글자 그대로 따로 들고 있다가 저장할 때 그것을 쓴다.
-+        if let (Some(unit), Some(_)) = (mods.english_break_unit, &shape.break_latin_word) {
++        if let (Some(unit), Some(_)) = (self.mods.english_break_unit, &shape.break_latin_word) {
 +            let word = match unit {
 +                1 => "HYPHENATION",
 +                2 => "BREAK_WORD",
@@ -3425,14 +4315,22 @@ index 00000000..c061d82c
 +            shape.break_latin_word = Some(word.into());
 +        }
 +        shape
-+    };
++    }
++}
++
++pub(super) fn format_paragraphs(
++    core: &mut DocumentCore,
++    spans: &[Span],
++    props: Map<String, Value>,
++) -> Result<(), NativeHostError> {
++    let change = ParaChange::new(core, props);
 +    let mut ids: HashMap<u16, u16> = HashMap::new();
 +    for span in spans {
 +        let base = paragraph(core, span)?.para_shape_id;
 +        let new = match ids.get(&base) {
 +            Some(&new) => new,
 +            None => {
-+                let new = add_para_shape(core, change(&para_shape(core, base)))?;
++                let new = add_para_shape(core, change.apply(&para_shape(core, base)))?;
 +                ids.insert(base, new);
 +                new
 +            }
@@ -3440,7 +4338,8 @@ index 00000000..c061d82c
 +        set_para_shape(core, span, new)?;
 +    }
 +    core.document.doc_info.raw_stream_dirty = true;
-+    let changes_lines = spacing_delta != 0
++    let mods = &change.mods;
++    let changes_lines = change.spacing_delta != 0
 +        || ParaShapeMods {
 +            alignment: None,
 +            spacing_before: None,
@@ -3627,8 +4526,12 @@ index 00000000..c061d82c
 +            .filter_map(|&id| info.char_shapes.get(id as usize))
 +            .map(|shape| char_values(core, shape)),
 +    );
-+    if let Some(typing) = typing.filter(|_| is_caret) {
-+        char.extend(typing.clone());
++    if let (Some(typing), Some(span)) = (typing.filter(|_| is_caret), spans.first()) {
++        let mut typing = typing.clone();
++        if let Some(shape) = typed_style(core, &span.at, &mut typing) {
++            char = char_values(core, &shape);
++        }
++        char.extend(typing);
 +    }
 +    let para = common(
 +        paras
@@ -3713,7 +4616,7 @@ index 00000000..c061d82c
 +}
 +
 +/// `applyParaFormat` 이 받는 이름과 단위로 적은 문단 모양.
-+fn para_values(shape: &ParaShape) -> Map<String, Value> {
++pub(super) fn para_values(shape: &ParaShape) -> Map<String, Value> {
 +    let alignment = match shape.alignment {
 +        Alignment::Justify => "justify",
 +        Alignment::Left => "left",
@@ -3813,7 +4716,20 @@ index 00000000..c061d82c
 +    };
 +    span.start = slots::text_point(paragraph(core, &span)?, at.scalar_offset as usize).index;
 +    span.end = span.start + length;
-+    format_characters(core, &[span], props.clone())
++    let mut props = props.clone();
++    if let Some(shape) = typed_style(core, at, &mut props) {
++        let id = add_char_shape(core, shape);
++        core.document.doc_info.raw_stream_dirty = true;
++        let paragraph = paragraph_mut(core, &span)?;
++        let result = paragraph.try_map_char_shape_range(span.start, span.end, |_| {
++            Ok::<_, std::convert::Infallible>(id)
++        });
++        result.unwrap_or_else(|never| match never {});
++        if props.is_empty() {
++            return lay_out(core, &[span], true, true);
++        }
++    }
++    format_characters(core, &[span], props)
 +}
 +
 +pub(super) fn formatted(
@@ -3901,10 +4817,10 @@ index 9ce20a14..07592da8 100644
              Ok::<_, NativeHostError>((
 diff --git a/src/native_host/key_command.rs b/src/native_host/key_command.rs
 new file mode 100644
-index 00000000..3e28838f
+index 00000000..d04dcee1
 --- /dev/null
 +++ b/src/native_host/key_command.rs
-@@ -0,0 +1,874 @@
+@@ -0,0 +1,888 @@
 +//! 키보드로 움직이고 지우고 나누는 명령 (SsGi 패치).
 +//!
 +//! Commands work inside the container of the focus: the body paragraphs of one
@@ -3932,6 +4848,7 @@ index 00000000..3e28838f
 +use super::list_command::{is_empty_item, item_level, uncheck_new_item, NativeListAction};
 +use super::slot_edit::{at_leaf, edit_paragraph, join_into_previous, split_at_caret};
 +use super::slots::{self, Line, OBJECT};
++use super::style_command::begin_next_style;
 +use super::NativeHostError;
 +
 +#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -4690,8 +5607,12 @@ index 00000000..3e28838f
 +            if start != end {
 +                NativeEditor::apply_replacement(core, &selection, "")?;
 +            }
++            let ends_here = is_paragraph_end(core, start)?;
 +            split_at_caret(core, start)?;
 +            uncheck_new_item(core, &after)?;
++            if ends_here {
++                begin_next_style(core, &after)?;
++            }
 +            Ok(NativeTextSelection {
 +                anchor: after.clone(),
 +                focus: after,
@@ -4779,12 +5700,21 @@ index 00000000..3e28838f
 +    }
 +    (start, start)
 +}
++
++fn is_paragraph_end(core: &DocumentCore, at: &NativeTextPosition) -> Result<bool, NativeHostError> {
++    let paragraphs = core.native_text_container(at)?;
++    let paragraph = paragraphs.get(at.leaf_paragraph() as usize);
++    Ok(
++        paragraph
++            .is_some_and(|paragraph| slots::slot_count(paragraph) == at.scalar_offset as usize),
++    )
++}
 diff --git a/src/native_host/list_command.rs b/src/native_host/list_command.rs
 new file mode 100644
-index 00000000..b11be636
+index 00000000..fad6dbf5
 --- /dev/null
 +++ b/src/native_host/list_command.rs
-@@ -0,0 +1,1544 @@
+@@ -0,0 +1,1587 @@
 +//! 글머리표와 문단 번호 (SsGi 패치).
 +//!
 +//! 목록은 따로 저장되지 않는다. 문단 모양이 글머리표나 번호 정의를 가리키고, 같은 번호 정의를 가리키는
@@ -4912,7 +5842,7 @@ index 00000000..b11be636
 +
 +/// 문단이 목록에서 차지하는 자리.
 +#[derive(Clone, Copy, PartialEq)]
-+struct Place {
++pub(super) struct Place {
 +    head: HeadType,
 +    id: u16,
 +    level: u8,
@@ -4924,7 +5854,7 @@ index 00000000..b11be636
 +    level: 0,
 +};
 +
-+fn place_of(core: &DocumentCore, paragraph: &Paragraph) -> Place {
++pub(super) fn place_of(core: &DocumentCore, paragraph: &Paragraph) -> Place {
 +    let shapes = &core.document().doc_info.para_shapes;
 +    shapes
 +        .get(usize::from(paragraph.para_shape_id))
@@ -4937,7 +5867,7 @@ index 00000000..b11be636
 +}
 +
 +/// 본문과 표의 셀 문단을 번호를 세는 순서로 본다.
-+fn walk<'a>(
++pub(super) fn walk<'a>(
 +    core: &'a DocumentCore,
 +    visit: &mut dyn FnMut(&'a Paragraph, &dyn Fn() -> NativeTextPosition),
 +) {
@@ -5274,8 +6204,18 @@ index 00000000..b11be636
 +/// 번호를 다시 매기고, 바꾼 문단과 번호의 길이가 달라진 문단을 다시 짠다.
 +fn settle(
 +    core: &mut DocumentCore,
-+    mut changed: Vec<NativeTextPosition>,
++    changed: Vec<NativeTextPosition>,
 +    before: &[usize],
++) -> Result<(), NativeHostError> {
++    settle_as(core, changed, before, (true, true))
++}
++
++/// [`settle`] 과 같다. 바꾼 문단의 줄이 달라지는지, 세로로 밀리는지를 `reach` 로 정한다.
++pub(super) fn settle_as(
++    core: &mut DocumentCore,
++    changed: Vec<NativeTextPosition>,
++    before: &[usize],
++    (changes_lines, moves): (bool, bool),
 +) -> Result<(), NativeHostError> {
 +    core.document.doc_info.raw_stream_dirty = true;
 +    core.rebuild_resolved_styles();
@@ -5288,9 +6228,16 @@ index 00000000..b11be636
 +        }
 +        index += 1;
 +    });
++    if moved.is_empty() || !(changes_lines && moves) {
++        let spans: Vec<_> = changed.into_iter().map(Span::paragraph).collect();
++        reflow(core, &spans, changes_lines, moves)?;
++        let spans: Vec<_> = moved.into_iter().map(Span::paragraph).collect();
++        return reflow(core, &spans, true, true);
++    }
 +    moved.retain(|at| !changed.contains(at));
-+    changed.append(&mut moved);
-+    let spans: Vec<_> = changed.into_iter().map(Span::paragraph).collect();
++    let spans: Vec<_> = (changed.into_iter().chain(moved))
++        .map(Span::paragraph)
++        .collect();
 +    reflow(core, &spans, true, true)
 +}
 +
@@ -5324,7 +6271,8 @@ index 00000000..b11be636
 +    )
 +}
 +
-+fn placed(base: &ParaShape, place: Place) -> ParaShape {
++/// 모양 `base` 의 문단을 목록의 그 자리에 놓은 모양.
++pub(super) fn placed(base: &ParaShape, place: Place) -> ParaShape {
 +    let mut shape = base.clone();
 +    shape.raw_data = None;
 +    let old = if base.head_type == HeadType::None {
@@ -6315,6 +7263,31 @@ index 00000000..b11be636
 +    }
 +}
 +
++/// 이 모양의 문단에 처음 붙을 번호나 글머리표.
++pub(super) fn sample_marker(core: &DocumentCore, shape: &ParaShape) -> Option<String> {
++    match shape.head_type {
++        HeadType::None => None,
++        HeadType::Bullet => {
++            bullet(core, shape.numbering_id).map(|bullet| shown_bullet(bullet).to_string())
++        }
++        head => {
++            let outline = (core.document().sections.first())
++                .map_or(0, |section| section.section_def.outline_numbering_id);
++            let id = resolve_numbering_id(head, shape.numbering_id, outline);
++            let numbering = numbering(core, id)?;
++            let counters = NumberingState::default().advance(id, shape.para_level, None);
++            let level = usize::from(shape.para_level).min(NUMBERING_LEVELS - 1);
++            let (starts, format) = (
++                &numbering.level_start_numbers,
++                &numbering.level_formats[level],
++            );
++            Some(expand_numbering_format(
++                format, &counters, numbering, starts, level,
++            ))
++        }
++    }
++}
++
 +/// 내용 없이 번호나 글머리표만 있는 문단인가.
 +pub(super) fn is_empty_item(core: &DocumentCore, at: &NativeTextPosition) -> bool {
 +    paragraph_at(core, at).is_ok_and(|paragraph| {
@@ -6330,7 +7303,7 @@ index 00000000..b11be636
 +    (place.head != HeadType::None).then_some(place.level)
 +}
 diff --git a/src/native_host/mod.rs b/src/native_host/mod.rs
-index 1e4c54be..5b09cf72 100644
+index 1e4c54be..4248137a 100644
 --- a/src/native_host/mod.rs
 +++ b/src/native_host/mod.rs
 @@ -6,9 +6,11 @@
@@ -6354,18 +7327,19 @@ index 1e4c54be..5b09cf72 100644
  #[cfg(feature = "native-skia")]
  mod live_pdf;
  mod object_deletion;
-@@ -46,7 +50,10 @@ pub mod render_snapshot;
+@@ -46,7 +50,11 @@ pub mod render_snapshot;
  pub mod runtime;
  pub mod save;
  pub mod search;
 +mod slot_edit;
 +mod slots;
++mod style_command;
  pub mod table_cell_selection;
 +pub mod table_command;
  pub mod table_object;
  pub mod view;
  mod viewport;
-@@ -174,6 +181,18 @@ pub struct NativeFrame {
+@@ -174,6 +182,18 @@ pub struct NativeFrame {
      pub origin_y: i32,
  }
  
@@ -6384,7 +7358,7 @@ index 1e4c54be..5b09cf72 100644
  pub struct NativeDocumentSession {
      pub(super) core: DocumentCore,
      revision: u64,
-@@ -276,6 +295,16 @@ impl NativeDocumentSession {
+@@ -276,6 +296,16 @@ impl NativeDocumentSession {
          self.font_generation
      }
  
@@ -7352,6 +8326,1432 @@ index 00000000..c575ae31
 +pub(super) fn remove_field(paragraph: &mut Paragraph, field: usize) -> Result<(), NativeHostError> {
 +    remove_field_control_in_para(paragraph, field)?;
 +    Ok(())
++}
+diff --git a/src/native_host/style_command.rs b/src/native_host/style_command.rs
+new file mode 100644
+index 00000000..b85acb21
+--- /dev/null
++++ b/src/native_host/style_command.rs
+@@ -0,0 +1,1420 @@
++//! 스타일: 이름 붙인 글자·문단 모양을 문단에 붙이고, 만들고, 고치고, 지운다 (SsGi 패치).
++//!
++//! HWP 의 문단은 스타일 번호와 제 모양을 따로 갖는다. 그래서 "직접 바꾼 것"은 속성마다 견줘서 안다.
++//! 값이 스타일과 같으면 스타일에서 온 것이고, 다르면 직접 바꾼 것이다 ([`follow_char`], [`follow_para`]).
++//!
++//! 스타일을 붙이면 문단이 그 모양이 된다. 문단의 글자 대부분이 가진 모양을 그 문단의 바탕으로 보고,
++//! 바탕과 다른 글자(굵게 한 낱말 등)는 다른 만큼만 남긴다. 직접 붙인 글머리표와 번호도 남는다.
++//! 한컴처럼 문단의 직접 바꾼 모양을 모두 남기면, 직접 꾸민 문서에서는 스타일을 붙여도 아무것도 안 바뀐다.
++//!
++//! 글자 스타일은 파일에 적히지 않는다. 글자의 모양이 글자 스타일의 모양과 같으면 그 스타일로 본다.
++
++use std::collections::hash_map::DefaultHasher;
++use std::collections::{HashMap, HashSet};
++use std::hash::{Hash, Hasher};
++
++use serde::Deserialize;
++use serde_json::{json, Map, Value};
++
++use crate::document_core::native_interaction::{NativeTextPosition, NativeTextSelection};
++use crate::model::control::Control;
++use crate::model::document::RawRecord;
++use crate::model::identity::walk::{walk as walk_all, walk_ref, Node, RefNode};
++use crate::model::paragraph::Paragraph;
++use crate::model::style::{CharShape, HeadType, ParaShape, Style};
++use crate::DocumentCore;
++
++use super::editor::{NativeEditOutcome, NativeEditor};
++use super::format_command::{
++    add_char_shape, add_para_shape, char_shape, char_values, para_shape, para_values, paragraph_at,
++    set_para_shape, target_spans, CharChange, ParaChange, Span,
++};
++use super::key_command::{selection_unit, NativeSelectionUnit};
++use super::list_command::{marker_lengths, place_of, placed, sample_marker, settle_as, walk};
++use super::slot_edit::{at_leaf, container_paragraphs_mut};
++use super::slots;
++use super::table_command::{batched, NativeCellBlock};
++use super::NativeHostError;
++
++/// 문단은 스타일 번호를 한 바이트로 적는다.
++const MAX_STYLES: usize = 255;
++/// 상태를 볼 문단의 수. 문서 전체를 골라도 빨리 답한다.
++const MAX_INSPECTED: usize = 400;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum NativeStyleKind {
++    Para,
++    Char,
++}
++
++/// 스타일 명령. 번호는 스타일 목록의 차례다.
++#[derive(Clone, Debug, PartialEq, Deserialize)]
++#[serde(
++    tag = "type",
++    rename_all = "camelCase",
++    rename_all_fields = "camelCase",
++    deny_unknown_fields
++)]
++pub enum NativeStyleAction {
++    /// 고른 문단들을 그 스타일로 바꾼다. 글자 스타일이면 고른 글자들을, 고르지 않았으면 커서가 닿은 낱말을 바꾼다.
++    /// `overwrite` 면 따로 꾸민 글자도 스타일대로 바꾼다.
++    Apply {
++        id: u8,
++        #[serde(default)]
++        overwrite: bool,
++    },
++    /// 고른 글자에서 글자 스타일을 벗긴다.
++    ClearChar {},
++    /// 새 스타일을 목록 끝에 만들고 고른 곳에 붙인다. 모양은 첫 문단(글자)에서 따오고, `char` 나 `para` 를 주면
++    /// 바탕글에 그것을 더한 모양이다. `next` 가 없으면 Return 뒤에도 같은 스타일이다.
++    Add(NativeNewStyle),
++    /// 스타일을 고른 첫 문단(글자)의 모양으로 바꾼다.
++    Redefine {
++        id: u8,
++    },
++    /// 스타일의 모양을 바꾼다. 속성의 이름과 단위는 글자·문단 모양 명령과 같다.
++    Modify {
++        id: u8,
++        #[serde(default)]
++        char: Map<String, Value>,
++        #[serde(default)]
++        para: Map<String, Value>,
++    },
++    Rename {
++        id: u8,
++        name: String,
++    },
++    /// 이 스타일의 문단 끝에서 Return 을 누르면 이어질 스타일.
++    SetNext {
++        id: u8,
++        next: u8,
++    },
++    /// 지운다. 이 스타일을 쓰던 문단은 `replacement` 로 바꾸고, 없으면 모양은 그대로 둔 채 바탕글이 된다.
++    Delete {
++        id: u8,
++        #[serde(default)]
++        replacement: Option<u8>,
++    },
++    /// 목록에서 `to` 번째로 옮긴다. 바탕글은 늘 맨 앞이다.
++    Move {
++        id: u8,
++        to: u8,
++    },
++}
++
++/// 새 스타일의 이름과 성질.
++#[derive(Clone, Debug, PartialEq, Deserialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++pub struct NativeNewStyle {
++    pub name: String,
++    #[serde(default)]
++    pub english_name: String,
++    pub kind: NativeStyleKind,
++    #[serde(default)]
++    pub next: Option<u8>,
++    #[serde(default)]
++    pub char: Option<Map<String, Value>>,
++    #[serde(default)]
++    pub para: Option<Map<String, Value>>,
++}
++
++// ───────────────────────────── 모양 견주기 ─────────────────────────────
++
++/// `own` 의 값이 `from` 과 같으면 `to` 의 값이 된다. 다르면 직접 바꾼 것이라 그대로 둔다.
++macro_rules! follow {
++    ($result:ident, $own:ident, $from:ident; $($field:ident),+ $(,)?) => {
++        $(if $own.$field != $from.$field { $result.$field = $own.$field.clone(); })+
++    };
++}
++
++macro_rules! follow_each {
++    ($result:ident, $own:ident, $from:ident; $($field:ident),+ $(,)?) => {
++        $(for index in 0..$own.$field.len() {
++            if $own.$field[index] != $from.$field[index] {
++                $result.$field[index] = $own.$field[index];
++            }
++        })+
++    };
++}
++
++/// 여러 비트로 된 값은 한 덩어리로 견준다.
++fn follow_bits(own: u32, from: u32, to: u32, groups: &[u32]) -> u32 {
++    let single = !groups.iter().fold(0, |bits, group| bits | group);
++    let mut changed = (own ^ from) & single;
++    for group in groups {
++        if (own ^ from) & group != 0 {
++            changed |= group;
++        }
++    }
++    (to & !changed) | (own & changed)
++}
++
++/// 밑줄 종류, 밑줄 모양, 외곽선, 그림자, 취소선, 강조점, 취소선 모양.
++const CHAR_BITS: [u32; 7] = [
++    0b11 << 2,
++    0xF << 4,
++    0b111 << 8,
++    0b11 << 11,
++    0b111 << 18,
++    0xF << 21,
++    0xF << 26,
++];
++/// 문단 머리의 종류와 수준.
++const HEAD_BITS: u32 = 0b11111 << 23;
++/// 줄 간격 종류, 정렬, 영문 줄 나눔, 빈칸 너비, 세로 정렬, 문단 머리.
++const PARA_BITS: [u32; 6] = [
++    0b11,
++    0b111 << 2,
++    0b11 << 5,
++    0x7F << 9,
++    0b11 << 20,
++    HEAD_BITS,
++];
++
++/// 모양을 `from` 에서 `to` 로 옮긴다. `from` 과 다르던 속성은 남는다.
++fn follow_char(own: &CharShape, from: &CharShape, to: &CharShape) -> CharShape {
++    let mut result = to.clone();
++    result.raw_data = None;
++    result.attr = follow_bits(own.attr, from.attr, to.attr, &CHAR_BITS);
++    follow_each!(result, own, from; font_ids, ratios, spacings, relative_sizes, char_offsets);
++    follow!(result, own, from;
++        text_paint, base_size, italic, bold, underline_type, underline_shape, underline_color,
++        outline_type, shadow_type, shadow_offset_x, shadow_offset_y, shadow_color, text_color,
++        shade_color, border_fill_id, strike_color, strikethrough, strike_shape, subscript,
++        superscript, emboss, engrave, emphasis_dot, kerning, use_font_space);
++    // 함께 쓸 수 없는 것들은 직접 바꾼 쪽을 남긴다.
++    if result.subscript && result.superscript {
++        (result.subscript, result.superscript) = (own.subscript, own.superscript);
++    }
++    if result.emboss && result.engrave {
++        (result.emboss, result.engrave) = (own.emboss, own.engrave);
++    }
++    result
++}
++
++/// 바탕과 다르게 꾸민 글자를 새 바탕에 얹는다. 크기는 바탕과의 비율을 지킨다.
++fn emphasized(own: &CharShape, base: &CharShape, to: &CharShape) -> CharShape {
++    let mut result = follow_char(own, base, to);
++    if own.base_size != base.base_size && base.base_size > 0 {
++        let size = i64::from(to.base_size) * i64::from(own.base_size);
++        // 반 포인트 단위로 맞춘다.
++        let half = (size as f64 / f64::from(base.base_size) / 50.0).round() as i32 * 50;
++        result.base_size = half.clamp(100, 409_600);
++    }
++    result
++}
++
++/// 모양이 바뀌면 줄이 달라지는지, 그리고 문단이 세로로 밀리는지. 색만 바뀐 문단은 줄을 다시 짜지 않는다.
++#[derive(Clone, Copy, Default)]
++struct Reach {
++    lines: bool,
++    moves: bool,
++}
++
++impl Reach {
++    fn of_char(old: &CharShape, new: &CharShape) -> Self {
++        let widths = |shape: &CharShape| {
++            (
++                (shape.font_ids, shape.ratios, shape.spacings),
++                (shape.relative_sizes, shape.char_offsets, shape.base_size),
++                (shape.bold, shape.italic, shape.subscript, shape.superscript),
++                (shape.kerning, shape.use_font_space, shape.border_fill_id),
++            )
++        };
++        let lines = widths(old) != widths(new);
++        Self {
++            lines,
++            moves: lines,
++        }
++    }
++
++    fn of_para(old: &ParaShape, new: &ParaShape) -> Self {
++        // 정렬, 쪽 나누기 보호, 문단 사이 간격만 다르면 줄은 그대로다.
++        const PAINT: u32 = 0b111 << 2 | 0b1111 << 16;
++        let inside = |shape: &ParaShape| {
++            (
++                (shape.margin_left, shape.margin_right, shape.indent),
++                (shape.line_spacing, shape.line_spacing_v2),
++                (shape.tab_def_id, shape.border_fill_id, shape.border_spacing),
++                (shape.attr1 & !PAINT, shape.attr2, shape.attr3),
++                head(shape),
++            )
++        };
++        let gaps = |shape: &ParaShape| (shape.spacing_before, shape.spacing_after);
++        let lines = inside(old) != inside(new)
++            || old.line_spacing_type != new.line_spacing_type
++            || old.break_latin_word != new.break_latin_word;
++        Self {
++            lines,
++            moves: lines || gaps(old) != gaps(new),
++        }
++    }
++
++    fn or(self, other: Self) -> Self {
++        Self {
++            lines: self.lines || other.lines,
++            moves: self.moves || other.moves,
++        }
++    }
++}
++
++type Head = (HeadType, u16, u8, bool);
++
++fn head(shape: &ParaShape) -> Head {
++    (
++        shape.head_type,
++        shape.numbering_id,
++        shape.para_level,
++        shape.checked,
++    )
++}
++
++fn follow_para(own: &ParaShape, from: &ParaShape, to: &ParaShape) -> ParaShape {
++    let mut result = to.clone();
++    (result.raw_data, result.hwpx_default_horizontal_margins) = (None, None);
++    result.attr1 = follow_bits(own.attr1, from.attr1, to.attr1, &PARA_BITS);
++    result.attr2 = follow_bits(own.attr2, from.attr2, to.attr2, &[0b11]);
++    follow!(result, own, from;
++        margin_left, margin_right, indent, spacing_before, spacing_after, alignment, tab_def_id,
++        border_fill_id, border_spacing, break_latin_word);
++    let spacing = |shape: &ParaShape| (shape.line_spacing_type, shape.line_spacing);
++    if spacing(own) != spacing(from) {
++        result.line_spacing_type = own.line_spacing_type;
++        result.line_spacing = own.line_spacing;
++        (result.line_spacing_v2, result.attr3) = (own.line_spacing_v2, own.attr3);
++    }
++    if head(own) != head(from) {
++        (
++            result.head_type,
++            result.numbering_id,
++            result.para_level,
++            result.checked,
++        ) = head(own);
++    }
++    result
++}
++
++// ───────────────────────────── 스타일 목록 ─────────────────────────────
++
++/// 모양까지 찾아 둔 스타일 목록.
++struct Sheet(Vec<Entry>);
++
++#[derive(Clone)]
++struct Entry {
++    kind: NativeStyleKind,
++    para: ParaShape,
++    char: CharShape,
++}
++
++impl Sheet {
++    fn new(core: &DocumentCore) -> Self {
++        let styles = core.document().doc_info.styles.iter();
++        Self(styles.map(|style| entry(core, style)).collect())
++    }
++
++    fn get(&self, id: u8) -> Result<&Entry, NativeHostError> {
++        self.0.get(usize::from(id)).ok_or_else(no_style)
++    }
++
++    /// 문단이 쓰는 문단 스타일.
++    fn of(&self, paragraph: &Paragraph) -> Option<&Entry> {
++        let entry = self.0.get(usize::from(paragraph.style_id));
++        entry.filter(|entry| entry.kind == NativeStyleKind::Para)
++    }
++
++    /// 이 모양의 글자가 쓰는 글자 스타일. 문단 스타일의 글자 모양은 글자 스타일로 보지 않는다.
++    fn char_style(&self, shape: &CharShape, base: Option<&Entry>) -> Option<u8> {
++        if base.is_some_and(|base| base.char == *shape) {
++            return None;
++        }
++        let is_style = |entry: &Entry| entry.kind == NativeStyleKind::Char && entry.char == *shape;
++        self.0.iter().position(is_style).map(|index| index as u8)
++    }
++}
++
++fn entry(core: &DocumentCore, style: &Style) -> Entry {
++    let mut para = para_shape(core, style.para_shape_id);
++    if let (HeadType::None, Some(level)) = (para.head_type, outline_level(style)) {
++        // 이름만 개요인 스타일도 개요 번호를 단다 (문서 코어와 같다).
++        (para.head_type, para.numbering_id, para.para_level) = (HeadType::Outline, 0, level);
++        let bits = (HeadType::Outline as u32) << 23 | u32::from(level.min(6)) << 25;
++        para.attr1 = (para.attr1 & !HEAD_BITS) | bits;
++    }
++    Entry {
++        kind: match style.style_type {
++            1 => NativeStyleKind::Char,
++            _ => NativeStyleKind::Para,
++        },
++        para,
++        char: char_shape(core, u32::from(style.char_shape_id)),
++    }
++}
++
++fn outline_level(style: &Style) -> Option<u8> {
++    let number = style.local_name.trim().strip_prefix("개요")?.trim();
++    let number = number.parse::<u8>().ok()?;
++    (1..=10).contains(&number).then(|| number - 1)
++}
++
++fn no_style() -> NativeHostError {
++    invalid("unknown style")
++}
++
++fn invalid(message: &str) -> NativeHostError {
++    NativeHostError::InvalidArgument(message.into())
++}
++
++/// 스타일 목록이 달라졌는지 알아볼 값.
++fn fingerprint(core: &DocumentCore) -> u32 {
++    let mut hasher = DefaultHasher::new();
++    for style in &core.document().doc_info.styles {
++        (&style.local_name, style.style_type, style.next_style_id).hash(&mut hasher);
++        (style.para_shape_id, style.char_shape_id).hash(&mut hasher);
++    }
++    hasher.finish() as u32
++}
++
++// ───────────────────────────── 문단의 모양 ─────────────────────────────
++
++/// 문단에 입힐 모양. 글자는 구간의 지금 모양마다 새 모양을 적고, 그대로 둘 것은 뺀다.
++struct Look {
++    para: ParaShape,
++    chars: Vec<(u32, CharShape)>,
++}
++
++/// 구간의 글자 모양들과, 그 모양인 글자 수. 빈칸은 세지 않는다.
++fn shape_counts(paragraph: &Paragraph, start: usize, end: usize) -> Vec<(u32, usize)> {
++    let mut counts: Vec<(u32, usize)> = Vec::new();
++    let mut add = |id: u32, count: usize| match counts.iter_mut().find(|(other, _)| *other == id) {
++        Some((_, total)) => *total += count,
++        None => counts.push((id, count)),
++    };
++    for (index, char) in paragraph.text.chars().enumerate().take(end).skip(start) {
++        if let Some(id) = paragraph.char_shape_id_at(index) {
++            add(id, usize::from(!char.is_whitespace()));
++        }
++    }
++    if start == end {
++        // 커서는 앞 글자의 모양을 잇는다.
++        if let Some(id) = paragraph.char_shape_id_at(start.saturating_sub(1)) {
++            add(id, 0);
++        }
++    }
++    counts
++}
++
++/// 구간의 글자 대부분이 가진 모양. 글자 스타일을 붙인 글자는 그것뿐일 때만 센다.
++fn main_shape(
++    core: &DocumentCore,
++    sheet: &Sheet,
++    paragraph: &Paragraph,
++    (start, end): (usize, usize),
++) -> CharShape {
++    let base = sheet.of(paragraph);
++    let counts = shape_counts(paragraph, start, end);
++    let most = |is_counted: &dyn Fn(&CharShape) -> bool| {
++        let mut best: Option<(CharShape, usize)> = None;
++        for &(id, count) in &counts {
++            let shape = char_shape(core, id);
++            if is_counted(&shape) && best.as_ref().is_none_or(|(_, most)| count > *most) {
++                best = Some((shape, count));
++            }
++        }
++        best.map(|(shape, _)| shape)
++    };
++    most(&|shape| sheet.char_style(shape, base).is_none())
++        .or_else(|| base.map(|base| base.char.clone()))
++        .or_else(|| most(&|_| true))
++        .unwrap_or_default()
++}
++
++fn whole(paragraph: &Paragraph) -> (usize, usize) {
++    (0, paragraph.text.chars().count())
++}
++
++/// 직접 붙인 글머리표나 번호인가. 스타일에서 온 것은 스타일과 함께 바뀐다.
++fn has_own_list(own: &ParaShape, style: Option<&Entry>) -> bool {
++    own.head_type != HeadType::None && style.is_none_or(|style| head(&style.para) != head(own))
++}
++
++/// 문단이 스타일 `to` 를 입은 모양. `overwrite` 면 따로 꾸민 글자도 스타일대로 한다.
++fn dressed(
++    core: &DocumentCore,
++    sheet: &Sheet,
++    paragraph: &Paragraph,
++    to: &Entry,
++    overwrite: bool,
++) -> Look {
++    let style = sheet.of(paragraph);
++    let own = para_shape(core, paragraph.para_shape_id);
++    let keeps_list = to.para.head_type == HeadType::None && has_own_list(&own, style);
++    let para = if keeps_list {
++        let mut shape = placed(&to.para, place_of(core, paragraph));
++        shape.checked = own.checked;
++        shape
++    } else {
++        to.para.clone()
++    };
++    let main = main_shape(core, sheet, paragraph, whole(paragraph));
++    let chars = runs(paragraph, |id| {
++        let own = char_shape(core, id);
++        if sheet.char_style(&own, style).is_some() {
++            return None;
++        }
++        Some(if overwrite {
++            to.char.clone()
++        } else {
++            emphasized(&own, &main, &to.char)
++        })
++    });
++    Look { para, chars }
++}
++
++/// 구간의 모양마다 한 번씩 물어서 새 모양을 모은다.
++fn runs(
++    paragraph: &Paragraph,
++    mut look: impl FnMut(u32) -> Option<CharShape>,
++) -> Vec<(u32, CharShape)> {
++    let mut seen = Vec::new();
++    let mut result = Vec::new();
++    for run in &paragraph.char_shapes {
++        if !seen.contains(&run.char_shape_id) {
++            seen.push(run.char_shape_id);
++            result.extend(look(run.char_shape_id).map(|shape| (run.char_shape_id, shape)));
++        }
++    }
++    result
++}
++
++/// 문단에 모양을 입힌다. 이미 그 모양이면 None. 줄은 부르는 쪽이 다시 짠다.
++fn wear(
++    core: &mut DocumentCore,
++    at: &NativeTextPosition,
++    look: Look,
++) -> Result<Option<Reach>, NativeHostError> {
++    let old = para_shape(core, paragraph_at(core, at)?.para_shape_id);
++    let mut reach = None;
++    if old != look.para {
++        reach = Some(Reach::of_para(&old, &look.para));
++        let new = add_para_shape(core, look.para)?;
++        set_para_shape(core, &Span::paragraph(at.clone()), new)?;
++    }
++    let ids = swapped_ids(core, look.chars);
++    if !ids.is_empty() {
++        reach = Some(reach.unwrap_or_default().or(reach_of_swaps(core, &ids)));
++        swap_runs(paragraph_mut(core, at)?, &ids);
++    }
++    Ok(reach)
++}
++
++fn reach_of_swaps(core: &DocumentCore, ids: &[(u32, u32)]) -> Reach {
++    ids.iter().fold(Reach::default(), |reach, (old, new)| {
++        reach.or(Reach::of_char(&char_shape(core, *old), &char_shape(core, *new)))
++    })
++}
++
++/// 모양이 정말 달라지는 것들의 옛 번호와 새 번호.
++fn swapped_ids(core: &mut DocumentCore, chars: Vec<(u32, CharShape)>) -> Vec<(u32, u32)> {
++    let mut ids = Vec::new();
++    for (old, shape) in chars {
++        if char_shape(core, old) != shape {
++            ids.push((old, add_char_shape(core, shape)));
++        }
++    }
++    ids
++}
++
++fn swap_runs(paragraph: &mut Paragraph, ids: &[(u32, u32)]) -> bool {
++    let mut is_changed = false;
++    for run in &mut paragraph.char_shapes {
++        if let Some((_, new)) = ids.iter().find(|(old, _)| *old == run.char_shape_id) {
++            run.char_shape_id = *new;
++            is_changed = true;
++        }
++    }
++    let runs = &mut paragraph.char_shapes;
++    runs.dedup_by(|next, run| next.char_shape_id == run.char_shape_id);
++    is_changed
++}
++
++fn paragraph_mut<'a>(
++    core: &'a mut DocumentCore,
++    at: &NativeTextPosition,
++) -> Result<&'a mut Paragraph, NativeHostError> {
++    container_paragraphs_mut(core, at)?
++        .get_mut(at.leaf_paragraph() as usize)
++        .ok_or_else(|| invalid("paragraph is outside the document"))
++}
++
++// ───────────────────────────── 붙이기 ─────────────────────────────
++
++/// 문단들에 문단 스타일을 붙인다.
++fn dress(
++    core: &mut DocumentCore,
++    spans: &[Span],
++    id: u8,
++    overwrite: bool,
++) -> Result<Touched, NativeHostError> {
++    let sheet = Sheet::new(core);
++    let to = sheet.get(id)?;
++    let mut touched = Touched::default();
++    for Span { at, .. } in spans {
++        let paragraph = paragraph_at(core, at)?;
++        let is_same = paragraph.style_id == id;
++        let look = dressed(core, &sheet, paragraph, to, overwrite);
++        let reach = wear(core, at, look)?;
++        paragraph_mut(core, at)?.style_id = id;
++        if reach.is_some() || !is_same {
++            touched.at.push(at.clone());
++            touched.reach = touched.reach.or(reach.unwrap_or_default());
++        }
++    }
++    Ok(touched)
++}
++
++/// Return 으로 만든 새 문단을 앞 스타일이 정해 둔 다음 스타일로 시작한다.
++pub(super) fn begin_next_style(
++    core: &mut DocumentCore,
++    at: &NativeTextPosition,
++) -> Result<(), NativeHostError> {
++    let style = paragraph_at(core, at)?.style_id;
++    let styles = &core.document().doc_info.styles;
++    let Some(next) = styles
++        .get(usize::from(style))
++        .map(|style| style.next_style_id)
++    else {
++        return Ok(());
++    };
++    let is_paragraph_style = |id: u8| {
++        let style = styles.get(usize::from(id));
++        style.is_some_and(|style| style.style_type == 0)
++    };
++    if next == style || !is_paragraph_style(next) {
++        return Ok(());
++    }
++    let span = Span::paragraph(at.clone());
++    batched(core, |core| {
++        let before = marker_lengths(core);
++        let touched = dress(core, std::slice::from_ref(&span), next, true)?;
++        settle_touched(core, touched, &before)
++    })
++}
++
++/// 글자들의 모양을 바꾼다. `look` 은 구간의 지금 모양을 받는다.
++fn paint(
++    core: &mut DocumentCore,
++    spans: &[Span],
++    look: impl Fn(&DocumentCore, &Sheet, &Paragraph, CharShape) -> Option<CharShape>,
++) -> Result<Touched, NativeHostError> {
++    let sheet = Sheet::new(core);
++    let mut touched = Touched::default();
++    for span in spans {
++        let paragraph = paragraph_at(core, &span.at)?;
++        let mut chars: Vec<(u32, CharShape)> = Vec::new();
++        for id in paragraph.char_shape_ids_in_range(span.start, span.end) {
++            if chars.iter().all(|(known, _)| *known != id) {
++                let new = look(core, &sheet, paragraph, char_shape(core, id));
++                chars.extend(new.map(|shape| (id, shape)));
++            }
++        }
++        let ids = swapped_ids(core, chars);
++        if ids.is_empty() {
++            continue;
++        }
++        let new = |id: u32| {
++            let found = ids.iter().find(|(old, _)| *old == id);
++            Ok::<_, std::convert::Infallible>(found.map_or(id, |(_, new)| *new))
++        };
++        let result =
++            paragraph_mut(core, &span.at)?.try_map_char_shape_range(span.start, span.end, new);
++        result.unwrap_or_else(|never| match never {});
++        touched.at.push(span.at.clone());
++        touched.reach = touched.reach.or(reach_of_swaps(core, &ids));
++    }
++    Ok(touched)
++}
++
++// ───────────────────────────── 만들기·고치기 ─────────────────────────────
++
++/// 첫 문단(글자)의 모양.
++fn look_at(
++    core: &DocumentCore,
++    sheet: &Sheet,
++    span: &Span,
++    kind: NativeStyleKind,
++) -> Result<Entry, NativeHostError> {
++    let paragraph = paragraph_at(core, &span.at)?;
++    let char = match kind {
++        NativeStyleKind::Para => main_shape(core, sheet, paragraph, whole(paragraph)),
++        NativeStyleKind::Char => {
++            let counts = shape_counts(paragraph, span.start, span.end);
++            let most = counts.iter().rev().max_by_key(|(_, count)| *count);
++            most.map_or_else(CharShape::default, |(id, _)| char_shape(core, *id))
++        }
++    };
++    Ok(Entry {
++        kind,
++        para: para_shape(core, paragraph.para_shape_id),
++        char,
++    })
++}
++
++fn checked_name(
++    core: &DocumentCore,
++    name: &str,
++    kind: NativeStyleKind,
++    own: Option<u8>,
++) -> Result<String, NativeHostError> {
++    let name = name.trim();
++    if name.is_empty() || name.chars().count() > 100 {
++        return Err(invalid("style name must have 1 to 100 letters"));
++    }
++    let styles = core.document().doc_info.styles.iter().enumerate();
++    let mut others = styles.filter(|(index, style)| {
++        Some(*index) != own.map(usize::from)
++            && (style.style_type == 1) == (kind == NativeStyleKind::Char)
++    });
++    if others.any(|(_, style)| style.local_name.trim().to_lowercase() == name.to_lowercase()) {
++        return Err(invalid("style name is taken"));
++    }
++    Ok(name.to_owned())
++}
++
++fn add(
++    core: &mut DocumentCore,
++    spans: &[Span],
++    new: NativeNewStyle,
++) -> Result<u8, NativeHostError> {
++    let name = checked_name(core, &new.name, new.kind, None)?;
++    let sheet = Sheet::new(core);
++    let count = sheet.0.len();
++    if count >= MAX_STYLES {
++        return Err(NativeHostError::LimitExceeded("too many styles".into()));
++    }
++    let first = spans.first().ok_or_else(no_style)?;
++    let mut look = if new.char.is_some() || new.para.is_some() {
++        sheet.get(0)?.clone()
++    } else {
++        look_at(core, &sheet, first, new.kind)?
++    };
++    if let Some(char) = new.char {
++        look.char = CharChange::new(core, char)?.apply(&look.char);
++    }
++    if let Some(para) = new.para {
++        look.para = ParaChange::new(core, para).apply(&look.para);
++    }
++    look.para.checked = false;
++    if new.kind == NativeStyleKind::Char {
++        // 글자 스타일은 모양으로 알아보므로 둘레의 글이나 다른 글자 스타일과 달라야 한다.
++        let base = sheet.of(paragraph_at(core, &first.at)?);
++        if base.is_some_and(|base| base.char == look.char) {
++            return Err(invalid(
++                "a character style must look different from the text",
++            ));
++        }
++        if sheet.char_style(&look.char, base).is_some() {
++            return Err(invalid("another character style looks the same"));
++        }
++    }
++    let id = count as u8;
++    let is_para = new.kind == NativeStyleKind::Para;
++    let next = new.next.filter(|next| sheet.get(*next).is_ok());
++    let style = Style {
++        raw_data: None,
++        local_name: name,
++        english_name: new.english_name.trim().to_owned(),
++        style_type: u8::from(!is_para),
++        next_style_id: if is_para { next.unwrap_or(id) } else { 0 },
++        lang_id: 1042,
++        para_shape_id: if is_para {
++            add_para_shape(core, look.para)?
++        } else {
++            0
++        },
++        char_shape_id: short(add_char_shape(core, look.char))?,
++        lock_form: false,
++    };
++    core.document.doc_info.styles.push(style);
++    Ok(id)
++}
++
++fn short(id: u32) -> Result<u16, NativeHostError> {
++    u16::try_from(id).map_err(|_| {
++        NativeHostError::LimitExceeded("the document has too many character shapes".into())
++    })
++}
++
++/// 스타일의 모양을 바꾸고 쓰는 곳들도 따라 바꾼다. 이미 그 모양이면 None.
++fn restyle(
++    core: &mut DocumentCore,
++    id: u8,
++    to: &Entry,
++) -> Result<Option<Touched>, NativeHostError> {
++    let from = Sheet::new(core).get(id)?.clone();
++    let is_para = from.kind == NativeStyleKind::Para;
++    if from.char == to.char && (!is_para || from.para == to.para) {
++        return Ok(None);
++    }
++    // 쓰는 곳을 먼저 바꾼다. 글자 스타일은 모양으로 알아본다.
++    let touched = follow_everywhere(core, id, &from, to, None)?;
++    let char_shape_id = short(add_char_shape(core, to.char.clone()))?;
++    let para_shape_id = add_para_shape(core, to.para.clone())?;
++    let style = &mut core.document.doc_info.styles[usize::from(id)];
++    style.char_shape_id = char_shape_id;
++    if is_para {
++        style.para_shape_id = para_shape_id;
++    }
++    style.raw_data = None;
++    Ok(Some(touched))
++}
++
++/// 스타일 `id` 를 쓰는 곳마다, 스타일의 모양 `from` 에서 온 속성을 `to` 의 값으로 바꾼다.
++/// 직접 바꾼 속성은 남는다. `style` 을 주면 문단의 스타일도 그것으로 바꾼다.
++fn follow_everywhere(
++    core: &mut DocumentCore,
++    id: u8,
++    from: &Entry,
++    to: &Entry,
++    style: Option<u8>,
++) -> Result<Touched, NativeHostError> {
++    let sheet = Sheet::new(core);
++    let is_para = from.kind == NativeStyleKind::Para;
++    let is_user = |paragraph: &Paragraph| !is_para || paragraph.style_id == id;
++    let follows = |core: &DocumentCore, paragraph: &Paragraph, own: u32| {
++        let found = sheet.char_style(&char_shape(core, own), sheet.of(paragraph));
++        found == (!is_para).then_some(id)
++    };
++    // 모양 번호마다 새 번호. 같은 모양은 어디서나 같은 모양이 된다.
++    let (mut paras, mut chars) = (HashMap::new(), HashMap::new());
++    for_each_paragraph(core, &mut |paragraph| {
++        if is_user(paragraph) {
++            if is_para {
++                paras.insert(paragraph.para_shape_id, None);
++            }
++            for run in &paragraph.char_shapes {
++                let own = run.char_shape_id;
++                if !chars.contains_key(&own) && follows(core, paragraph, own) {
++                    chars.insert(own, None);
++                }
++            }
++        }
++    });
++    for (own, new) in &mut paras {
++        let old = para_shape(core, *own);
++        let shape = follow_para(&old, &from.para, &to.para);
++        if shape != old {
++            *new = Some(add_para_shape(core, shape)?);
++        }
++    }
++    for (own, new) in &mut chars {
++        let old = char_shape(core, *own);
++        let shape = follow_char(&old, &from.char, &to.char);
++        if shape != old {
++            *new = Some(add_char_shape(core, shape));
++        }
++    }
++    let chars: Vec<(u32, u32)> = (chars.into_iter())
++        .filter_map(|(own, new)| Some((own, new?)))
++        .collect();
++    change_everywhere(core, &|core, paragraph| {
++        if !is_user(paragraph) {
++            return None;
++        }
++        let ids = paragraph.char_shapes.iter().map(|run| run.char_shape_id);
++        let mut swaps: Vec<(u32, u32)> = Vec::new();
++        for own in ids {
++            if swaps.iter().any(|(known, _)| *known == own) {
++                continue;
++            }
++            let found = chars.iter().find(|(old, _)| *old == own);
++            swaps.extend(found.filter(|_| follows(core, paragraph, own)));
++        }
++        let para = paras.get(&paragraph.para_shape_id).copied().flatten();
++        let change = Change {
++            style,
++            para,
++            chars: swaps,
++        };
++        (style.is_some() || para.is_some() || !change.chars.is_empty()).then_some(change)
++    })
++}
++
++fn delete(
++    core: &mut DocumentCore,
++    id: u8,
++    replacement: Option<u8>,
++) -> Result<Touched, NativeHostError> {
++    let sheet = Sheet::new(core);
++    let from = sheet.get(id)?;
++    if id == 0 {
++        return Err(invalid("the base style cannot be deleted"));
++    }
++    let touched = match (replacement, from.kind) {
++        // 모양은 그대로 두고 스타일과의 연결만 끊는다. 번호를 옮길 때 바탕글이 된다.
++        (None, _) => Touched::default(),
++        (Some(new), NativeStyleKind::Para) => {
++            let to = sheet.get(new)?;
++            if new == id || to.kind != NativeStyleKind::Para {
++                return Err(invalid("the replacement must be another paragraph style"));
++            }
++            follow_everywhere(core, id, from, to, Some(new))?
++        }
++        (Some(_), NativeStyleKind::Char) => {
++            let mut spans = Vec::new();
++            walk(core, &mut |paragraph, position| {
++                let (start, end) = whole(paragraph);
++                let at = position();
++                spans.push(Span { at, start, end });
++            });
++            paint(core, &spans, |core, sheet, paragraph, own| {
++                let style = sheet.char_style(&own, sheet.of(paragraph));
++                (style == Some(id)).then(|| main_shape(core, sheet, paragraph, whole(paragraph)))
++            })?
++        }
++    };
++    renumber_styles(core, &|old| match old {
++        old if old == id => 0,
++        old if old > id => old - 1,
++        old => old,
++    })?;
++    core.document.doc_info.styles.remove(usize::from(id));
++    Ok(touched)
++}
++
++/// 목록에서 자리를 옮긴다. 옮길 수 없거나 제자리면 false.
++fn move_style(core: &mut DocumentCore, id: u8, to: u8) -> Result<bool, NativeHostError> {
++    let count = core.document().doc_info.styles.len();
++    if id == to || id == 0 || to == 0 || usize::from(id.max(to)) >= count {
++        return Ok(false);
++    }
++    renumber_styles(core, &|old| match old {
++        old if old == id => to,
++        old if id < old && old <= to => old - 1,
++        old if to <= old && old < id => old + 1,
++        old => old,
++    })?;
++    let styles = &mut core.document.doc_info.styles;
++    let style = styles.remove(usize::from(id));
++    styles.insert(usize::from(to), style);
++    Ok(true)
++}
++
++// ───────────────────────────── 문서 전체 ─────────────────────────────
++
++/// 모양이 바뀐 곳.
++#[derive(Default)]
++struct Touched {
++    /// 본문과 표의 문단.
++    at: Vec<NativeTextPosition>,
++    /// 머리말·각주·글상자의 글이 바뀐 구역.
++    sections: Vec<usize>,
++    reach: Reach,
++}
++
++/// 모양이 바뀐 곳의 줄과 번호를 다시 짠다. 쪽 나누기는 부르는 쪽이 `batched` 로 묶어 한 번만 한다.
++fn settle_touched(
++    core: &mut DocumentCore,
++    touched: Touched,
++    before: &[usize],
++) -> Result<(), NativeHostError> {
++    let Reach { lines, moves } = touched.reach;
++    settle_as(core, touched.at, before, (lines, moves))?;
++    for section in touched.sections {
++        core.document.sections[section].raw_stream = None;
++        core.mark_section_dirty(section);
++        core.recompose_section(section);
++        // 모두 다시 재되, 그사이 높이가 달라진 표의 줄도 맞추게 한다 (`sync_tac_host_rows`).
++        let count = core.document.sections[section].paragraphs.len();
++        if let Some(dirty) = core.dirty_paragraphs.get_mut(section) {
++            *dirty = Some(vec![true; count]);
++        }
++    }
++    Ok(())
++}
++
++/// 문단 하나에서 바꿀 번호들.
++struct Change {
++    style: Option<u8>,
++    para: Option<u16>,
++    chars: Vec<(u32, u32)>,
++}
++
++/// 머리말·각주·글상자까지 모든 문단을 본다. 바탕쪽은 뺀다. HWP 는 바탕쪽을 원본 기록 그대로 다시 쓰므로,
++/// 세거나 고치면 저장한 것과 달라진다.
++fn for_each_paragraph(core: &DocumentCore, visit: &mut dyn FnMut(&Paragraph)) {
++    fn each(paragraphs: &[Paragraph], visit: &mut dyn FnMut(RefNode<'_>)) {
++        let result = walk_ref(paragraphs, &crate::storage::Unbounded, |node| {
++            visit(node);
++            Ok::<_, std::convert::Infallible>(())
++        });
++        result.unwrap_or_else(|never| match never {});
++    }
++    for section in &core.document().sections {
++        let mut in_master = HashSet::new();
++        // 컨트롤은 그 안의 문단보다 먼저 온다.
++        each(&section.paragraphs, &mut |node| match node {
++            RefNode::Control(Control::SectionDef(section)) => {
++                for master in &section.master_pages {
++                    each(&master.paragraphs, &mut |node| {
++                        if let RefNode::Paragraph(paragraph) = node {
++                            in_master.insert(std::ptr::from_ref(paragraph));
++                        }
++                    });
++                }
++            }
++            RefNode::Paragraph(paragraph)
++                if !in_master.contains(&std::ptr::from_ref(paragraph)) =>
++            {
++                visit(paragraph);
++            }
++            _ => {}
++        });
++    }
++}
++
++/// 문서의 모든 문단에서 `change` 가 정한 번호를 바꾼다. 머리말·각주·글상자의 글은 저장된 줄을 버려서 그릴 때
++/// 다시 짜게 한다. 본문과 표의 줄은 부르는 쪽이 다시 짠다.
++fn change_everywhere(
++    core: &mut DocumentCore,
++    change: &dyn Fn(&DocumentCore, &Paragraph) -> Option<Change>,
++) -> Result<Touched, NativeHostError> {
++    let mut touched = Touched::default();
++    let mut changes = Vec::new();
++    walk(core, &mut |paragraph, position| {
++        changes.extend(change(core, paragraph).map(|change| (position(), change)));
++    });
++    for (at, change) in changes {
++        touched.reach = touched.reach.or(reach_of_swaps(core, &change.chars));
++        if let Some(para) = change.para {
++            let old = para_shape(core, paragraph_at(core, &at)?.para_shape_id);
++            touched.reach = (touched.reach).or(Reach::of_para(&old, &para_shape(core, para)));
++            set_para_shape(core, &Span::paragraph(at.clone()), para)?;
++        }
++        let paragraph = paragraph_mut(core, &at)?;
++        let is_moved = swap_runs(paragraph, &change.chars) || change.para.is_some();
++        paragraph.style_id = change.style.unwrap_or(paragraph.style_id);
++        core.document.sections[at.section as usize].raw_stream = None;
++        if is_moved {
++            touched.at.push(at);
++        }
++    }
++    // 남은 것은 커서를 둘 수 없는 곳의 글이다.
++    for index in 0..core.document.sections.len() {
++        let mut paragraphs = std::mem::take(&mut core.document.sections[index].paragraphs);
++        let mut is_changed = false;
++        let mut in_master = HashSet::new();
++        let result = walk_all(&mut paragraphs, |node| {
++            let paragraph = match node {
++                Node::Paragraph(paragraph) => paragraph,
++                Node::Control(Control::SectionDef(section)) => {
++                    for master in &mut section.master_pages {
++                        walk_all(&mut master.paragraphs, |node| {
++                            if let Node::Paragraph(paragraph) = node {
++                                in_master.insert(std::ptr::from_ref::<Paragraph>(paragraph));
++                            }
++                            Ok(())
++                        })?;
++                    }
++                    return Ok(());
++                }
++                _ => return Ok(()),
++            };
++            if in_master.contains(&std::ptr::from_ref::<Paragraph>(paragraph)) {
++                return Ok(());
++            }
++            let Some(change) = change(core, paragraph) else {
++                return Ok(());
++            };
++            is_changed = true;
++            let mut reach = reach_of_swaps(core, &change.chars);
++            if let Some(para) = change.para {
++                let old = para_shape(core, paragraph.para_shape_id);
++                reach = reach.or(Reach::of_para(&old, &para_shape(core, para)));
++            }
++            swap_runs(paragraph, &change.chars);
++            if reach.moves {
++                paragraph.line_segs.clear();
++                paragraph.invalidate_layout_inputs();
++            }
++            paragraph.para_shape_id = change.para.unwrap_or(paragraph.para_shape_id);
++            paragraph.style_id = change.style.unwrap_or(paragraph.style_id);
++            Ok(())
++        });
++        core.document.sections[index].paragraphs = paragraphs;
++        result?;
++        if is_changed {
++            touched.sections.push(index);
++        }
++    }
++    Ok(touched)
++}
++
++/// 스타일 번호를 가리키는 모든 곳을 `new` 로 옮긴다. 목록 자체는 부르는 쪽이 바꾼다.
++/// 문서 코어의 웹용 함수(`remap_style_ids`)와 같은 곳들이다.
++fn renumber_styles(core: &mut DocumentCore, new: &dyn Fn(u8) -> u8) -> Result<(), NativeHostError> {
++    // 바탕쪽과 구역 끝의 목록은 원본 레코드로 다시 쓴다. 문단 머리 레코드의 10번째 바이트가 스타일 번호다.
++    let records = |records: &mut [RawRecord]| {
++        for record in records {
++            if record.tag_id == crate::parser::tags::HWPTAG_PARA_HEADER {
++                if let Some(id) = record.data.get_mut(10) {
++                    *id = new(*id);
++                }
++            }
++        }
++    };
++    let paragraphs = |paragraphs: &mut [Paragraph]| {
++        walk_all(paragraphs, |node| {
++            match node {
++                Node::Paragraph(paragraph) => paragraph.style_id = new(paragraph.style_id),
++                Node::Control(Control::Ruby(ruby)) => {
++                    if let Ok(id) = u8::try_from(ruby.style_id_ref) {
++                        ruby.style_id_ref = u16::from(new(id));
++                    }
++                }
++                Node::Control(Control::SectionDef(section)) => {
++                    records(&mut section.extra_child_records);
++                }
++                _ => {}
++            }
++            Ok(())
++        })
++    };
++    let is_sealed = crate::model::section_tail::validate_preservation(&core.document).is_ok();
++    for section in &mut core.document.sections {
++        paragraphs(&mut section.paragraphs)?;
++        records(&mut section.section_def.extra_child_records);
++        for master in &mut section.section_def.master_pages {
++            paragraphs(&mut master.paragraphs)?;
++        }
++        if let Some(tail) = &mut section.trailing_lists {
++            records(&mut tail.records);
++        }
++        section.raw_stream = None;
++    }
++    if is_sealed {
++        core.document.seal_section_tail_provenance();
++    }
++    for style in &mut core.document.doc_info.styles {
++        let next = new(style.next_style_id);
++        if next != style.next_style_id {
++            (style.next_style_id, style.raw_data) = (next, None);
++        }
++    }
++    Ok(())
++}
++
++// ───────────────────────────── 명령 ─────────────────────────────
++
++/// 스타일 명령을 실행한다. 바뀐 것이 없으면 false.
++fn run(
++    core: &mut DocumentCore,
++    spans: &[Span],
++    action: NativeStyleAction,
++) -> Result<bool, NativeHostError> {
++    let before = marker_lengths(core);
++    // 문단은 그대로여도 스타일 목록이 바뀌었으면 바뀐 것이다.
++    let (is_changed, touched) = match action {
++        NativeStyleAction::Apply { id, overwrite } => {
++            let touched = apply(core, spans, id, overwrite)?;
++            (!touched.at.is_empty(), touched)
++        }
++        NativeStyleAction::ClearChar {} => {
++            let touched = paint(core, spans, |core, sheet, paragraph, own| {
++                sheet.char_style(&own, sheet.of(paragraph))?;
++                Some(main_shape(core, sheet, paragraph, whole(paragraph)))
++            })?;
++            (!touched.at.is_empty(), touched)
++        }
++        NativeStyleAction::Add(new) => {
++            let id = add(core, spans, new)?;
++            (true, apply(core, spans, id, false)?)
++        }
++        NativeStyleAction::Redefine { id } => {
++            let sheet = Sheet::new(core);
++            let old = sheet.get(id)?;
++            let first = spans.first().ok_or_else(no_style)?;
++            let mut to = look_at(core, &sheet, first, old.kind)?;
++            if id == 0 && has_own_list(&to.para, Some(old)) {
++                // 바탕글에 번호를 담으면 온 문서가 목록이 된다.
++                return Err(invalid("the base style cannot hold a list"));
++            }
++            to.para.checked = false;
++            let touched = restyle(core, id, &to)?;
++            (touched.is_some(), touched.unwrap_or_default())
++        }
++        NativeStyleAction::Modify { id, char, para } => {
++            let mut to = Sheet::new(core).get(id)?.clone();
++            if !char.is_empty() {
++                to.char = CharChange::new(core, char)?.apply(&to.char);
++            }
++            if !para.is_empty() {
++                to.para = ParaChange::new(core, para).apply(&to.para);
++            }
++            let touched = restyle(core, id, &to)?;
++            (touched.is_some(), touched.unwrap_or_default())
++        }
++        NativeStyleAction::Rename { id, name } => {
++            let kind = Sheet::new(core).get(id)?.kind;
++            if id == 0 {
++                return Err(invalid("the base style cannot be renamed"));
++            }
++            let name = checked_name(core, &name, kind, Some(id))?;
++            let style = &mut core.document.doc_info.styles[usize::from(id)];
++            let is_changed = style.local_name != name;
++            (style.local_name, style.raw_data) = (name, None);
++            (is_changed, Touched::default())
++        }
++        NativeStyleAction::SetNext { id, next } => {
++            let sheet = Sheet::new(core);
++            sheet.get(id)?;
++            if sheet.get(next)?.kind != NativeStyleKind::Para {
++                return Err(invalid("the next style must be a paragraph style"));
++            }
++            let style = &mut core.document.doc_info.styles[usize::from(id)];
++            let is_changed = style.next_style_id != next;
++            (style.next_style_id, style.raw_data) = (next, None);
++            (is_changed, Touched::default())
++        }
++        NativeStyleAction::Delete { id, replacement } => (true, delete(core, id, replacement)?),
++        NativeStyleAction::Move { id, to } => (move_style(core, id, to)?, Touched::default()),
++    };
++    if !is_changed {
++        return Ok(false);
++    }
++    settle_touched(core, touched, &before)?;
++    Ok(true)
++}
++
++fn apply(
++    core: &mut DocumentCore,
++    spans: &[Span],
++    id: u8,
++    overwrite: bool,
++) -> Result<Touched, NativeHostError> {
++    let to = Sheet::new(core).get(id)?.clone();
++    match to.kind {
++        NativeStyleKind::Para => dress(core, spans, id, overwrite),
++        NativeStyleKind::Char => paint(core, spans, |_, _, _, _| Some(to.char.clone())),
++    }
++}
++
++// ───────────────────────────── 편집기 ─────────────────────────────
++
++impl NativeEditor {
++    /// 고른 문단이나 글자에 스타일 명령을 실행한다. `block` 을 주면 그 셀들의 문단 전체다.
++    pub(super) fn apply_style_action(
++        &mut self,
++        expected_revision: u64,
++        action: NativeStyleAction,
++        block: Option<NativeCellBlock>,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        self.check_edit_ready(expected_revision)?;
++        let core = self.session().document();
++        let selection = self.selection().clone();
++        let mut reach = selection.clone();
++        if block.is_none() && reach.anchor == reach.focus && is_for_characters(core, &action)? {
++            // 글자 스타일은 커서가 닿은 낱말에 붙는다. 낱말이 없으면 다음에 칠 글자에 붙는다.
++            reach = selection_unit(core, &reach.focus, NativeSelectionUnit::Word)?;
++            if is_blank(core, &reach)? {
++                return self.style_typing(expected_revision, action);
++            }
++        }
++        let mut spans = target_spans(core, &reach, block)?;
++        let (_, end) = selection.ordered();
++        if block.is_none() && spans.len() > 1 && end.scalar_offset == 0 {
++            // 다음 문단의 처음까지 고른 것은 그 앞 문단까지 고른 것이다.
++            spans.pop();
++        }
++        let mut is_changed = true;
++        // 번호가 달라진 문단의 줄은 `settle` 이 다시 짠다.
++        let outcome = self.transact_plain(expected_revision, |core| {
++            is_changed = batched(core, |core| run(core, &spans, action))?;
++            if is_changed {
++                return Ok(selection);
++            }
++            // 바뀐 것이 없으면 실행 취소 기록을 남기지 않는다.
++            Err(invalid("nothing to change"))
++        });
++        if !is_changed {
++            return Ok(self.outcome(false, false));
++        }
++        outcome
++    }
++
++    /// 다음에 칠 글자의 글자 스타일을 정하거나 벗긴다. 모양을 정해 준 새 스타일이면 문서에 먼저 더한다.
++    fn style_typing(
++        &mut self,
++        expected_revision: u64,
++        action: NativeStyleAction,
++    ) -> Result<NativeEditOutcome, NativeHostError> {
++        let mut outcome = self.outcome(false, false);
++        let id = match action {
++            NativeStyleAction::Apply { id, .. } => Value::from(id),
++            NativeStyleAction::ClearChar {} => Value::Null,
++            NativeStyleAction::Add(new) if new.char.is_some() => {
++                let selection = self.selection().clone();
++                let spans = target_spans(self.session().document(), &selection, None)?;
++                let mut id = 0;
++                outcome = self.transact_plain(expected_revision, |core| {
++                    id = add(core, &spans, new)?;
++                    Ok(selection)
++                })?;
++                Value::from(id)
++            }
++            _ => return Err(invalid("select the text that has the look of the style")),
++        };
++        let props = Map::from_iter([(TYPED_STYLE.to_owned(), id)]);
++        self.set_typing_format(Some(props));
++        Ok(outcome)
++    }
++}
++
++/// 미리 정해 둔 모양에서 글자 스타일의 번호를 적는 이름. null 이면 글자 스타일을 벗긴다.
++const TYPED_STYLE: &str = "charStyle";
++
++fn is_for_characters(
++    core: &DocumentCore,
++    action: &NativeStyleAction,
++) -> Result<bool, NativeHostError> {
++    let sheet = Sheet::new(core);
++    Ok(match action {
++        NativeStyleAction::Apply { id, .. } | NativeStyleAction::Redefine { id } => {
++            sheet.get(*id)?.kind == NativeStyleKind::Char
++        }
++        NativeStyleAction::ClearChar {} => true,
++        NativeStyleAction::Add(new) => new.kind == NativeStyleKind::Char,
++        _ => false,
++    })
++}
++
++fn is_blank(core: &DocumentCore, selection: &NativeTextSelection) -> Result<bool, NativeHostError> {
++    let (start, end) = selection.ordered();
++    let text = slots::slot_text(paragraph_at(core, start)?);
++    let range = start.scalar_offset as usize..end.scalar_offset as usize;
++    Ok(text
++        .chars()
++        .skip(range.start)
++        .take(range.len())
++        .all(|char| char.is_whitespace() || char == slots::OBJECT))
++}
++
++/// 미리 정해 둔 글자 스타일을 `props` 에서 꺼내 모양으로 바꾼다. 나머지 `props` 는 그 위에 입힌다.
++pub(super) fn typed_style(
++    core: &DocumentCore,
++    at: &NativeTextPosition,
++    props: &mut Map<String, Value>,
++) -> Option<CharShape> {
++    let id = props.remove(TYPED_STYLE)?;
++    let sheet = Sheet::new(core);
++    match id.as_u64() {
++        Some(id) => sheet.0.get(id as usize).map(|entry| entry.char.clone()),
++        None => {
++            let paragraph = paragraph_at(core, at).ok()?;
++            Some(main_shape(core, &sheet, paragraph, whole(paragraph)))
++        }
++    }
++}
++
++// ───────────────────────────── 읽기 ─────────────────────────────
++
++/// 고른 곳의 스타일. 문단마다 다르면 빠진다.
++///
++/// `isChanged` 는 문단이 스타일과 다르게 생겼는지, `hasEmphasis` 는 일부 글자만 따로 꾸몄는지다.
++/// `table` 은 스타일 목록이 달라질 때마다 바뀐다.
++pub(super) fn style_state(
++    core: &DocumentCore,
++    spans: &[Span],
++    typing: Option<&Map<String, Value>>,
++) -> Result<Value, NativeHostError> {
++    let sheet = Sheet::new(core);
++    let (mut para, mut char) = (Vec::new(), Vec::new());
++    let (mut is_changed, mut has_emphasis) = (false, false);
++    let is_caret = matches!(spans, [span] if span.start == span.end);
++    for span in spans.iter().take(MAX_INSPECTED) {
++        let paragraph = paragraph_at(core, &span.at)?;
++        let style = sheet.of(paragraph);
++        para.push(paragraph.style_id);
++        let typed = typing
++            .filter(|_| is_caret)
++            .and_then(|typing| typing.get(TYPED_STYLE));
++        if let Some(typed) = typed {
++            char.push(typed.as_u64().map(|id| id as u8));
++        } else {
++            for (id, _) in shape_counts(paragraph, span.start, span.end) {
++                char.push(sheet.char_style(&char_shape(core, id), style));
++            }
++        }
++        if let Some(style) = style {
++            let look = dressed(core, &sheet, paragraph, style, false);
++            let main = main_shape(core, &sheet, paragraph, whole(paragraph));
++            is_changed |=
++                para_shape(core, paragraph.para_shape_id) != look.para || main != style.char;
++            has_emphasis |= (look.chars.iter()).any(|(id, _)| char_shape(core, *id) != main);
++        }
++    }
++    para.dedup();
++    char.dedup();
++    let styles = &core.document().doc_info.styles;
++    let name = |id: Option<u8>| {
++        let style = styles.get(usize::from(id?))?;
++        Some(shown_name(style).to_owned())
++    };
++    let id = (para.len() == 1).then(|| para[0]);
++    let char_id = (char.len() == 1).then(|| char[0]).flatten();
++    Ok(json!({
++        "id": id,
++        "name": name(id),
++        "charId": char_id,
++        "charName": name(char_id),
++        "isChanged": is_changed,
++        "hasEmphasis": has_emphasis,
++        "table": fingerprint(core),
++    }))
++}
++
++fn shown_name(style: &Style) -> &str {
++    if style.local_name.trim().is_empty() {
++        &style.english_name
++    } else {
++        &style.local_name
++    }
++}
++
++/// 스타일 목록. `uses` 는 문단 스타일이면 쓰는 문단 수, 글자 스타일이면 쓰는 글자 구간 수다.
++pub(super) fn style_list(core: &DocumentCore) -> Value {
++    let sheet = Sheet::new(core);
++    let mut uses = vec![0usize; sheet.0.len()];
++    let mut known: HashMap<(u8, u32), Option<u8>> = HashMap::new();
++    for_each_paragraph(core, &mut |paragraph| {
++        if let Some(count) = uses.get_mut(usize::from(paragraph.style_id)) {
++            *count += 1;
++        }
++        for run in &paragraph.char_shapes {
++            let key = (paragraph.style_id, run.char_shape_id);
++            let style = known.entry(key).or_insert_with(|| {
++                sheet.char_style(&char_shape(core, run.char_shape_id), sheet.of(paragraph))
++            });
++            if let Some(id) = style {
++                uses[usize::from(*id)] += 1;
++            }
++        }
++    });
++    let styles = core.document().doc_info.styles.iter().zip(&sheet.0);
++    let styles: Vec<Value> = (styles.zip(uses).enumerate())
++        .map(|(id, ((style, entry), uses))| {
++            json!({
++                "id": id,
++                "name": shown_name(style),
++                "englishName": style.english_name,
++                "isCharStyle": entry.kind == NativeStyleKind::Char,
++                "next": style.next_style_id,
++                "uses": uses,
++                "marker": sample_marker(core, &entry.para),
++                "char": char_values(core, &entry.char),
++                "para": para_values(&entry.para),
++            })
++        })
++        .collect();
++    json!({ "table": fingerprint(core), "styles": styles })
 +}
 diff --git a/src/native_host/table_command.rs b/src/native_host/table_command.rs
 new file mode 100644
@@ -8511,10 +10911,10 @@ index 00000000..4287f0a6
 +}
 diff --git a/src/native_host/typing.rs b/src/native_host/typing.rs
 new file mode 100644
-index 00000000..d32d6eb2
+index 00000000..c20e6009
 --- /dev/null
 +++ b/src/native_host/typing.rs
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,408 @@
 +//! 글을 칠 때 편집기가 더 기억하는 것 (SsGi 패치).
 +//!
 +//! 선택 없이 고른 글자 모양, 캐럿이 같은 칸의 어느 쪽에 섰는지(줄 끝·누름틀 밖), 그리고 번호 목록이
@@ -8529,6 +10929,7 @@ index 00000000..d32d6eb2
 +};
 +use crate::native_host::list_command::{list_state, marker_lengths, relay_renumbered};
 +use crate::native_host::slot_edit::{self, Replacing};
++use crate::native_host::style_command::style_state;
 +use crate::native_host::table_command::{batched, NativeCellBlock};
 +use crate::native_host::{slots, NativeHostError, NativeViewOptions};
 +use crate::DocumentCore;
@@ -8750,6 +11151,7 @@ index 00000000..d32d6eb2
 +        let spans = target_spans(&self.session.core, &self.selection, block)?;
 +        let typing = self.typing_format().filter(|_| block.is_none());
 +        let mut summary = format_summary(&self.session.core, &spans, typing)?;
++        summary["style"] = style_state(&self.session.core, &spans, typing)?;
 +        let targets: Vec<_> = spans.into_iter().map(|span| span.at).collect();
 +        summary["list"] = list_state(&self.session.core, &targets)?;
 +        Ok(summary)
@@ -8946,7 +11348,7 @@ index 5de6c029..7cb6a077 100644
                  let condense = parse_u32(&attr).min(75);
                  ps.attr1 = (ps.attr1 & !(0x7f << 9)) | (condense << 9);
 diff --git a/src/renderer/composer/line_breaking.rs b/src/renderer/composer/line_breaking.rs
-index 844cf6b6..1eeac465 100644
+index 844cf6b6..bc51e278 100644
 --- a/src/renderer/composer/line_breaking.rs
 +++ b/src/renderer/composer/line_breaking.rs
 @@ -336,6 +336,42 @@ fn symbol_boundary_break(
@@ -9002,6 +11404,46 @@ index 844cf6b6..1eeac465 100644
                      cursor.last_break_token_idx = Some(ti - 1);
                      cursor.last_break_char_idx = *start_idx;
                      cursor.width_at_last_break = cursor.lw;
+@@ -8306,6 +8343,10 @@ pub(crate) fn recalculate_section_vpos_with_start(
+         // 다음 문단의 리셋 감지 기준은 "이동 전(저장)" first/end 로 기록한다.
+         let orig_first = current_start;
+         let orig_end = seg_end(&paragraphs[pi]);
++        // 길이가 달라진 문단도 저장할 때 쪽 원점을 새로 적는다 (SsGi 패치, `write_page_starts`).
++        if para_modified && start_stored_end.is_some() && orig_end != start_stored_end {
++            paragraphs[pi].stored_flow_shifted = true;
++        }
+ 
+         let mut tail_delta = delta;
+         if delta != 0 {
+@@ -8434,7 +8475,9 @@ fn compute_line_spacing_hwp(
+                 // 코퍼스 101,321줄(개체 없는 문단): 현재식 75.2% ↔ 4배수 스냅 98.9% 일치.
+                 // 160·140·130·100·200% 는 원래 4 배수라 무변화 — 바뀌는 것은 145·165·105·110·115% 계열뿐.
+                 let raw = line_height_hwp as f64 * (ls_value - 100.0) / 100.0;
+-                ((raw.abs() / 4.0 + 0.5).floor() * 4.0 * raw.signum()) as i32
++                // 반올림 경계는 음수에서도 위쪽이다: 1350×0% 는 −1352 가 아니라 −1348, 1150×80% 는 −228.
++                // 아래쪽이면 줄이 뒤로 가서, 다음 문단의 위치를 본 조판이 단을 넘긴다.
++                ((raw / 4.0 + 0.5).floor() * 4.0) as i32
+             } else {
+                 0
+             }
+diff --git a/src/renderer/height_cursor.rs b/src/renderer/height_cursor.rs
+index e2adac21..7301827d 100644
+--- a/src/renderer/height_cursor.rs
++++ b/src/renderer/height_cursor.rs
+@@ -3140,8 +3140,12 @@ impl HeightCursor {
+         }
+         // [편집 세션] 전방 점프 목적지가 쪽 말미(하단 15%)면 낡은 저장 좌표다 —
+         // fresh 흐름을 유지한다. 같은 쪽 소폭 재동기화(상단·중단)는 종전대로.
++        //
++        // 다만 앞 문단의 마지막 줄 간격은 흐름에서 미리 빠졌다가 여기서 돌아온다
++        // (`flow_advance_height`). 그것까지 버리면 쪽이 그만큼 덜 찬 것으로 세어져, 마지막 줄이
++        // 본문 아래로 삐져나온다 (SsGi 패치).
+         if self.session_edited
+-            && result > y_offset
++            && result > y_offset + prev_line_spacing_px.max(0.0) + 0.5
+             && result > self.col_area_y + self.col_area_height * 0.85
+         {
+             return y_offset;
 diff --git a/src/renderer/layout.rs b/src/renderer/layout.rs
 index 4383ccf5..a72a43b2 100644
 --- a/src/renderer/layout.rs
@@ -9952,6 +12394,21 @@ index 55c29bea..c5710df3 100644
      let mut font = typeface
          .map(|tf| {
              Font::new(
+diff --git a/src/renderer/stored_line_ladder.rs b/src/renderer/stored_line_ladder.rs
+index bb7564f3..8f2cbadd 100644
+--- a/src/renderer/stored_line_ladder.rs
++++ b/src/renderer/stored_line_ladder.rs
+@@ -227,6 +227,10 @@ pub(crate) fn stored_column_top_spacing(
+         .copied()
+         .unwrap_or(first.vertical_pos);
+     let saved_top = hwpunit_to_px(vpos, dpi);
++    // 편집으로 앞 글에 이어진 문단이 새 쪽을 열었다. 한컴은 그 쪽 맨 위에도 위 간격을 둔다 (SsGi 패치).
++    if para.stored_flow_shifted && saved_top > spacing_before + 0.5 {
++        return spacing_before;
++    }
+     if saved_top > 0.0 && saved_top <= spacing_before + 0.5 {
+         saved_top
+     } else {
 diff --git a/src/renderer/style_resolver.rs b/src/renderer/style_resolver.rs
 index 4d6409ac..f8bb4533 100644
 --- a/src/renderer/style_resolver.rs
@@ -10010,7 +12467,7 @@ index a41d0e80..f323a230 100644
  crate::storage::clone_fields!(ResolvedBorderStyle, {borders, fill_color, pattern, gradient, image_fill, diagonal_attr, break_cell_separate_line, diagonal, center_line});
  
 diff --git a/src/renderer/typeset.rs b/src/renderer/typeset.rs
-index bca2ae8a..9f9cefbd 100755
+index bca2ae8a..d991b50c 100755
 --- a/src/renderer/typeset.rs
 +++ b/src/renderer/typeset.rs
 @@ -363,8 +363,25 @@ struct DeferredStoredFrameControl {
@@ -10040,7 +12497,57 @@ index bca2ae8a..9f9cefbd 100755
  
  /// 호스트 문단의 spacing (표 전/후)
  #[derive(Debug, Clone, Copy)]
-@@ -9171,6 +9188,7 @@ mod tests {
+@@ -5464,8 +5481,8 @@ impl TypesetEngine {
+             crate::renderer::stored_line_ladder::stored_column_top_spacing(
+                 para,
+                 fmt.spacing_before,
+-                (st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout())
+-                    && !st.profile.session_edited(),
++                // 편집한 문서도 이 문단의 저장 줄이 그대로면 증거다(함수가 확인한다).
++                st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout(),
+                 self.dpi,
+             )
+         } else {
+@@ -5516,18 +5533,35 @@ impl TypesetEngine {
+                     });
+             // 번호 제어 줄은 배치할 글리프가 없어 별도 PageItem을 만들지 않는다.
+             // 이 줄의 전진을 소비한 첫 표의 pen과 끝을 함께 넘겨 paint가 단 위로 되돌리지 않게 한다.
+-            let owns_vertical_frame = st.profile.session_edited()
++            //
++            // 여러 단에서는 조판이 줄 간격을 덜 세므로 (`flow_advance_height`) 편집한 문서의 세로 자리를
++            // 정하지 않는다. 그리기가 제 흐름에서 정한다 (SsGi 패치).
++            let owns_vertical_frame = (st.profile.session_edited() && st.col_count == 1)
+                 || stored_vertical_pen.is_some()
+                 || owns_numbered_row
+                 || marker_prefix.is_some_and(|prefix| prefix.numbering_line);
++            // 편집한 문서에서는 이 배치가 표의 세로 자리와 뒤 글의 시작을 정한다. 표 하나만 든 문단은
++            // 위 간격을 두고 놓고, 줄 간격과 아래 간격까지 지나서 끝난다. 빠뜨리면 글자 하나만 쳐도 쪽
++            // 맨 위의 표가 올라가고 쪽이 덜 찬 것으로 세어진다 (SsGi 패치, `endnote-01.hwp` 2쪽).
++            let (top, end) = if st.profile.session_edited()
++                && tac_count == 1
++                && fmt.line_count() == 1
++                && para.line_segs.len() == 1
++            {
++                let top = st.current_height + leading_spacing;
++                let after = fmt.line_spacings[0].max(0.0) + fmt.spacing_after;
++                (top, top + band_height.max(fmt.line_heights[0]) + after)
++            } else {
++                (st.current_height, st.current_height + table_height)
++            };
+             st.record_inline_placement(
+                 (para_idx, ctrl_idx),
+                 super::float_placement::InlineBoxPlacement {
+                     x: row.horizontal_pen,
+                     resolved_x: false,
+-                    y: st.current_height,
++                    y: top,
+                     clearance: 0.0,
+-                    advance_end: owns_vertical_frame.then_some(st.current_height + table_height),
++                    advance_end: owns_vertical_frame.then_some(end),
+                     stored_horizontal_pen: Some(row.horizontal_pen),
+                     stored_column_frame: None,
+                 },
+@@ -9171,6 +9205,7 @@ mod tests {
                  paragraph_float_placements: Default::default(),
                  float_pushed_line_spacings: Default::default(),
                  page_band_flow_starts: Default::default(),
@@ -11206,6 +13713,50 @@ index 6b7b5050..ee074a3e 100644
      if tac_line_probe > 0.0 {
          let spacing_before = styles
              .para_styles
+diff --git a/src/renderer/typeset/controls/physical_tac.rs b/src/renderer/typeset/controls/physical_tac.rs
+index fd3badb6..53215af6 100644
+--- a/src/renderer/typeset/controls/physical_tac.rs
++++ b/src/renderer/typeset/controls/physical_tac.rs
+@@ -28,8 +28,8 @@ pub(in crate::renderer::typeset) fn prepare(
+ ) -> Option<StoredTacControlPlacement> {
+     // 투영으로 커진 줄은 원본의 물리 프레임이 아니다. 이 단축에서
+     // 저장 줄로 승인하면 일반 배치의 뒤 본문 strict fit을 건너뛴다.
++    // 편집한 문서도 본다. 아래에서 이 표와 줄이 저장된 그대로이고 뒤 글이 이어지는지 확인한다 (SsGi 패치).
+     if source_frame_expanded
+-        || profile.session_edited()
+         || !(profile.hwp5_stored_pagination_layout() || profile.hwpx_stored_layout())
+         || para.cell_format_vpos_dirty
+         || para.line_segs.len() != 1
+diff --git a/src/renderer/typeset/controls/tac_reconcile.rs b/src/renderer/typeset/controls/tac_reconcile.rs
+index 05828949..f8894253 100644
+--- a/src/renderer/typeset/controls/tac_reconcile.rs
++++ b/src/renderer/typeset/controls/tac_reconcile.rs
+@@ -529,14 +529,24 @@ pub(super) fn measure(
+         )
+     {
+         fmt.spacing_before
++    } else if profile.session_edited() {
++        // 편집으로 옮겨진 표도 쪽 맨 위에 위 간격을 두고 놓는다 (SsGi 패치).
++        crate::renderer::stored_line_ladder::stored_column_top_spacing(
++            para,
++            fmt.spacing_before,
++            profile.hwpx_stored_layout() || profile.hwp5_stored_pagination_layout(),
++            dpi,
++        )
+     } else {
+         0.0
+     };
+     // A complete source slot includes its outer margins and full closing
+     // advance. Reuse the same producer as table paint instead of independently
+     // halving spacing or adding a margin already owned by the stored line.
++    //
++    // 편집한 문서도 본다. 아래 함수가 이 줄과 표와 뒤 줄이 저장된 그대로 이어지는지 확인한다 (SsGi 패치).
+     let cap =
+-        if !profile.session_edited() && tac_count == 1 && fmt.line_count() == 1 {
++        if tac_count == 1 && fmt.line_count() == 1 {
+             next_para
+                 .and_then(|next| {
+                     para.controls
 diff --git a/src/renderer/typeset/notes/endnotes/measure.rs b/src/renderer/typeset/notes/endnotes/measure.rs
 index b45f6a18..beaeb2b8 100644
 --- a/src/renderer/typeset/notes/endnotes/measure.rs
@@ -11279,6 +13830,65 @@ index 1638079f..8a49947a 100644
          };
          let new_scratch = || {
              let scratch = crate::renderer::layout::LayoutEngine::new(self.dpi);
+diff --git a/src/renderer/typeset/paragraph.rs b/src/renderer/typeset/paragraph.rs
+index c40e651d..eaffa96a 100644
+--- a/src/renderer/typeset/paragraph.rs
++++ b/src/renderer/typeset/paragraph.rs
+@@ -163,7 +163,8 @@ fn record_stored_column_top_spacing_with_storage<S: crate::storage::Storage>(
+         || (st.current_height - st.current_start_height).abs() > dpi / 7200.0
+         || st.current_start_height.abs() > dpi / 7200.0
+         || st.current_endnote_flow
+-        || st.profile.session_edited()
++        // 편집한 문서도 본다. 한컴은 쪽 맨 위에서도 문단의 위 간격을 두고, 아래 함수가 앞뒤 저장 줄이
++        // 이어지는지 직접 확인한다 (SsGi 패치).
+         || !(st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout())
+         || fmt.line_count() != paragraphs[para_idx].line_segs.len()
+     {
+@@ -176,12 +177,43 @@ fn record_stored_column_top_spacing_with_storage<S: crate::storage::Storage>(
+             fmt.spacing_before,
+             styles,
+             dpi,
+-        ) {
++        )
++        .or_else(|| moved_paragraph_top_spacing(&paragraphs[para_idx], fmt.spacing_before, dpi))
++    {
+         st.record_stored_column_top_spacing_with_storage(para_idx, before, storage)?;
+     };
+     Ok(())
+ }
+ 
++/// 편집으로 앞 글에 이어진 문단이 쪽을 열면 한컴처럼 위 간격을 쪽 맨 위에도 둔다 (SsGi 패치).
++fn moved_paragraph_top_spacing(
++    para: &Paragraph,
++    spacing_before: f64,
++    dpi: f64,
++) -> Option<crate::renderer::float_placement::StoredColumnTopSpacing> {
++    use crate::model::control::Control;
++    let first = para.line_segs.first()?;
++    let origin = first
++        .vertical_pos
++        .checked_sub(crate::renderer::px_to_hwpunit(spacing_before, dpi))?;
++    let floats = |control: &Control| match control {
++        Control::Table(table) => !table.common.treat_as_char,
++        Control::Picture(picture) => !picture.common.treat_as_char,
++        Control::Shape(shape) => !shape.common().treat_as_char,
++        _ => false,
++    };
++    (para.stored_flow_shifted
++        && spacing_before > 0.0
++        && origin > 0
++        && !super::is_synthetic_line_seg(first)
++        && !para.stored_text_partition_is_dirty()
++        && !para.controls.iter().any(floats))
++    .then_some(crate::renderer::float_placement::StoredColumnTopSpacing {
++        before: spacing_before,
++        source_origin_hu: origin,
++    })
++}
++
+ /// 진입 fit에서 소비한 여백과 쪽 전환 뒤의 기본 여백을 구분한다.
+ /// 저장 앵커나 한 번만 적용하는 면제를 다음 쪽까지 이어받지 않는다.
+ #[derive(Clone, Copy)]
 diff --git a/src/renderer/typeset/paragraph/flow.rs b/src/renderer/typeset/paragraph/flow.rs
 index 9dd3cddd..a6aff398 100644
 --- a/src/renderer/typeset/paragraph/flow.rs
@@ -11304,6 +13914,42 @@ index 9dd3cddd..a6aff398 100644
                  });
                  break;
              }
+diff --git a/src/renderer/typeset/paragraph/overflow.rs b/src/renderer/typeset/paragraph/overflow.rs
+index d464d218..3b6f424a 100644
+--- a/src/renderer/typeset/paragraph/overflow.rs
++++ b/src/renderer/typeset/paragraph/overflow.rs
+@@ -138,7 +138,8 @@ pub(in crate::renderer::typeset) fn tail_overflow_candidate(
+                 page.col_count,
+                 page.hwp3_layout,
+             ) {
+-                forced = true;
++                // 편집으로 앞 글의 길이가 달라졌으면 한 쪽에 들어갔다는 근거가 없다 (SsGi 패치).
++                forced = !crate::document_core::page_flow::flow_before_page_moved(paragraphs, idx);
+                 break;
+             }
+             let is_empty = next_para.text.trim().is_empty() && next_para.controls.is_empty();
+@@ -215,8 +216,19 @@ pub(in crate::renderer::typeset) fn tail_overflow_candidate(
+                 .and_then(|line| line_seg_visible_bounds_px(line, base, dpi))
+                 .is_some_and(|(_, bottom)| bottom > page.body_height)
+         });
+-    let font_drift_tail =
+-        !para.text.trim().is_empty() && fmt.line_heights.len() >= 2 && !stored_tail_outside_body;
++    // 저장 줄이 문단 가운데에서 새 쪽으로 돌아가면 한컴도 꼬리를 다음 쪽에 두었다 (SsGi 패치).
++    let stored_tail_on_next_page = para
++        .line_segs
++        .iter()
++        .all(|line| line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0)
++        && para
++            .line_segs
++            .windows(2)
++            .any(|lines| lines[1].vertical_pos < lines[0].vertical_pos);
++    let font_drift_tail = !para.text.trim().is_empty()
++        && fmt.line_heights.len() >= 2
++        && !stored_tail_outside_body
++        && !stored_tail_on_next_page;
+     if std::env::var("RHWP_DIAG_6031").is_ok() {
+         eprintln!(
+             "DIAG_TAIL pi={para_idx} stored_valid={} base={:?} text_dirty={} cell_dirty={} stored_outside={stored_tail_outside_body} font_drift={font_drift_tail}",
 diff --git a/src/renderer/typeset/section/controls.rs b/src/renderer/typeset/section/controls.rs
 index 0aeac9c3..bb5bce4d 100644
 --- a/src/renderer/typeset/section/controls.rs

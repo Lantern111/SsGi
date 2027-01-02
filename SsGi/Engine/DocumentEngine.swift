@@ -65,6 +65,11 @@ nonisolated protocol DocumentSession: AnyObject {
     /// 글머리표와 문단 번호 (실행 취소 한 단위). 바뀐 것이 없으면 기록도 남지 않는다.
     func list(_ action: ListAction, block: CellBlock?, revision: UInt64) throws -> EditOutcome
 
+    /// 스타일 (실행 취소 한 단위). 바뀐 것이 없으면 기록도 남지 않는다.
+    func style(_ action: StyleAction, block: CellBlock?, revision: UInt64) throws -> EditOutcome
+    /// 문서의 스타일과 그 모양, 쓰는 문단 수.
+    func styleSheet() throws -> StyleSheet
+
     /// 방금 한 편집을 그 앞 편집과 실행 취소 한 단위로 묶는다 (이어서 친 글자를 낱말 단위로 되돌리기 위해).
     func mergeLastEdits(revision: UInt64) throws -> EditOutcome
 

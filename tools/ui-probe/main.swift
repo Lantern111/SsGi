@@ -3,7 +3,7 @@ import ScreenCaptureKit
 import SwiftUI
 
 // 앱의 문서 창을 화면 밖에 띄우고 실제 마우스·키 이벤트를 보내 편집을 확인한다.
-// 사용법: uiprobe <그림 폴더> <edit | keys | clipboard | saving | panels | shape | list | 문서 경로> (run.sh 가 갈래마다 따로 띄워 동시에 돌린다)
+// 사용법: uiprobe <그림 폴더> <edit | keys | clipboard | saving | panels | shape | list | style | 문서 경로> (run.sh 가 갈래마다 따로 띄워 동시에 돌린다)
 
 setvbuf(stdout, nil, _IONBF, 0)
 let pictures = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -306,7 +306,7 @@ final class Stage {
 
     private static var canPhotograph = true
 
-    /// 창 그림. 화면이 꺼져 있으면 답이 오지 않으므로 3초만 기다린다.
+    /// 창 그림. 화면이 꺼져 있으면 답이 오지 않으므로 잠깐만 기다린다 (엔진을 빌드하는 중이면 3초로는 모자란다).
     private static func image(of window: NSWindow) async -> CGImage? {
         let number = CGWindowID(window.windowNumber), size = window.frame.size
         return await withCheckedContinuation { continuation in
@@ -328,7 +328,7 @@ final class Stage {
                 ))
             }
             Task {
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: .seconds(8))
                 finish(nil)
             }
         }
@@ -968,6 +968,10 @@ func shape() async {
     stage.window.setContentSize(CGSize(width: 960, height: 700))
     await stage.settle()
     await stage.picture("16-가장 좁은 창의 모양 판")
+    let steppers = stage.controls(NSStepper.self).map { $0.convert($0.bounds, to: nil) }
+    let painter = (element("서식 붓", in: stage.window.contentView!)?.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue ?? .null
+    let left = stage.window.convertFromScreen(painter).minX, right = steppers.map(\.maxX).max() ?? .infinity
+    check("가장 좁은 창에서도 도구 막대와 판이 잘리지 않음", left >= 0 && right <= 960, "왼쪽 \(left) 오른쪽 \(right)")
     await stage.run { editor.showShapePanel(.para) }
     check("같은 쪽을 다시 부르면 닫힘", !editor.isShapePanelVisible)
     var count = 0
@@ -1045,9 +1049,11 @@ func list() async {
 
     print("— 도구 모음과 안내")
     await stage.run { editor.toggleNumbers() }
-    check("글 뒤에서는 새 목록", state().marker == "1." && editor.notice?.choice?.action == .continuePrevious, "\(state()) \(String(describing: editor.notice))")
+    check("글 뒤에서는 새 목록", state().marker == "1." && editor.notice?.choice?.action == .list(.continuePrevious), "\(state()) \(String(describing: editor.notice))")
+    // 사진을 찍는 사이에 안내가 저절로 사라질 수 있다.
+    let joins = editor.notice?.choice
     await stage.picture("17-목록과 안내")
-    if let choice = editor.notice?.choice { await stage.run { editor.take(choice) } }
+    if let joins { await stage.run { editor.take(joins) } }
     check("안내의 단추로 앞 목록에 이음", state().marker == "4.", "\(state())")
     check("  단추를 누르면 안내가 사라짐", editor.notice == nil)
     await stage.type("넷째")
@@ -1109,6 +1115,156 @@ func list() async {
     stage.close()
 }
 
+/// 화면에 있는 SwiftUI 조작 요소를 손쉬운 사용의 이름으로 찾는다. SwiftUI 는 그 기능이 켜져 있을 때만 이름표를 만든다.
+func element(_ label: String, in view: NSView) -> NSObject? {
+    NSApp.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+    func find(_ node: Any, depth: Int) -> NSObject? {
+        guard depth < 80, let node = node as? NSObject, node.responds(to: NSSelectorFromString("accessibilityChildren")) else { return nil }
+        if (node.value(forKey: "accessibilityLabel") as? String) == label { return node }
+        for child in node.value(forKey: "accessibilityChildren") as? [Any] ?? [] {
+            if let found = find(child, depth: depth + 1) { return found }
+        }
+        return nil
+    }
+    return find(view, depth: 0)
+}
+
+/// 스타일: 고르는 창, 모양 판의 목록과 고치기, Return, 오른쪽 메뉴.
+func style() async {
+    print("— 스타일")
+    let stage = await Stage(size: CGSize(width: 1180, height: 900))
+    let editor = stage.editor
+    stage.undo.groupsByEvent = true
+    func state() -> StyleState { editor.formatState?.style ?? StyleState() }
+    func named(_ name: String) -> StyleInfo? { editor.styleSheet?.styles.first { $0.name == name } }
+    func press(_ label: String, in view: NSView? = nil) async {
+        guard let found = element(label, in: view ?? stage.window.contentView!) else { return check("‘\(label)’ 단추", false, "못 찾음") }
+        await stage.run { _ = found.perform(NSSelectorFromString("accessibilityPerformPress")) }
+        try? await Task.sleep(for: .milliseconds(150))
+        await stage.settle()
+    }
+    let enter = #selector(NSResponder.insertNewline(_:))
+    await stage.settle()
+    check("문서를 열면 스타일 목록을 읽음", named("바탕글") != nil && named("개요 1") != nil, "\(editor.styleSheet?.styles.map(\.name) ?? [])")
+    await stage.click(stage.point(200, 160, page: 0))
+    await stage.type("보고서 제목")
+    _ = element("스타일", in: stage.window.contentView!)
+    await stage.settle()
+    let menu = element("스타일", in: stage.window.contentView!)?.value(forKey: "accessibilityValue") as? String
+    check("도구 모음에 지금 스타일", menu == "바탕글", menu ?? "없음")
+
+    print("— 고르는 창")
+    func picker(_ name: String, _ work: (NSView) async -> Void) async {
+        var isPresented = true
+        let host = NSHostingView(rootView: StylePicker(editor: editor, isPresented: Binding(get: { isPresented }, set: { isPresented = $0 }))
+            .background(Color(nsColor: .windowBackgroundColor)))
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: -6000, y: -4000), size: host.fittingSize),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = appearance
+        window.contentView = host
+        window.orderBack(nil)
+        _ = element("", in: host)
+        try? await Task.sleep(for: .milliseconds(250))
+        await stage.picture(name, of: host)
+        await work(host)
+        window.close()
+    }
+    await picker("22-스타일 고르기") { await press("문서 제목, 문단 스타일", in: $0) }
+    check("추천 스타일을 누르면 바로 그 모양", state().name == "문서 제목" && editor.formatState?.char.fontSize?.points == 22, "\(state())")
+    await stage.key(#selector(NSResponder.moveToEndOfParagraph(_:)))
+    await stage.key(enter)
+    check("Return 뒤에는 바탕글", state().name == "바탕글", "\(state())")
+    await stage.type("보고서의 첫 문단이다. 중요한 말이 여기 있다.")
+    await stage.key(enter)
+    await stage.type("추진 배경")
+    await stage.run { editor.style(.add(StylePreset.all.first { $0.style.name == "큰 제목" }!.style)) }
+    await stage.key(#selector(NSResponder.moveToEndOfParagraph(_:)))
+    await stage.key(enter)
+    await stage.type("배경을 적는다.")
+    await stage.key(enter)
+    await stage.type("추진 계획")
+    await picker("23-스타일 고르기 (쓰는 것이 늘어남)") { await press("큰 제목, 문단 스타일", in: $0) }
+    check("쓰던 스타일도 누르면 붙음", state().name == "큰 제목" && named("큰 제목")?.uses == 2, "\(state()) \(named("큰 제목")?.uses ?? -1)")
+
+    print("— 모양 판")
+    await stage.run { editor.showShapePanel(.style) }
+    try? await Task.sleep(for: .milliseconds(400))
+    await stage.picture("24-스타일 판")
+    await stage.key(#selector(NSResponder.moveToBeginningOfParagraph(_:)))
+    await stage.key(#selector(NSResponder.moveToEndOfParagraphAndModifySelection(_:)))
+    await stage.run { editor.format(CharFormat(textColor: "#1F4E79")) }
+    check("모양을 바꾸면 스타일과 다름", state().isChanged, "\(state())")
+    await stage.picture("25-스타일과 다른 문단")
+    await press("이 모양으로 스타일 바꾸기")
+    check("이 모양으로 스타일 바꾸기", named("큰 제목")?.char.textColor?.uppercased() == "#1F4E79" && !state().isChanged, "\(state())")
+    check("  함께 바뀐 수를 알려 줌", editor.notice?.text.contains("2개") == true, "\(String(describing: editor.notice))")
+    await stage.run { editor.format(CharFormat(italic: true)) }
+    await press("스타일대로 되돌리기")
+    check("스타일대로 되돌리기", editor.formatState?.char.italic == false && !state().isChanged)
+
+    print("— 스타일 고치기")
+    await press("‘큰 제목’ 스타일 고치기")
+    check("고치는 화면으로", editor.editedStyle == named("큰 제목")?.id, "\(String(describing: editor.editedStyle))")
+    func fields() -> [NSTextField] {
+        stage.controls(NSTextField.self).filter { $0.isEditable && $0.convert($0.bounds, to: nil).minX > 850 }
+    }
+    try? await Task.sleep(for: .milliseconds(300))
+    if let name = fields().first { await stage.fill(name, "장 제목") }
+    check("이름 바꾸기", named("장 제목") != nil && state().name == "장 제목", "\(fields().map(\.stringValue)) \(state())")
+    if let size = fields().first(where: { $0.stringValue == "16" }) { await stage.fill(size, "18") }
+    check("크기를 바꾸면 쓰는 문단이 모두 바뀜", named("장 제목")?.char.fontSize?.points == 18 && editor.formatState?.char.fontSize?.points == 18,
+          "\(fields().map(\.stringValue))")
+    stage.window.setContentSize(CGSize(width: 1180, height: 1300))
+    await stage.settle()
+    await stage.picture("26-스타일 고치기")
+    stage.window.setContentSize(CGSize(width: 1180, height: 900))
+    await stage.settle()
+    await press("스타일 목록")
+    check("목록으로 돌아감", editor.editedStyle == nil)
+    await stage.run { editor.showShapePanel(.style) }
+
+    print("— 따로 꾸민 글자와 오른쪽 메뉴")
+    await stage.key(#selector(NSResponder.moveToBeginningOfDocument(_:)))
+    await stage.key(#selector(NSResponder.moveDown(_:)))
+    let text = stage.pages.inputText.text, start = text.unicodeScalars.count - " 말이 여기 있다.".unicodeScalars.count - 3
+    await stage.key(#selector(NSResponder.moveToBeginningOfParagraph(_:)))
+    for _ in 0..<start { await stage.key(#selector(NSResponder.moveRight(_:))) }
+    for _ in 0..<3 { await stage.key(#selector(NSResponder.moveRightAndModifySelection(_:))) }
+    await stage.run { editor.toggle(\.bold) }
+    await stage.key(#selector(NSResponder.moveLeft(_:)))
+    await stage.run { editor.style(.add(StylePreset.all.first { $0.style.name == "인용" }!.style)) }
+    await stage.run { editor.style(.apply(named("인용")!.id)) }
+    check("한 번 더 누르면 모두 맞출지 물음", editor.notice?.choice?.title == "모두 스타일대로", "\(String(describing: editor.notice))")
+    let matchesAll = editor.notice?.choice
+    await stage.picture("27-따로 꾸민 글자")
+    if let matchesAll { await stage.run { editor.take(matchesAll) } }
+    check("  누르면 모두 맞춤", !state().hasEmphasis, "\(state())")
+    let items = ContextMenuBuilder(editor: editor).menu().items.first { $0.title == "스타일" }?.submenu.map(titles) ?? []
+    check("오른쪽 메뉴에 쓰는 스타일", items.contains("인용✓") && items.contains("장 제목") && !items.contains("개요 1"), "\(items)")
+    expectShortcuts(editor)
+
+    var count = 0
+    while stage.undo.canUndo, count < 120 { await stage.undoOnce(); count += 1 }
+    let left = await stage.wholeText()
+    check("모두 되돌리면 빈 문서 (\(count)번)", left.isEmpty && named("인용") == nil && named("바탕글") != nil, left)
+    stage.close()
+}
+
+private func expectShortcuts(_ editor: DocumentEditor) {
+    check("단축키는 목록의 차례대로", (0..<11).map { StyleShortcut.label($0) ?? "-" } == ["⌃1", "⌃2", "⌃3", "⌃4", "⌃5", "⌃6", "⌃7", "⌃8", "⌃9", "⌃0", "-"])
+    let menu = NSHostingMenu(rootView: StyleMenuItems(editor: editor))
+    menu.update()
+    let f6 = menu.items.first { $0.title == "스타일…" }
+    check("서식 메뉴의 스타일은 F6", f6?.keyEquivalent.unicodeScalars.first.map { Int($0.value) } == NSF6FunctionKey && f6?.keyEquivalentModifierMask.isDisjoint(with: [.command, .option, .control]) == true,
+          "\(menu.items.map { ($0.title, $0.keyEquivalent.unicodeScalars.map(\.value)) })")
+    let apply = menu.items.first { $0.title == "스타일 입히기" }?.submenu
+    apply?.update()
+    let first = apply?.items.first
+    check("  첫 스타일은 ⌃1", first?.title == "바탕글" && first?.keyEquivalent == "1" && first?.keyEquivalentModifierMask.contains(.control) == true,
+          "\(apply.map(titles) ?? [])")
+}
+
 final class MenuProbe: NSObject {
     var action: () -> Void = {}
     @objc func fire() { action() }
@@ -1164,6 +1320,7 @@ Task {
         await cards()
     case "shape": await shape()
     case "list": await list()
+    case "style": await style()
     default: await openDocument(URL(fileURLWithPath: section))
     }
     print(failures == 0 ? "모두 통과" : "실패 \(failures)개")

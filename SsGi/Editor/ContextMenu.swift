@@ -37,6 +37,7 @@ struct ContextMenuBuilder {
         alignment.submenu = alignmentMenu
         menu.addItem(alignment)
         menu.addItem(listItem(state.list))
+        menu.addItem(styleItem(state.style))
 
         let spacing = NSMenuItem(title: "줄 간격", action: nil, keyEquivalent: "")
         let spacingMenu = NSMenu()
@@ -49,9 +50,9 @@ struct ContextMenuBuilder {
         menu.addItem(spacing)
         menu.addItem(.separator())
 
-        menu.addItem(action("모양 복사", key: "c", modifiers: [.command, .option]) { editor.copyStyle() })
+        menu.addItem(action("모양 복사", key: "c", modifiers: [.command, .option]) { editor.copyShape() })
         menu.addItem(action("모양 붙이기", key: "v", modifiers: [.command, .option],
-                            enabled: editor.copiedStyle != nil) { editor.pasteStyle() })
+                            enabled: editor.copiedShape != nil) { editor.pasteShape() })
         menu.addItem(.separator())
         menu.addItem(action("찾기…", key: "f") { editor.showFind() })
         return menu
@@ -80,6 +81,23 @@ struct ContextMenuBuilder {
         menu.addItem(action("한 수준 올리기", key: "[") { editor.list(.shiftLevel(-1)) })
         menu.addItem(.separator())
         menu.addItem(action("목록 모양…") { editor.showShapePanel(.list) })
+        parent.submenu = menu
+        return parent
+    }
+
+    /// 스타일 메뉴. 쓰고 있는 것들만 보이고, 나머지는 스타일 판에서 고른다.
+    private func styleItem(_ state: StyleState) -> NSMenuItem {
+        let parent = NSMenuItem(title: "스타일", action: nil, keyEquivalent: "")
+        let menu = NSMenu()
+        for style in (editor.styleSheet?.styles ?? []).filter({ $0.uses > 0 || $0.isBase }).prefix(12) {
+            menu.addItem(toggle(style.name, isOn: style.id == (style.isCharStyle ? state.charId : state.id)) { editor.style(.apply(style.id)) })
+        }
+        if state.charId != nil {
+            menu.addItem(.separator())
+            menu.addItem(action("글자 스타일 벗기기") { editor.style(.clearChar) })
+        }
+        menu.addItem(.separator())
+        menu.addItem(action("다른 스타일…") { editor.openShapePanel(.style) })
         parent.submenu = menu
         return parent
     }

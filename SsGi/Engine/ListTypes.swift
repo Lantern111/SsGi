@@ -249,11 +249,6 @@ nonisolated struct ListStyle: FormatValues {
     /// 글자 모양을 따로 정하지 않고 본문을 따르게 한다.
     var followsText: Bool?
 
-    fileprivate var json: [String: Any] {
-        guard let data = try? JSONEncoder().encode(self) else { return [:] }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
-    }
-
     fileprivate var adjustedKeys: Set<String> {
         Set((keys.subtracting(["char"]).union(char?.keys ?? [])).map { "list.\($0)" })
     }

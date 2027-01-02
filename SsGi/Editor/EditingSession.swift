@@ -28,13 +28,15 @@ nonisolated enum EditIntent: Sendable {
     /// 이 앱에서 복사한 내용을 개체와 서식째 붙이기. 엔진의 복사본이 바뀌었으면 HTML, 글자 순으로 붙인다.
     case pasteFragment(id: UInt64, html: String, plain: String)
     /// 모양 붙이기: 선택한 글자에 글자 모양을, 걸친 문단에 문단 모양을 적용한다.
-    case applyStyle(char: CharFormat, para: ParaFormat)
+    case pasteShape(char: CharFormat, para: ParaFormat)
     /// 조판 부호 지우기: 고른 갈래를 문서 전체에서 지운다.
     case deleteLayoutCodes([String])
     /// 글머리표와 문단 번호.
     case list(ListAction)
     /// 문단 첫머리에 친 "1. " 같은 글을 목록으로 바꾼다.
     case autoList(AutoList)
+    /// 스타일 붙이기·만들기·고치기.
+    case style(StyleAction)
     /// Tab/⇧Tab: 표에서는 셀을 옮기고, 목록의 첫머리나 여러 문단을 고른 데서는 수준을 바꾼다. 그 밖에는 탭을 넣는다.
     case tab(forward: Bool)
     /// 셀의 처음으로 커서를 옮긴다. 마지막 셀 다음이면 줄을 추가한다.
@@ -57,8 +59,8 @@ nonisolated enum EditIntent: Sendable {
     /// 셀 블록을 두고 실행하는 의도인지. 나머지는 실행하기 전에 블록을 푼다.
     var usesCellBlock: Bool {
         switch self {
-        case .drag, .cellBlock, .table, .pasteCells, .command, .copy, .cut, .charFormat, .paraFormat, .applyStyle,
-             .list: true
+        case .drag, .cellBlock, .table, .pasteCells, .command, .copy, .cut, .charFormat, .paraFormat, .pasteShape,
+             .list, .style: true
         case let .click(_, _, _, extend): extend
         default: false
         }
@@ -78,12 +80,13 @@ nonisolated enum EditIntent: Sendable {
         case .charFormat: "글자 모양"
         case .paraFormat: "문단 모양"
         case .paste, .pasteHtml, .pasteFragment, .pasteCells: "붙이기"
-        case .applyStyle: "모양 붙이기"
+        case .pasteShape: "모양 붙이기"
         case .cut: "오려 두기"
         case .replaceAll: "모두 바꾸기"
         case .deleteLayoutCodes: "조판 부호 지우기"
         case let .list(action): action.name
         case .autoList: "자동 목록"
+        case let .style(action): action.name
         case .moveToCell: "줄 추가"
         case let .table(action): action.name
         default: "입력"
@@ -100,10 +103,15 @@ nonisolated enum CellBlockChange: Sendable, Equatable {
 
 /// 문서 아래에 잠깐 띄울 안내.
 nonisolated struct EditorNotice: Sendable, Equatable, ExpressibleByStringInterpolation {
+    enum Action: Sendable, Equatable {
+        case list(ListAction)
+        case style(StyleAction)
+    }
+
     /// 안내에 붙는 단추. 방금 한 일을 다르게 하고 싶을 때 누른다.
     struct Choice: Sendable, Equatable {
         var title: String
-        var action: ListAction
+        var action: Action
         /// 방금 한 것을 되돌리고 나서 한다.
         var replacesLast = false
     }
@@ -189,8 +197,9 @@ nonisolated final class EditingSession: @unchecked Sendable {
     private var cachedTable: (revision: UInt64, info: TableInfo)?
     private var notice: EditorNotice?
     private var undoName: String?
-    /// 마지막으로 알려 준 목록 상태.
+    /// 마지막으로 알려 준 목록과 스타일의 상태.
     private var list = ListState()
+    private var style = StyleState()
 
     /// 이어서 친(또는 지운) 글자들. 낱말 단위로 실행 취소 한 번에 묶는다.
     private struct TypingRun {
@@ -217,6 +226,11 @@ nonisolated final class EditingSession: @unchecked Sendable {
         "marginLeft", "marginRight", "indent", "spacingBefore", "spacingAfter", "lineSpacing", "lineSpacingType",
         "lineSpacingDelta", "list.start", "list.distance", "list.widthAdjust", "list.textColor", "list.fontSize",
     ]
+    /// 스타일을 고치는 것(`style.3.fontSize`)도 그 항목과 같다.
+    private static func isAdjustable(_ key: String) -> Bool {
+        let name = key.hasPrefix("style.") ? String(key.split(separator: ".").last ?? "") : key
+        return adjustable.contains(name)
+    }
     private static let longestRun = 40
     private var typingRun: TypingRun?
     /// 조합을 시작할 때 커서가 묶음의 끝에 있었는지.
@@ -340,7 +354,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
             } ?? false
             apply(try change(block))
             formatRun = nil
-            guard historyEntries == 1, !keys.isEmpty, keys.isSubset(of: Self.adjustable) else { return }
+            guard historyEntries == 1, !keys.isEmpty, keys.allSatisfy(Self.isAdjustable) else { return }
             if continues, try session.mergeLastEdits(revision: revision).historyChanged { historyEntries = 0 }
             formatRun = FormatRun(keys: keys, selection: selection, block: block, time: .now)
         }
@@ -382,7 +396,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
         if !intent.usesCellBlock { cellBlock = nil }
         if case .drag = intent {} else { unitDrag = nil }
         switch intent {
-        case .charFormat, .paraFormat, .list: break
+        case .charFormat, .paraFormat, .list, .style: break
         default: formatRun = nil
         }
         notice = nil
@@ -656,6 +670,11 @@ nonisolated final class EditingSession: @unchecked Sendable {
             try commitComposition()
             try list(action)
 
+        case let .style(action):
+            try ensureEditing()
+            try commitComposition()
+            try format(action.adjustedKeys) { try session.style(action, block: $0, revision: revision) }
+
         case let .autoList(auto):
             guard compositionID == nil, let selection, selection.isCollapsed,
                   try typedBefore(selection.focus) == auto.typed
@@ -688,7 +707,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
                 apply(try pasteStyled(html: html, plain: plain))
             }
 
-        case let .applyStyle(char, para):
+        case let .pasteShape(char, para):
             try ensureEditing()
             try commitComposition()
             let block = try currentBlock()
@@ -704,6 +723,9 @@ nonisolated final class EditingSession: @unchecked Sendable {
         var result = try snapshot(documentChanged: documentChanged, historyEntries: historyEntries, clipboard: clipboard)
         if let listAction {
             result.notice = Self.notice(after: listAction, isChanged: documentChanged, before: listBefore, now: self.list)
+        }
+        if case let .style(action) = intent {
+            result.notice = notice(after: action, isChanged: documentChanged)
         }
         if typedSpace, !self.list.isInList, let selection, selection.isCollapsed {
             result.autoList = AutoList(typed: try typedBefore(selection.focus))
@@ -745,16 +767,47 @@ nonisolated final class EditingSession: @unchecked Sendable {
         case let .number(levels, false) where isChanged:
             if before.kind == .number, (before.count ?? 0) > 1 {
                 return EditorNotice("고른 문단의 번호만 바꿨어요", choice: .init(
-                    title: "목록 전체 바꾸기", action: .number(levels, wholeList: true), replacesLast: true
+                    title: "목록 전체 바꾸기", action: .list(.number(levels, wholeList: true)), replacesLast: true
                 ))
             }
             if now.skipsText == true, let marker = now.marker {
-                return EditorNotice("앞 번호에 이어 \(marker) 로 시작했어요", choice: .init(title: "1번부터 시작", action: .restart(1)))
+                return EditorNotice("앞 번호에 이어 \(marker) 로 시작했어요", choice: .init(title: "1번부터 시작", action: .list(.restart(1))))
             }
             if let continued = now.continued {
-                return EditorNotice("새 목록을 시작했어요", choice: .init(title: "앞 목록에 이어서 \(continued)", action: .continuePrevious))
+                return EditorNotice("새 목록을 시작했어요", choice: .init(
+                    title: "앞 목록에 이어서 \(continued)", action: .list(.continuePrevious)
+                ))
             }
             return nil
+        default: return nil
+        }
+    }
+
+    // MARK: - 스타일
+
+    func styleSheet() throws -> StyleSheet {
+        try session.styleSheet()
+    }
+
+    private func notice(after action: StyleAction, isChanged: Bool) -> EditorNotice? {
+        switch action {
+        case let .apply(id, overwrite) where style.id == id && style.hasEmphasis && !overwrite:
+            return EditorNotice(
+                isChanged ? "따로 꾸민 글자는 그대로 뒀어요" : "이미 이 스타일이에요",
+                choice: .init(title: "모두 스타일대로", action: .style(.apply(id, overwrite: true)))
+            )
+        case let .apply(id, _) where !isChanged && (style.id == id || selection?.isCollapsed == false):
+            return "이미 이 스타일이에요"
+        case let .add(new) where isChanged:
+            return "‘\(new.name)’ 스타일을 만들었어요"
+        case let .redefine(id):
+            guard isChanged else { return "이미 스타일과 모양이 같아요" }
+            guard let changed = (try? session.styleSheet())?[id] else { return nil }
+            return changed.uses > 1 && !changed.isCharStyle
+                ? "‘\(changed.name)’ 스타일을 바꿨어요. 이 스타일을 쓰는 문단 \(changed.uses)개가 함께 바뀌어요"
+                : "‘\(changed.name)’ 스타일을 바꿨어요"
+        case .delete where isChanged:
+            return "스타일을 지웠어요"
         default: return nil
         }
     }
@@ -866,6 +919,7 @@ nonisolated final class EditingSession: @unchecked Sendable {
         let rects = selection.flatMap { $0.isCollapsed ? nil : try? session.selectionRects(for: $0) } ?? []
         let format = selection == nil || !isEditing ? nil : try? session.formatState(block: currentBlock(), revision: revision)
         list = format?.list ?? ListState()
+        style = format?.style ?? StyleState()
         return EditSnapshot(
             sequence: sequence, revision: revision, pageCount: pageCount, pageSizes: sizes,
             selection: selection, caret: caret, selectionRects: rects,

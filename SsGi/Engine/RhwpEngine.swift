@@ -208,6 +208,15 @@ nonisolated final class RhwpSession: DocumentSession {
         try coreCommand(["command": "list", "action": action.json], block: block, revision: revision)
     }
 
+    func style(_ action: StyleAction, block: CellBlock?, revision: UInt64) throws -> EditOutcome {
+        try coreCommand(["command": "style", "action": action.json], block: block, revision: revision)
+    }
+
+    func styleSheet() throws -> StyleSheet {
+        struct Response: Decodable { var result: StyleSheet }
+        return try request(["op": "coreQuery", "query": ["query": "styles"]]).decode(Response.self).result
+    }
+
     private func coreCommand(_ command: [String: Any], block: CellBlock?, revision: UInt64) throws -> EditOutcome {
         var command = command
         if let block { command["block"] = try JSON.object(block) }
@@ -424,6 +433,12 @@ nonisolated enum RhwpError: LocalizedError {
             ("number inside a field", "누름틀 안의 자동 번호는 아직 지울 수 없어요"),
             ("one table cell", "표 안과 밖에 걸쳐서는 고를 수 없어요"),
             ("cell containers", "표 안과 밖에 걸쳐서는 고를 수 없어요"),
+            ("style name is taken", "같은 이름의 스타일이 이미 있어요"),
+            ("too many styles", "스타일이 너무 많아요 (255개까지)"),
+            ("must look different from the text", "먼저 글자를 꾸민 뒤에 글자 스타일로 만드세요"),
+            ("another character style looks the same", "모양이 똑같은 글자 스타일이 이미 있어요"),
+            ("select the text that has the look", "글자 스타일로 만들 글자를 먼저 고르세요"),
+            ("base style cannot hold a list", "목록 모양은 바탕글에 담을 수 없어요. 새 스타일로 만드세요"),
             ("inside nested tables", "표 안의 표에서는 아직 줄·칸을 바꿀 수 없어요"),
             ("table inside a table cell", "셀 안에는 아직 표를 넣을 수 없어요"),
             ("not inside a table", "먼저 표 안을 누르세요"),

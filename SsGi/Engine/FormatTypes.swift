@@ -7,12 +7,12 @@ nonisolated protocol FormatValues: Codable, Equatable, Sendable {}
 
 nonisolated extension FormatValues {
     /// 채운 항목의 이름과 값.
-    private var values: [String: Any] {
+    var json: [String: Any] {
         guard let data = try? JSONEncoder().encode(self) else { return [:] }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
     }
 
-    var keys: Set<String> { Set(values.keys) }
+    var keys: Set<String> { Set(json.keys) }
 
     /// "한 단계 크게"처럼 지금 값에 더하는 변경인지. 이런 변경은 하나로 합치면 안 된다.
     var isRelative: Bool { keys.contains { $0.hasSuffix("Delta") } }
@@ -310,4 +310,5 @@ nonisolated struct FormatState: Codable, Sendable, Equatable {
     var char = CharFormat()
     var para = ParaFormat()
     var list = ListState()
+    var style = StyleState()
 }

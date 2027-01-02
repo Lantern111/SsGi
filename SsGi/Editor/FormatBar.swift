@@ -5,8 +5,14 @@ import SwiftUI
 struct FormatBar: View {
     let editor: DocumentEditor
 
-    /// 막대를 놓을 자리. 창이 좁으면 양쪽이 잘리므로 단추를 메뉴로 접고 글꼴 칸을 줄인다.
-    private enum Room { case wide, medium, narrow }
+    /// 막대를 놓을 자리. 창이 좁으면 양쪽이 잘리므로 단추를 메뉴로 접고, 이름 칸을 줄이고, 끝으로 메뉴의 화살표까지 뺀다.
+    private enum Room {
+        case wide, medium, narrow, tight
+
+        var isNarrow: Bool { self == .narrow || self == .tight }
+        var styleWidth: CGFloat { switch self { case .wide: 84; case .medium: 64; case .narrow: 48; case .tight: 44 } }
+        var fontWidth: CGFloat { switch self { case .wide: 128; case .medium: 84; case .narrow: 60; case .tight: 56 } }
+    }
 
     private var state: FormatState { editor.formatState ?? FormatState() }
 
@@ -15,6 +21,7 @@ struct FormatBar: View {
             bar(.wide)
             bar(.medium)
             bar(.narrow)
+            bar(.tight)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .controlSize(.small)
@@ -24,7 +31,8 @@ struct FormatBar: View {
     }
 
     private func bar(_ room: Room) -> some View {
-        HStack(spacing: room == .narrow ? 6 : 8) {
+        let indicator: Visibility = room == .tight ? .hidden : .automatic
+        return HStack(spacing: room.isNarrow ? 6 : 8) {
             Toggle(isOn: Binding(get: { editor.isPaintingFormat }, set: { _ in editor.toggleFormatPainter() })) {
                 Label("서식 붓", systemImage: "paintbrush.pointed")
                     .labelStyle(.iconOnly)
@@ -32,12 +40,13 @@ struct FormatBar: View {
             .toggleStyle(.button)
             .help("서식 붓: 지금 모양을 복사해서 다음에 드래그한 글자에 입혀요 (모양 복사 ⌥⌘C · 붙이기 ⌥⌘V)")
 
-            FontNameMenu(current: state.char.fontName ?? (editor.formatState == nil ? "글꼴" : nil), width: room == .wide ? 128 : room == .medium ? 84 : 60) {
+            StyleMenu(editor: editor, width: room.styleWidth)
+            FontNameMenu(current: state.char.fontName ?? (editor.formatState == nil ? "글꼴" : nil), width: room.fontWidth) {
                 editor.format(CharFormat(fontName: $0))
             }
             FontSizeField(editor: editor, current: state.char.fontSize?.points)
 
-            if room != .narrow { Divider().frame(height: 18) }
+            if !room.isNarrow { Divider().frame(height: 18) }
 
             ControlGroup {
                 formatToggle("진하게 (⌘B)", symbol: "bold", \.bold)
@@ -48,12 +57,14 @@ struct FormatBar: View {
             .fixedSize()
 
             TextColorPicker(editor: editor, hex: state.char.textColor)
-            HighlightMenu(editor: editor)
+            HighlightMenu { editor.format(CharFormat(shadeColor: $0)) }
+                .menuIndicator(indicator)
 
-            if room != .narrow { Divider().frame(height: 18) }
+            if !room.isNarrow { Divider().frame(height: 18) }
 
             if room != .wide {
                 AlignmentMenu(editor: editor, current: state.para.alignment)
+                    .menuIndicator(indicator)
             } else {
                 ControlGroup {
                     ForEach(ParagraphAlignment.allCases) { alignment in
@@ -66,12 +77,14 @@ struct FormatBar: View {
                 .fixedSize()
             }
 
-            if room == .narrow {
+            if room.isNarrow {
                 ListMenu(editor: editor)
+                    .menuIndicator(indicator)
             } else {
                 ListButtons(editor: editor)
             }
-            LineSpacingMenu(editor: editor, current: state.para.lineSpacingPercent, showsValue: room != .narrow)
+            LineSpacingMenu(editor: editor, current: state.para.lineSpacingPercent, showsValue: !room.isNarrow)
+                .menuIndicator(indicator)
 
             Spacer(minLength: 0)
             Toggle(isOn: Bindable(editor).isShapePanelVisible) {
@@ -79,7 +92,7 @@ struct FormatBar: View {
                     .labelStyle(.iconOnly)
             }
             .toggleStyle(.button)
-            .help("자간, 장평, 들여쓰기처럼 더 자세한 모양을 정해요 (글자 모양 ⌥L · 문단 모양 ⌥T)")
+            .help("자간, 장평, 들여쓰기처럼 더 자세한 모양을 정해요 (글자 모양 ⌥L · 문단 모양 ⌥T · 스타일 F6)")
         }
     }
 
@@ -198,9 +211,10 @@ private struct TextColorPicker: View {
 }
 
 struct HighlightMenu: View {
-    let editor: DocumentEditor
     /// 지금 색을 함께 보일 때.
     var current: String?
+    /// "#RRGGBB" 이거나, 지우면 "none".
+    let change: (String) -> Void
 
     private static let colors: [(String, String)] = [
         ("노랑", "#FFFF00"), ("연두", "#00FF00"), ("하늘", "#00FFFF"),
@@ -211,7 +225,7 @@ struct HighlightMenu: View {
         Menu {
             ForEach(Self.colors, id: \.1) { name, hex in
                 Button {
-                    editor.format(CharFormat(shadeColor: hex))
+                    change(hex)
                 } label: {
                     Label {
                         Text(name)
@@ -222,7 +236,7 @@ struct HighlightMenu: View {
                 }
             }
             Divider()
-            Button("형광펜 지우기") { editor.format(CharFormat(shadeColor: "none")) }
+            Button("형광펜 지우기") { change("none") }
         } label: {
             if let current {
                 Label {
